@@ -1,119 +1,119 @@
 require "./spec_helper"
 
-describe "ResultSet typed read methods" do
-  it "read(Int64) returns Int64 for integer column" do
+class ResultSetTypedReadMethodsTest < TPDBTest
+  def test_read_int64_returns_int64_for_integer_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (42)"
       val = db.query_one("SELECT x FROM t", as: Int64)
-      val.should eq(42_i64)
+      assert_equal 42_i64, val
     end
   end
 
-  it "read(Int64?) returns nil for null integer column" do
+  def test_read_int64_returns_nil_for_null_integer_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (NULL)"
       val = db.query_one("SELECT x FROM t", as: Int64?)
-      val.should be_nil
+      assert_nil val
     end
   end
 
-  it "read(Int64?) returns Int64 for non-null integer column" do
+  def test_read_int64_returns_int64_for_non_null_integer_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (99)"
       val = db.query_one("SELECT x FROM t", as: Int64?)
-      val.should eq(99_i64)
+      assert_equal 99_i64, val
     end
   end
 
-  it "read(Float64) returns Float64 for real column" do
+  def test_read_float64_returns_float64_for_real_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x REAL)"
       db.exec "INSERT INTO t VALUES (3.14)"
       val = db.query_one("SELECT x FROM t", as: Float64)
-      val.should be_close(3.14, 0.001)
+      assert_in_delta 3.14, val, 0.001
     end
   end
 
-  it "read(Float64?) returns nil for null real column" do
+  def test_read_float64_returns_nil_for_null_real_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x REAL)"
       db.exec "INSERT INTO t VALUES (NULL)"
       val = db.query_one("SELECT x FROM t", as: Float64?)
-      val.should be_nil
+      assert_nil val
     end
   end
 
-  it "read(Float64) accepts Int64 column value (integer widening)" do
+  def test_read_float64_accepts_int64_column_value_integer_widening
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (10)"
       val = db.query_one("SELECT x FROM t", as: Float64)
-      val.should eq(10.0)
+      assert_equal 10.0, val
     end
   end
 
-  it "read(String) returns String for text column" do
+  def test_read_string_returns_string_for_text_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x TEXT)"
       db.exec "INSERT INTO t VALUES ('hello')"
       val = db.query_one("SELECT x FROM t", as: String)
-      val.should eq("hello")
+      assert_equal "hello", val
     end
   end
 
-  it "read(String?) returns nil for null text column" do
+  def test_read_string_returns_nil_for_null_text_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x TEXT)"
       db.exec "INSERT INTO t VALUES (NULL)"
       val = db.query_one("SELECT x FROM t", as: String?)
-      val.should be_nil
+      assert_nil val
     end
   end
 
-  it "read(String?) raises ColumnTypeMismatchError for integer column value" do
+  def test_read_string_raises_columntypemismatcherror_for_integer_column_value
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (42)"
-      expect_raises(DB::ColumnTypeMismatchError) do
+      assert_raises(DB::ColumnTypeMismatchError) do
         db.query_one("SELECT x FROM t", as: String?)
       end
     end
   end
 
-  it "read(Int64) raises DB::ColumnTypeMismatchError for null value" do
+  def test_read_int64_raises_db_columntypemismatcherror_for_null_value
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x INTEGER)"
       db.exec "INSERT INTO t VALUES (NULL)"
-      expect_raises(DB::ColumnTypeMismatchError) do
+      assert_raises(DB::ColumnTypeMismatchError) do
         db.query_one("SELECT x FROM t", as: Int64)
       end
     end
   end
 
-  it "read(String) raises DB::ColumnTypeMismatchError for null value" do
+  def test_read_string_raises_db_columntypemismatcherror_for_null_value
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x TEXT)"
       db.exec "INSERT INTO t VALUES (NULL)"
-      expect_raises(DB::ColumnTypeMismatchError) do
+      assert_raises(DB::ColumnTypeMismatchError) do
         db.query_one("SELECT x FROM t", as: String)
       end
     end
   end
 
-  it "read(Float64) raises DB::ColumnTypeMismatchError for null value" do
+  def test_read_float64_raises_db_columntypemismatcherror_for_null_value
     with_mem_db do |db|
       db.exec "CREATE TABLE t (x REAL)"
       db.exec "INSERT INTO t VALUES (NULL)"
-      expect_raises(DB::ColumnTypeMismatchError) do
+      assert_raises(DB::ColumnTypeMismatchError) do
         db.query_one("SELECT x FROM t", as: Float64)
       end
     end
   end
 
-  it "read(Int32) works for pre-migration NOT NULL DEFAULT 0 column" do
+  def test_read_int32_works_for_pre_migration_not_null_default_0_column
     # read(Int32) calls read(Int64) — this now dispatches to our read(Int64.class)
     # which raises for nil. With the DEFAULT fix, pre-migration rows return 0 not nil.
     with_mem_db do |db|
@@ -121,7 +121,8 @@ describe "ResultSet typed read methods" do
       db.exec "INSERT INTO t VALUES (1, 'test')"
       db.exec "ALTER TABLE t ADD COLUMN count INTEGER NOT NULL DEFAULT 0"
       val = db.query_one("SELECT count FROM t WHERE id = 1", as: Int32)
-      val.should eq(0)
+      assert_equal 0, val
     end
   end
 end
+

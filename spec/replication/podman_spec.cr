@@ -77,117 +77,146 @@ end
 
 # ── Spec ──────────────────────────────────────────────────────────────────────
 
-describe "Podman 3-node Raft cluster" do
-  pending "podman not available" unless podman_available?
+class Podman3NodeRaftClusterTest < TPDBTest
+  SUFFIX    = Process.pid.to_s
+  NET_NAME  = "raft-net-#{SUFFIX}"
+  IMAGE_TAG = "#{RAFT_IMAGE}-#{SUFFIX}"
+  CNAMES    = (1..3).map { |i| "raft-n#{i}-#{SUFFIX}" }
+  HPORTS    = Array(Int32).new(3) { find_free_port }
 
-  suffix     = Process.pid.to_s
-  net_name   = "raft-net-#{suffix}"
-  image_tag  = "#{RAFT_IMAGE}-#{suffix}"
-  # Container names  (unique per test run)
-  cnames     = (1..3).map { |i| "raft-n#{i}-#{suffix}" }
-  # Host-side client ports (random)
-  hports     = Array(Int32).new(3) { find_free_port }
+  @@cluster_up = false
 
-  after_all do
-    cnames.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
-    system("podman rmi -f #{image_tag} > /dev/null 2>&1")
-    system("podman network rm -f #{net_name} > /dev/null 2>&1")
+  def setup
+    skip "podman not available" unless podman_available?
   end
 
-  it "builds the container image" do
-    crystal_build = system(
-      "crystal build src/trashpandadb.cr -o bin/trashpandadb 2>&1"
-    )
-    crystal_build.should be_true
-
-    image_build = system(
-      "podman build -t #{image_tag} -f Containerfile . > /dev/null 2>&1"
-    )
-    image_build.should be_true
+  Minitest.after_run do
+    CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
+    system("podman rmi -f #{IMAGE_TAG} > /dev/null 2>&1")
+    system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
   end
 
-  it "starts a 3-node cluster and elects a leader" do
-    # Create isolated network
-    system("podman network create #{net_name} > /dev/null 2>&1").should be_true
+  private def container_running?(name : String) : Bool
+    system("podman inspect -f '{{.State.Running}}' #{name} 2>/dev/null | grep -q true")
+  end
 
-    peer_specs = (1..3).map { |i| "n#{i}=raft-n#{i}-#{suffix}:#{RAFT_PORT}" }
+  private def build_image : Bool
+    return true if system("podman image exists #{IMAGE_TAG} > /dev/null 2>&1")
+    Dir.mkdir_p("bin")
+    return false unless system("crystal build src/trashpandadb.cr -o bin/trashpandadb 2>&1")
+    system("podman build -t #{IMAGE_TAG} -f Containerfile . > /dev/null 2>&1")
+  end
 
-    cnames.each_with_index do |cname, i|
-      node_id   = "n#{i + 1}"
-      my_peers  = peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
-      peer_args = my_peers.map { |s| "--peer #{s}" }.join(" ")
+  private def start_container(cname : String, i : Int32, peer_specs : Array(String)) : Bool
+    node_id   = "n#{i + 1}"
+    my_peers  = peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
+    peer_args = my_peers.map { |s| "--peer #{s}" }.join(" ")
 
-      cmd = [
-        "podman run -d",
-        "--name #{cname}",
-        "--hostname #{cname}",
-        "--network #{net_name}",
-        "-p #{hports[i]}:#{CLIENT_PORT}",
-        image_tag,
-        "--node-id #{node_id}",
-        "--raft 0.0.0.0:#{RAFT_PORT}",
-        "--client 0.0.0.0:#{CLIENT_PORT}",
-        peer_args,
-      ].join(" ")
+    cmd = [
+      "podman run -d",
+      "--name #{cname}",
+      "--hostname #{cname}",
+      "--network #{NET_NAME}",
+      "-p #{HPORTS[i]}:#{CLIENT_PORT}",
+      IMAGE_TAG,
+      "--node-id #{node_id}",
+      "--raft 0.0.0.0:#{RAFT_PORT}",
+      "--client 0.0.0.0:#{CLIENT_PORT}",
+      peer_args,
+    ].join(" ")
 
-      system("#{cmd} > /dev/null 2>&1").should be_true
+    system("#{cmd} > /dev/null 2>&1")
+  end
+
+  private def cluster_healthy? : Bool
+    return false unless CNAMES.all? { |n| container_running?(n) }
+    !find_leader_port(HPORTS, 500).nil?
+  end
+
+  # Minitest shuffles examples, so each one establishes the state it needs:
+  # the cluster is rebuilt whenever it is missing or has lost a node.
+  private def ensure_cluster : Bool
+    return true if @@cluster_up && cluster_healthy?
+
+    @@cluster_up = false
+    CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
+    system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
+
+    return false unless build_image
+    return false unless system("podman network create #{NET_NAME} > /dev/null 2>&1")
+
+    peer_specs = (1..3).map { |i| "n#{i}=raft-n#{i}-#{SUFFIX}:#{RAFT_PORT}" }
+    CNAMES.each_with_index do |cname, i|
+      return false unless start_container(cname, i, peer_specs)
     end
 
-    # Wait for any node to become leader (up to 8s)
-    leader_port = find_leader_port(hports, 8000)
-    leader_port.should_not be_nil
+    @@cluster_up = !find_leader_port(HPORTS, 8000).nil?
   end
 
-  it "replicates writes to all nodes" do
-    leader_port = find_leader_port(hports, 5000).not_nil!
+  def test_builds_the_container_image
+    assert build_image
+  end
+
+  def test_starts_a_3_node_cluster_and_elects_a_leader
+    assert ensure_cluster
+    assert_equal 3, CNAMES.count { |n| container_running?(n) }
+    refute_nil find_leader_port(HPORTS, 8000)
+  end
+
+  def test_replicates_writes_to_all_nodes
+    assert ensure_cluster
+    leader_port = find_leader_port(HPORTS, 8000).not_nil!
 
     r = rpc("127.0.0.1", leader_port, "propose",
-      "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
-    r["ok"].as_bool.should be_true
+      "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    assert r["ok"].as_bool
 
     r = rpc("127.0.0.1", leader_port, "propose",
       "INSERT INTO kv VALUES ('ping', 'pong')")
-    r["ok"].as_bool.should be_true
+    assert r["ok"].as_bool
 
     # Give followers time to apply the committed entries
     sleep 400.milliseconds
 
     # All nodes should have the row (local_query bypasses leader check)
-    hports.each do |port|
+    HPORTS.each do |port|
       result = rpc("127.0.0.1", port, "local_query",
         "SELECT v FROM kv WHERE k = 'ping'")
-      result["ok"].as_bool.should be_true
-      result["rows"].as_a.first.as_a.first.as_s.should eq("pong")
+      assert result["ok"].as_bool
+      assert_equal "pong", result["rows"].as_a.first.as_a.first.as_s
     end
   end
 
-  it "re-elects after the leader is killed" do
-    leader_port = find_leader_port(hports, 5000)
-    leader_port.should_not be_nil
+  def test_re_elects_after_the_leader_is_killed
+    assert ensure_cluster
+    leader_port = find_leader_port(HPORTS, 8000)
+    refute_nil leader_port
 
     # Find the container name for the current leader
     leader_status = rpc("127.0.0.1", leader_port.not_nil!, "status")
     leader_node_id = leader_status["node_id"].as_s  # e.g. "n2"
     leader_idx = leader_node_id.lstrip("n").to_i - 1
-    leader_cname = cnames[leader_idx]
+    leader_cname = CNAMES[leader_idx]
 
     # Kill the leader container immediately (no graceful shutdown wait)
     system("podman kill #{leader_cname} > /dev/null 2>&1")
 
-    remaining_ports = hports.each_with_index.reject { |_, i| i == leader_idx }.map(&.first).to_a
+    remaining_ports = HPORTS.each_with_index.reject { |_, i| i == leader_idx }.map(&.first).to_a
 
     # A new leader should emerge among the survivors (allow 12s for re-election)
     new_leader_port = find_leader_port(remaining_ports, 12000)
-    new_leader_port.should_not be_nil
+    refute_nil new_leader_port
 
     # The new leader must be different from the old one
     new_status = rpc("127.0.0.1", new_leader_port.not_nil!, "status")
-    new_status["node_id"].as_s.should_not eq(leader_node_id)
+    refute_equal leader_node_id, new_status["node_id"].as_s
   end
 
-  it "accepts writes after re-election" do
+  def test_accepts_writes_after_re_election
+    assert ensure_cluster
+
     # Find the surviving (responsive) ports by polling status
-    remaining_ports = hports.select do |p|
+    remaining_ports = HPORTS.select do |p|
       begin
         rpc("127.0.0.1", p, "status")["ok"]?.try(&.as_bool) == true
       rescue
@@ -196,12 +225,16 @@ describe "Podman 3-node Raft cluster" do
     end
 
     new_leader_result = find_leader_port(remaining_ports, 15000)
-    new_leader_result.should_not be_nil
+    refute_nil new_leader_result
     new_leader_port = new_leader_result.not_nil!
 
     r = rpc("127.0.0.1", new_leader_port, "propose",
+      "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    assert r["ok"].as_bool
+
+    r = rpc("127.0.0.1", new_leader_port, "propose",
       "INSERT INTO kv VALUES ('after_re_election', 'yes')")
-    r["ok"].as_bool.should be_true
+    assert r["ok"].as_bool
 
     sleep 400.milliseconds
 
@@ -209,8 +242,8 @@ describe "Podman 3-node Raft cluster" do
     remaining_ports.each do |port|
       result = rpc("127.0.0.1", port, "local_query",
         "SELECT v FROM kv WHERE k = 'after_re_election'")
-      result["ok"].as_bool.should be_true
-      result["rows"].as_a.first.as_a.first.as_s.should eq("yes")
+      assert result["ok"].as_bool
+      assert_equal "yes", result["rows"].as_a.first.as_a.first.as_s
     end
   end
 end

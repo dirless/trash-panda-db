@@ -1,7 +1,7 @@
 require "./spec_helper"
 
-describe "SELECT DISTINCT" do
-  it "deduplicates rows from a full table scan" do
+class SelectDistinctTest < TPDBTest
+  def test_deduplicates_rows_from_a_full_table_scan
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, color TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'red')"
@@ -11,11 +11,11 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (5, 'green')"
 
       rows = db.query_all("SELECT DISTINCT color FROM t", as: String)
-      rows.sort.should eq ["blue", "green", "red"]
+      assert_equal ["blue", "green", "red"], rows.sort
     end
   end
 
-  it "returns all rows when all are already unique" do
+  def test_returns_all_rows_when_all_are_already_unique
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'a')"
@@ -23,11 +23,11 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (3, 'c')"
 
       rows = db.query_all("SELECT DISTINCT v FROM t", as: String)
-      rows.sort.should eq ["a", "b", "c"]
+      assert_equal ["a", "b", "c"], rows.sort
     end
   end
 
-  it "deduplicates multi-column projections" do
+  def test_deduplicates_multi_column_projections
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'x', 'y')"
@@ -35,13 +35,13 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (3, 'x', 'z')"
 
       rows = db.query_all("SELECT DISTINCT a, b FROM t", as: {String, String})
-      rows.size.should eq 2
-      rows.should contain({"x", "y"})
-      rows.should contain({"x", "z"})
+      assert_equal 2, rows.size
+      assert_includes(rows, {"x", "y"})
+      assert_includes(rows, {"x", "z"})
     end
   end
 
-  it "works with WHERE clause" do
+  def test_works_with_where_clause
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, dept TEXT, name TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'eng', 'alice')"
@@ -50,11 +50,11 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (4, 'hr', 'carol')"
 
       rows = db.query_all("SELECT DISTINCT name FROM t WHERE dept = 'eng'", as: String)
-      rows.sort.should eq ["alice", "bob"]
+      assert_equal ["alice", "bob"], rows.sort
     end
   end
 
-  it "works with ORDER BY" do
+  def test_works_with_order_by
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'b')"
@@ -63,11 +63,11 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (4, 'c')"
 
       rows = db.query_all("SELECT DISTINCT v FROM t ORDER BY v ASC", as: String)
-      rows.should eq ["a", "b", "c"]
+      assert_equal ["a", "b", "c"], rows
     end
   end
 
-  it "works with LIMIT" do
+  def test_works_with_limit
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'a')"
@@ -77,11 +77,11 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (5, 'b')"
 
       rows = db.query_all("SELECT DISTINCT v FROM t ORDER BY v ASC LIMIT 2", as: String)
-      rows.should eq ["a", "b"]
+      assert_equal ["a", "b"], rows
     end
   end
 
-  it "handles NULL values — two NULLs count as one distinct value" do
+  def test_handles_null_values_two_nulls_count_as_one_distinct_value
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       db.exec "INSERT INTO t VALUES (1, NULL)"
@@ -89,20 +89,21 @@ describe "SELECT DISTINCT" do
       db.exec "INSERT INTO t VALUES (3, 'x')"
 
       rows = db.query_all("SELECT DISTINCT v FROM t", as: String?)
-      rows.size.should eq 2
-      rows.should contain(nil)
-      rows.should contain("x")
+      assert_equal 2, rows.size
+      assert_includes rows, nil
+      assert_includes rows, "x"
     end
   end
 
-  it "is equivalent to SELECT without DISTINCT when all rows are unique" do
+  def test_is_equivalent_to_select_without_distinct_when_all_rows_are_unique
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"
       5.times { |i| db.exec "INSERT INTO t VALUES (?, ?)", i + 1, i + 1 }
 
       plain = db.query_all("SELECT v FROM t ORDER BY v", as: Int64)
       distinct = db.query_all("SELECT DISTINCT v FROM t ORDER BY v", as: Int64)
-      distinct.should eq plain
+      assert_equal plain, distinct
     end
   end
 end
+

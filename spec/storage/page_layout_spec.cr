@@ -8,79 +8,77 @@ private def fresh_leaf : Bytes
   page
 end
 
-describe TrashPandaDB::Storage::PageLayout do
-  describe ".leaf_remove_at" do
-    it "resets free_end to PAGE_SIZE when the last cell is removed" do
-      page = fresh_leaf
-      key  = "hello".to_slice
-      val  = Bytes.new(50)
-      cs   = PageLayout.leaf_cell_byte_size(key, val)
-      fe   = PAGE_SIZE.to_i - cs
+class TrashPandaDBStoragePageLayoutLeaf_remove_atTest < TPDBTest
+  def test_resets_free_end_to_page_size_when_the_last_cell_is_removed
+    page = fresh_leaf
+    key  = "hello".to_slice
+    val  = Bytes.new(50)
+    cs   = PageLayout.leaf_cell_byte_size(key, val)
+    fe   = PAGE_SIZE.to_i - cs
+    PageLayout.write_leaf_cell(page, fe, key, val)
+    PageLayout.set_cell_ptr(page, 0, fe.to_u16)
+    PageLayout.leaf_set_cell_count(page, 1_u16)
+    PageLayout.leaf_set_free_end(page, fe.to_u16)
+
+    PageLayout.leaf_remove_at(page, 0)
+
+    assert_equal 0_u16, PageLayout.leaf_cell_count(page)
+    assert_equal PAGE_SIZE.to_u16, PageLayout.leaf_free_end(page)
+    assert PageLayout.leaf_has_room?(page, cs)
+  end
+
+  def test_repacks_remaining_cell_to_the_end_and_reports_correct_free_end
+    page  = fresh_leaf
+    key_a = "aaa".to_slice
+    key_b = "bbb".to_slice
+    val   = Bytes.new(50, 0xAB_u8)
+    cs_a  = PageLayout.leaf_cell_byte_size(key_a, val)
+    cs_b  = PageLayout.leaf_cell_byte_size(key_b, val)
+
+    # Pack two cells from the end: a at top, b below it.
+    fe_a = PAGE_SIZE.to_i - cs_a
+    PageLayout.write_leaf_cell(page, fe_a, key_a, val)
+    fe_b = fe_a - cs_b
+    PageLayout.write_leaf_cell(page, fe_b, key_b, val)
+    PageLayout.set_cell_ptr(page, 0, fe_a.to_u16)
+    PageLayout.set_cell_ptr(page, 1, fe_b.to_u16)
+    PageLayout.leaf_set_cell_count(page, 2_u16)
+    PageLayout.leaf_set_free_end(page, fe_b.to_u16)
+
+    # Remove cell a (index 0). b must survive, repacked flush to the end.
+    PageLayout.leaf_remove_at(page, 0)
+
+    assert_equal 1_u16, PageLayout.leaf_cell_count(page)
+    assert_equal (PAGE_SIZE.to_i - cs_b).to_u16, PageLayout.leaf_free_end(page)
+    k, v = PageLayout.read_leaf_cell(page, PageLayout.cell_ptr(page, 0).to_i)
+    assert_equal key_b.to_a, k.to_a
+    assert_equal val.to_a, v.to_a
+  end
+
+  def test_allows_immediate_re_insert_after_removing_all_cells_from_a_full_page
+    page  = fresh_leaf
+    key   = "k".to_slice
+    val   = Bytes.new(80)
+    cs    = PageLayout.leaf_cell_byte_size(key, val)
+    count = 0
+    fe    = PAGE_SIZE.to_i
+
+    # Fill the page to capacity.
+    while PageLayout.leaf_has_room?(page, cs)
+      fe -= cs
       PageLayout.write_leaf_cell(page, fe, key, val)
-      PageLayout.set_cell_ptr(page, 0, fe.to_u16)
-      PageLayout.leaf_set_cell_count(page, 1_u16)
+      PageLayout.set_cell_ptr(page, count, fe.to_u16)
+      PageLayout.leaf_set_cell_count(page, (count + 1).to_u16)
       PageLayout.leaf_set_free_end(page, fe.to_u16)
-
-      PageLayout.leaf_remove_at(page, 0)
-
-      PageLayout.leaf_cell_count(page).should eq 0_u16
-      PageLayout.leaf_free_end(page).should eq PAGE_SIZE.to_u16
-      PageLayout.leaf_has_room?(page, cs).should be_true
+      count += 1
     end
+    refute PageLayout.leaf_has_room?(page, cs)
 
-    it "repacks remaining cell to the end and reports correct free_end" do
-      page  = fresh_leaf
-      key_a = "aaa".to_slice
-      key_b = "bbb".to_slice
-      val   = Bytes.new(50, 0xAB_u8)
-      cs_a  = PageLayout.leaf_cell_byte_size(key_a, val)
-      cs_b  = PageLayout.leaf_cell_byte_size(key_b, val)
+    # Remove every cell.
+    count.times { PageLayout.leaf_remove_at(page, 0) }
 
-      # Pack two cells from the end: a at top, b below it.
-      fe_a = PAGE_SIZE.to_i - cs_a
-      PageLayout.write_leaf_cell(page, fe_a, key_a, val)
-      fe_b = fe_a - cs_b
-      PageLayout.write_leaf_cell(page, fe_b, key_b, val)
-      PageLayout.set_cell_ptr(page, 0, fe_a.to_u16)
-      PageLayout.set_cell_ptr(page, 1, fe_b.to_u16)
-      PageLayout.leaf_set_cell_count(page, 2_u16)
-      PageLayout.leaf_set_free_end(page, fe_b.to_u16)
-
-      # Remove cell a (index 0). b must survive, repacked flush to the end.
-      PageLayout.leaf_remove_at(page, 0)
-
-      PageLayout.leaf_cell_count(page).should eq 1_u16
-      PageLayout.leaf_free_end(page).should eq (PAGE_SIZE.to_i - cs_b).to_u16
-      k, v = PageLayout.read_leaf_cell(page, PageLayout.cell_ptr(page, 0).to_i)
-      k.to_a.should eq key_b.to_a
-      v.to_a.should eq val.to_a
-    end
-
-    it "allows immediate re-insert after removing all cells from a full page" do
-      page  = fresh_leaf
-      key   = "k".to_slice
-      val   = Bytes.new(80)
-      cs    = PageLayout.leaf_cell_byte_size(key, val)
-      count = 0
-      fe    = PAGE_SIZE.to_i
-
-      # Fill the page to capacity.
-      while PageLayout.leaf_has_room?(page, cs)
-        fe -= cs
-        PageLayout.write_leaf_cell(page, fe, key, val)
-        PageLayout.set_cell_ptr(page, count, fe.to_u16)
-        PageLayout.leaf_set_cell_count(page, (count + 1).to_u16)
-        PageLayout.leaf_set_free_end(page, fe.to_u16)
-        count += 1
-      end
-      PageLayout.leaf_has_room?(page, cs).should be_false
-
-      # Remove every cell.
-      count.times { PageLayout.leaf_remove_at(page, 0) }
-
-      PageLayout.leaf_cell_count(page).should eq 0_u16
-      # Must report room again — regression for the page-bloat bug.
-      PageLayout.leaf_has_room?(page, cs).should be_true
-    end
+    assert_equal 0_u16, PageLayout.leaf_cell_count(page)
+    # Must report room again — regression for the page-bloat bug.
+    assert PageLayout.leaf_has_room?(page, cs)
   end
 end

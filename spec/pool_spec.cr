@@ -1,7 +1,7 @@
 require "./spec_helper"
 
-describe DB::Pool do
-  it "should write from multiple connections" do
+class DbPoolTest < TPDBTest
+  def test_should_write_from_multiple_connections
     channel = Channel(Nil).new
     fibers = 5
     max_n = 50
@@ -22,11 +22,12 @@ describe DB::Pool do
 
       # all numbers were inserted
       s = fibers * max_n * (max_n + 1) // 2
-      db.scalar("select sum(n) from numbers").should eq(s)
+      assert_equal s, db.scalar("select sum(n) from numbers")
 
       # numbers were not inserted one fiber at a time
       rows = db.query_all "select n, fiber from numbers", as: {Int32, Int32}
-      rows.map(&.[1]).should_not eq(rows.map(&.[1]).sort)
+      refute_equal rows.map(&.[1]).sort, rows.map(&.[1])
     end
   end
 end
+

@@ -1,44 +1,44 @@
 require "./spec_helper"
 
-describe TrashPandaDB::ResultSet do
-  it "reads integer data types" do
+class TrashPandaDBResultSetTest < TPDBTest
+  def test_reads_integer_data_types
     with_db do |db|
       db.exec "CREATE TABLE test_table (test_int integer)"
       db.exec "INSERT INTO test_table (test_int) values (?)", 42
       db.query("SELECT test_int FROM test_table") do |rs|
         rs.each do
-          rs.read.should eq(42)
+          assert_equal 42, rs.read
         end
       end
     end
   end
 
-  it "reads string data types" do
+  def test_reads_string_data_types
     with_db do |db|
       db.exec "CREATE TABLE test_table (test_text text)"
       db.exec "INSERT INTO test_table (test_text) values (?), (?)", "abc", "123"
       db.query("SELECT test_text FROM test_table") do |rs|
         rs.each do
-          rs.read.should match(/abc|123/)
+          assert_match /abc|123/, rs.read
         end
       end
     end
   end
 
-  it "reads time data types" do
+  def test_reads_time_data_types
     with_db do |db|
       db.exec "CREATE TABLE test_table (test_date datetime)"
       timestamp = Time.utc
       db.exec "INSERT INTO test_table (test_date) values (current_timestamp)"
       db.query("SELECT test_date FROM test_table") do |rs|
         rs.each do
-          rs.read(Time).should be_close(timestamp, 1.second)
+          assert (rs.read(Time) - timestamp).abs <= 1.second
         end
       end
     end
   end
 
-  it "reads time stored in text fields, too" do
+  def test_reads_time_stored_in_text_fields_too
     with_db do |db|
       db.exec "CREATE TABLE test_table (test_date text)"
       timestamp = Time.utc
@@ -47,9 +47,10 @@ describe TrashPandaDB::ResultSet do
       db.exec "INSERT INTO test_table (test_date) values (current_timestamp)"
       db.query("SELECT test_date FROM test_table") do |rs|
         rs.each do
-          rs.read(Time).should be_close(timestamp, 1.second)
+          assert (rs.read(Time) - timestamp).abs <= 1.second
         end
       end
     end
   end
 end
+

@@ -1,4 +1,4 @@
-require "./spec_helper"
+require "./db_helper"
 require "db/spec"
 
 private class NotSupportedType

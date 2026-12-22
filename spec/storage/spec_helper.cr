@@ -1,4 +1,5 @@
-require "spec"
+require "../minitest_helper"
+require "minitest/autorun"
 require "../../src/trash_panda_db/storage/constants"
 require "../../src/trash_panda_db/storage/wal"
 require "../../src/trash_panda_db/storage/pager"

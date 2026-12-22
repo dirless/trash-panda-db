@@ -7,86 +7,87 @@ ensure
   cnn.release if cnn
 end
 
-describe "EXPLAIN" do
-  it "returns a plan string for a full scan" do
+class ExplainTest < TPDBTest
+  def test_returns_a_plan_string_for_a_full_scan
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       rows = db.query_all "EXPLAIN SELECT * FROM t", as: String
-      rows.size.should eq 1
-      rows.first.should contain "scan"
+      assert_equal 1, rows.size
+      assert_includes rows.first, "scan"
     end
   end
 
-  it "shows PK lookup when WHERE is on PK" do
+  def test_shows_pk_lookup_when_where_is_on_pk
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       rows = db.query_all "EXPLAIN SELECT * FROM t WHERE id = 1", as: String
-      rows.first.downcase.should contain "pk lookup"
+      assert_includes rows.first.downcase, "pk lookup"
     end
   end
 
-  it "shows index scan when a secondary index is used" do
+  def test_shows_index_scan_when_a_secondary_index_is_used
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       db.exec "CREATE INDEX idx_v ON t(v)"
       rows = db.query_all "EXPLAIN SELECT * FROM t WHERE v = 'hello'", as: String
-      rows.any? { |r| r.downcase.includes?("index") }.should be_true
+      assert rows.any? { |r| r.downcase.includes?("index") }
     end
   end
 
-  it "EXPLAIN QUERY PLAN is accepted as an alias" do
+  def test_explain_query_plan_is_accepted_as_an_alias
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
       rows = db.query_all "EXPLAIN QUERY PLAN SELECT * FROM t", as: String
-      rows.size.should be > 0
+      assert rows.size > 0
     end
   end
 end
 
-describe "Metrics counters" do
-  it "queries_total increments per execute call" do
+class MetricsCountersTest < TPDBTest
+  def test_queries_total_increments_per_execute_call
     with_mem_db do |db|
       sdb = sql_db_of(db)
       before = sdb.queries_total
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
       db.exec "INSERT INTO t (id) VALUES (1)"
       db.scalar "SELECT COUNT(*) FROM t"
-      sdb.queries_total.should eq before + 3
+      assert_equal before + 3, sdb.queries_total
     end
   end
 
-  it "writes_total counts only DML/DDL" do
+  def test_writes_total_counts_only_dml_ddl
     with_mem_db do |db|
       sdb = sql_db_of(db)
       before = sdb.writes_total
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
       db.exec "INSERT INTO t (id) VALUES (1)"
       db.scalar "SELECT COUNT(*) FROM t"
-      sdb.writes_total.should eq before + 2
+      assert_equal before + 2, sdb.writes_total
     end
   end
 
-  it "slow_queries_total increments when threshold is zero" do
+  def test_slow_queries_total_increments_when_threshold_is_zero
     with_mem_db do |db|
       sdb = sql_db_of(db)
       before = sdb.slow_queries_total
       ENV["TPDB_SLOW_QUERY_MS"] = "0"
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
-      sdb.slow_queries_total.should be > before
+      assert sdb.slow_queries_total > before
     ensure
       ENV.delete("TPDB_SLOW_QUERY_MS")
     end
   end
 
-  it "slow_queries_total does not increment for fast queries with high threshold" do
+  def test_slow_queries_total_does_not_increment_for_fast_queries_with_high_threshold
     with_mem_db do |db|
       sdb = sql_db_of(db)
       ENV["TPDB_SLOW_QUERY_MS"] = "999999"
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
       db.scalar "SELECT 1"
-      sdb.slow_queries_total.should eq 0
+      assert_equal 0, sdb.slow_queries_total
     ensure
       ENV.delete("TPDB_SLOW_QUERY_MS")
     end
   end
 end
+

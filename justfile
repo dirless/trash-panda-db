@@ -11,9 +11,10 @@ version := `grep '^version:' shard.yml | sed 's/version: *//'`
 default:
     @just --list
 
-# Run the full test suite
+# Run the full test suite (Minitest specs, then the crystal-db conformance suite)
 test:
-    crystal spec --no-color
+    crystal run spec/minitest_entry.cr --no-color
+    crystal run spec/db_spec.cr --no-color
 
 # Fast debug build (no-debug keeps symbols out of DWARF to speed up link)
 build-dev:

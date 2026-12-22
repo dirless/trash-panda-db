@@ -4,3 +4,7 @@ shards:
     git: https://github.com/crystal-lang/crystal-db.git
     version: 0.14.0
 
+  minitest:
+    git: https://github.com/ysbaddaden/minitest.cr.git
+    version: 1.6.2
+

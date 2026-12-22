@@ -30,8 +30,8 @@ ensure
   cnn.release if cnn
 end
 
-describe "BTree leaf-chain isolation" do
-  it "scan of table A never returns rows from table B" do
+class BTreeLeafChainIsolationTest < TPDBTest
+  def test_scan_of_table_a_never_returns_rows_from_table_b
     with_mem_db do |db|
       db.exec "CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, ip TEXT NOT NULL)"
       db.exec "CREATE TABLE health_checks (id INTEGER PRIMARY KEY, node_id INTEGER, status TEXT, response_time_ms INTEGER)"
@@ -57,17 +57,17 @@ describe "BTree leaf-chain isolation" do
 
       # Verify: nodes scan returns exactly 2 rows with correct types
       node_rows = db.query_all "SELECT id, name, ip FROM nodes", as: {Int64, String, String}
-      node_rows.size.should eq(2)
+      assert_equal 2, node_rows.size
       node_rows.each do |id, name, ip|
-        id.should be_a(Int64)
-        name.should be_a(String)
-        ip.should be_a(String)
-        name.should start_with("worker-")
+        assert id.is_a?(Int64)
+        assert name.is_a?(String)
+        assert ip.is_a?(String)
+        assert name.starts_with?("worker-")
       end
     end
   end
 
-  it "scan returns correct rows after heavy interleaved INSERT/DELETE cycles" do
+  def test_scan_returns_correct_rows_after_heavy_interleaved_insert_delete_cycles
     with_mem_db do |db|
       db.exec "CREATE TABLE small (id INTEGER PRIMARY KEY, val TEXT NOT NULL)"
       db.exec "CREATE TABLE big (id INTEGER PRIMARY KEY, payload TEXT, owner_id INTEGER)"
@@ -86,22 +86,22 @@ describe "BTree leaf-chain isolation" do
 
       # Verify small table is intact
       small_rows = db.query_all "SELECT id, val FROM small ORDER BY id", as: {Int64, String}
-      small_rows.size.should eq(5)
+      assert_equal 5, small_rows.size
       small_rows.each_with_index do |(id, val), i|
-        val.should eq("item-#{i}")
+        assert_equal "item-#{i}", val
       end
 
       # Verify big table only has surviving rows
       big_count = db.scalar("SELECT COUNT(*) FROM big").as(Int64)
-      big_count.should be > 0
+      assert big_count > 0
       # All surviving payload values should start with "payload-"
       db.query_all("SELECT payload FROM big LIMIT 50", as: String).each do |p|
-        p.should start_with("payload-")
+        assert p.starts_with?("payload-")
       end
     end
   end
 
-  it "file-backed DB survives restart with multiple tables and pruning" do
+  def test_file_backed_db_survives_restart_with_multiple_tables_and_pruning
     cleanup_iso_db
 
     # Phase 1: create and populate
@@ -130,17 +130,17 @@ describe "BTree leaf-chain isolation" do
     # Phase 2: reopen and verify
     DB.open "trashpanda:#{BTREE_ISO_DB}" do |db|
       nodes = db.query_all "SELECT id, name, ip FROM nodes ORDER BY id", as: {Int64, String, String}
-      nodes.size.should eq(2)
-      nodes.map(&.[1]).should eq(["n1", "n2"])
+      assert_equal 2, nodes.size
+      assert_equal ["n1", "n2"], nodes.map(&.[1])
 
       statuses = db.query_all "SELECT DISTINCT status FROM checks", as: String
-      statuses.should eq(["up"])
+      assert_equal ["up"], statuses
     end
 
     cleanup_iso_db
   end
 
-  it "wide rows causing splits do not corrupt other tables' leaf chains" do
+  def test_wide_rows_causing_splits_do_not_corrupt_other_tables
     with_mem_db do |db|
       db.exec "CREATE TABLE meta (id INTEGER PRIMARY KEY, key TEXT NOT NULL, value TEXT NOT NULL)"
       db.exec "CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT NOT NULL)"
@@ -163,11 +163,11 @@ describe "BTree leaf-chain isolation" do
 
       # meta table should be untouched
       meta = db.query_all "SELECT key, value FROM meta ORDER BY key", as: {String, String}
-      meta.should eq([{"status", "ok"}, {"version", "1.0"}])
+      assert_equal [{"status", "ok"}, {"version", "1.0"}], meta
     end
   end
 
-  it "UPDATE on one table does not leak rows into another" do
+  def test_update_on_one_table_does_not_leak_rows_into_another
     with_mem_db do |db|
       db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
       db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
@@ -180,19 +180,19 @@ describe "BTree leaf-chain isolation" do
 
       # Table a should be unchanged
       a_rows = db.query_all "SELECT id, name FROM a ORDER BY id", as: {Int64, String}
-      a_rows.size.should eq(3)
-      a_rows.map(&.[1]).should eq(["a-0", "a-1", "a-2"])
+      assert_equal 3, a_rows.size
+      assert_equal ["a-0", "a-1", "a-2"], a_rows.map(&.[1])
 
       # Table b should have all 50 rows with updated names
       b_rows = db.query_all "SELECT id, name FROM b ORDER BY id", as: {Int64, String}
-      b_rows.size.should eq(50)
+      assert_equal 50, b_rows.size
       b_rows.each do |id, name|
-        name.should match(/^b-\d+-z+-updated$/)
+        assert_match /^b-\d+-z+-updated$/, name
       end
     end
   end
 
-  it "ALTER TABLE ADD COLUMN rewriting rows does not corrupt other tables" do
+  def test_alter_table_add_column_rewriting_rows_does_not_corrupt_other_tables
     with_mem_db do |db|
       db.exec "CREATE TABLE targets (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
       db.exec "CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT NOT NULL)"
@@ -207,15 +207,16 @@ describe "BTree leaf-chain isolation" do
 
       # Verify targets got the new column
       targets = db.query_all "SELECT id, name, status FROM targets ORDER BY id", as: {Int64, String, String}
-      targets.size.should eq(2)
-      targets.each { |_, _, status| status.should eq("active") }
+      assert_equal 2, targets.size
+      targets.each { |_, _, status| assert_equal "active", status }
 
       # Verify logs are untouched
       log_count = db.scalar("SELECT COUNT(*) FROM logs").as(Int64)
-      log_count.should eq(100)
+      assert_equal 100, log_count
 
       first_log = db.query_one("SELECT msg FROM logs WHERE id = 1", as: String)
-      first_log.should start_with("log-0-")
+      assert first_log.starts_with?("log-0-")
     end
   end
 end
+

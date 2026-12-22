@@ -1,170 +1,168 @@
 require "./spec_helper"
 
-describe TrashPandaDB::Storage::Pager do
-  describe "in-memory mode (nil path)" do
-    it "starts with page_count 1 (page 1 reserved for catalog)" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      pager.page_count.should eq 1_u32
+class TrashPandaDBStoragePagerInMemoryModeNilPathTest < TPDBTest
+  def test_starts_with_page_count_1_page_1_reserved_for_catalog
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    assert_equal 1_u32, pager.page_count
+  end
+
+  def test_allocate_page_increments_page_count_starts_from_2_page_1_is_catalog
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    assert_equal 2_u32, pager.allocate_page
+    assert_equal 3_u32, pager.allocate_page
+    assert_equal 3_u32, pager.page_count
+  end
+
+  def test_read_page_returns_zeroed_buffer_for_new_page
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.allocate_page
+    data = pager.read_page(1_u32)
+    assert_equal TrashPandaDB::Storage::PAGE_SIZE, data.size
+    assert data.all?(&.zero?)
+  end
+
+  def test_write_and_read_page_round_trips
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.allocate_page
+    buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xCA_u8)
+    pager.write_page(1_u32, buf)
+    result = pager.read_page(1_u32)
+    assert_equal 0xCA_u8, result[0]
+  end
+
+  def test_write_page_extends_page_count_when_page_no_page_count
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x01_u8)
+    pager.write_page(3_u32, buf)
+    assert_equal 3_u32, pager.page_count
+  end
+
+  def test_commit_promotes_dirty_to_committed
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x55_u8)
+    pager.write_page(1_u32, buf)
+    pager.commit
+    result = pager.read_page(1_u32)
+    assert_equal 0x55_u8, result[0]
+  end
+
+  def test_rollback_discards_dirty_writes
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xAA_u8)
+    pager.write_page(1_u32, buf)
+    pager.rollback
+    result = pager.read_page(1_u32)
+    assert result.all?(&.zero?)
+  end
+
+  def test_rollback_preserves_previously_committed_data
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    buf1 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x11_u8)
+    pager.write_page(1_u32, buf1)
+    pager.commit
+
+    buf2 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x22_u8)
+    pager.write_page(1_u32, buf2)
+    pager.rollback
+
+    result = pager.read_page(1_u32)
+    assert_equal 0x11_u8, result[0]
+  end
+
+  def test_multiple_pages_are_isolated
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    (1_u32..4_u32).each do |n|
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, n.to_u8)
+      pager.write_page(n, buf)
     end
-
-    it "allocate_page increments page_count (starts from 2, page 1 is catalog)" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      pager.allocate_page.should eq 2_u32
-      pager.allocate_page.should eq 3_u32
-      pager.page_count.should eq 3_u32
-    end
-
-    it "read_page returns zeroed buffer for new page" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      pager.allocate_page
-      data = pager.read_page(1_u32)
-      data.size.should eq TrashPandaDB::Storage::PAGE_SIZE
-      data.all?(&.zero?).should be_true
-    end
-
-    it "write and read page round-trips" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      pager.allocate_page
-      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xCA_u8)
-      pager.write_page(1_u32, buf)
-      result = pager.read_page(1_u32)
-      result[0].should eq 0xCA_u8
-    end
-
-    it "write_page extends page_count when page_no > page_count" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x01_u8)
-      pager.write_page(3_u32, buf)
-      pager.page_count.should eq 3_u32
-    end
-
-    it "commit promotes dirty to committed" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x55_u8)
-      pager.write_page(1_u32, buf)
-      pager.commit
-      result = pager.read_page(1_u32)
-      result[0].should eq 0x55_u8
-    end
-
-    it "rollback discards dirty writes" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xAA_u8)
-      pager.write_page(1_u32, buf)
-      pager.rollback
-      result = pager.read_page(1_u32)
-      result.all?(&.zero?).should be_true
-    end
-
-    it "rollback preserves previously committed data" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      buf1 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x11_u8)
-      pager.write_page(1_u32, buf1)
-      pager.commit
-
-      buf2 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x22_u8)
-      pager.write_page(1_u32, buf2)
-      pager.rollback
-
-      result = pager.read_page(1_u32)
-      result[0].should eq 0x11_u8
-    end
-
-    it "multiple pages are isolated" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      (1_u32..4_u32).each do |n|
-        buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, n.to_u8)
-        pager.write_page(n, buf)
-      end
-      pager.commit
-      (1_u32..4_u32).each do |n|
-        pager.read_page(n)[0].should eq n.to_u8
-      end
-    end
-
-    it "raises on page_no 0" do
-      pager = TrashPandaDB::Storage::Pager.new(nil)
-      expect_raises(ArgumentError) { pager.read_page(0_u32) }
-      expect_raises(ArgumentError) { pager.write_page(0_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE)) }
+    pager.commit
+    (1_u32..4_u32).each do |n|
+      assert_equal n.to_u8, pager.read_page(n)[0]
     end
   end
 
-  describe "file-backed mode" do
-    it "creates DB file with correct magic" do
-      with_tmp_path do |path|
-        pager = TrashPandaDB::Storage::Pager.new(path)
-        pager.close
-        File.exists?(path).should be_true
-        magic = File.read(path)[0, 8]
-        magic.should eq TrashPandaDB::Storage::DB_MAGIC
-      end
+  def test_raises_on_page_no_0
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    assert_raises(ArgumentError) { pager.read_page(0_u32) }
+    assert_raises(ArgumentError) { pager.write_page(0_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE)) }
+  end
+end
+
+class TrashPandaDBStoragePagerFileBackedModeTest < TPDBTest
+  def test_creates_db_file_with_correct_magic
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.close
+      assert File.exists?(path)
+      magic = File.read(path)[0, 8]
+      assert_equal TrashPandaDB::Storage::DB_MAGIC, magic
     end
+  end
 
-    it "write + commit + reopen preserves data" do
-      with_tmp_path do |path|
-        pager1 = TrashPandaDB::Storage::Pager.new(path)
-        buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE)
-        buf[0] = 0xBB_u8
-        buf[1] = 0xCC_u8
-        pager1.write_page(1_u32, buf)
-        pager1.commit
-        pager1.checkpoint
-        pager1.close
+  def test_write_commit_reopen_preserves_data
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE)
+      buf[0] = 0xBB_u8
+      buf[1] = 0xCC_u8
+      pager1.write_page(1_u32, buf)
+      pager1.commit
+      pager1.checkpoint
+      pager1.close
 
-        pager2 = TrashPandaDB::Storage::Pager.new(path)
-        result = pager2.read_page(1_u32)
-        result[0].should eq 0xBB_u8
-        result[1].should eq 0xCC_u8
-        pager2.close
-      end
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = pager2.read_page(1_u32)
+      assert_equal 0xBB_u8, result[0]
+      assert_equal 0xCC_u8, result[1]
+      pager2.close
     end
+  end
 
-    it "page_count is persisted across reopen" do
-      with_tmp_path do |path|
-        pager1 = TrashPandaDB::Storage::Pager.new(path)
-        3.times { pager1.allocate_page }
-        (1_u32..3_u32).each do |n|
-          pager1.write_page(n, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, n.to_u8))
-        end
-        pager1.commit
-        pager1.checkpoint
-        pager1.close
-
-        pager2 = TrashPandaDB::Storage::Pager.new(path)
-        pager2.page_count.should eq 4_u32  # 1 (catalog) + 3 allocations
-        pager2.close
+  def test_page_count_is_persisted_across_reopen
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      3.times { pager1.allocate_page }
+      (1_u32..3_u32).each do |n|
+        pager1.write_page(n, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, n.to_u8))
       end
+      pager1.commit
+      pager1.checkpoint
+      pager1.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 4_u32, pager2.page_count  # 1 (catalog) + 3 allocations
+      pager2.close
     end
+  end
 
-    it "WAL replay on crash-reopen returns committed data" do
-      with_tmp_path do |path|
-        pager1 = TrashPandaDB::Storage::Pager.new(path)
-        buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xEE_u8)
-        pager1.write_page(1_u32, buf)
-        pager1.commit
-        # do NOT checkpoint — simulates crash after WAL commit but before checkpoint
-        pager1.close
+  def test_wal_replay_on_crash_reopen_returns_committed_data
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xEE_u8)
+      pager1.write_page(1_u32, buf)
+      pager1.commit
+      # do NOT checkpoint — simulates crash after WAL commit but before checkpoint
+      pager1.close
 
-        pager2 = TrashPandaDB::Storage::Pager.new(path)
-        result = pager2.read_page(1_u32)
-        result[0].should eq 0xEE_u8
-        pager2.close
-      end
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = pager2.read_page(1_u32)
+      assert_equal 0xEE_u8, result[0]
+      pager2.close
     end
+  end
 
-    it "rollback does not persist data across reopen" do
-      with_tmp_path do |path|
-        pager1 = TrashPandaDB::Storage::Pager.new(path)
-        buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xFF_u8)
-        pager1.write_page(1_u32, buf)
-        pager1.rollback
-        pager1.close
+  def test_rollback_does_not_persist_data_across_reopen
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xFF_u8)
+      pager1.write_page(1_u32, buf)
+      pager1.rollback
+      pager1.close
 
-        pager2 = TrashPandaDB::Storage::Pager.new(path)
-        result = pager2.read_page(1_u32)
-        result.all?(&.zero?).should be_true
-        pager2.close
-      end
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = pager2.read_page(1_u32)
+      assert result.all?(&.zero?)
+      pager2.close
     end
   end
 end

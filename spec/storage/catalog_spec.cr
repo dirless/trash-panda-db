@@ -1,7 +1,7 @@
 require "./spec_helper"
 
-describe TrashPandaDB::Storage::Catalog do
-  it "round-trips a table schema" do
+class TrashPandaDBStorageCatalogTest < TPDBTest
+  def test_round_trips_a_table_schema
     # Create a temporary file-backed pager
     with_tmp_path do |path|
       pager = TrashPandaDB::Storage::Pager.new(path)
@@ -28,18 +28,19 @@ describe TrashPandaDB::Storage::Catalog do
       result = TrashPandaDB::Storage::Catalog.load(pager2)
       entries = result[:tables]
 
-      entries.size.should eq 1
-      entries.has_key?("users").should be_true
+      assert_equal 1, entries.size
+      assert entries.has_key?("users")
       info = entries["users"]
-      info[:schema].name.should eq "users"
-      info[:schema].cols.size.should eq 2
-      info[:schema].cols[0].name.should eq "id"
-      info[:schema].cols[1].name.should eq "name"
-      info[:next_rowid].should eq 5_i64
-      info[:root_page].should eq root
+      assert_equal "users", info[:schema].name
+      assert_equal 2, info[:schema].cols.size
+      assert_equal "id", info[:schema].cols[0].name
+      assert_equal "name", info[:schema].cols[1].name
+      assert_equal 5_i64, info[:next_rowid]
+      assert_equal root, info[:root_page]
 
       pager.close
       pager2.close
     end
   end
 end
+

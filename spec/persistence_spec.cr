@@ -11,46 +11,51 @@ private def cleanup_persist
   File.delete("#{PERSIST_DB}-wal") rescue nil
 end
 
-describe "Persistence" do
-  before_each { cleanup_persist }
-  after_each  { cleanup_persist }
+class PersistenceTest < TPDBTest
+  def setup
+    cleanup_persist
+  end
 
-  it "saves and restores table data" do
+  def teardown
+    cleanup_persist
+  end
+
+  def test_saves_and_restores_table_data
     open_persist_db do |db|
       db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)"
       db.exec "INSERT INTO users (name, age) VALUES (?, ?)", "Alice", 30
       db.exec "INSERT INTO users (name, age) VALUES (?, ?)", "Bob", 25
       names = db.query_all "SELECT name FROM users", as: String
-      names.should eq(["Alice", "Bob"])
+      assert_equal ["Alice", "Bob"], names
     end
 
     open_persist_db do |db|
       names = db.query_all "SELECT name FROM users", as: String
-      names.should eq(["Alice", "Bob"])
+      assert_equal ["Alice", "Bob"], names
       ages = db.query_all "SELECT age FROM users ORDER BY name", as: Int32
-      ages.should eq([30, 25])
+      assert_equal [30, 25], ages
     end
   end
 
-  it "preserves autoincrement state" do
+  def test_preserves_autoincrement_state
     open_persist_db do |db|
       db.exec "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "INSERT INTO items (name) VALUES (?)", "item1"
       db.exec "INSERT INTO items (name) VALUES (?)", "item2"
       db.exec "INSERT INTO items (name) VALUES (?)", "item3"
       ids = db.query_all "SELECT id FROM items ORDER BY id", as: Int64
-      ids.should eq([1_i64, 2_i64, 3_i64])
+      assert_equal [1_i64, 2_i64, 3_i64], ids
     end
 
     open_persist_db do |db|
       db.exec "INSERT INTO items (name) VALUES (?)", "item4"
       db.exec "INSERT INTO items (name) VALUES (?)", "item5"
       ids = db.query_all "SELECT id FROM items ORDER BY id", as: Int64
-      ids.should eq([1_i64, 2_i64, 3_i64, 4_i64, 5_i64])
+      assert_equal [1_i64, 2_i64, 3_i64, 4_i64, 5_i64], ids
     end
   end
 
-  it "handles multiple tables" do
+  def test_handles_multiple_tables
     open_persist_db do |db|
       db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, user_id INTEGER)"
@@ -60,13 +65,13 @@ describe "Persistence" do
 
     open_persist_db do |db|
       user_name = db.query_one "SELECT name FROM users", as: String
-      user_name.should eq("Alice")
+      assert_equal "Alice", user_name
       post_title = db.query_one "SELECT title FROM posts", as: String
-      post_title.should eq("First post")
+      assert_equal "First post", post_title
     end
   end
 
-  it "multi-page catalog: schema larger than 4 KB is persisted correctly" do
+  def test_multi_page_catalog_schema_larger_than_4_kb_is_persisted_correctly
     # Create enough tables with long column lists to exceed one catalog page (4 KB).
     open_persist_db do |db|
       20.times do |t|
@@ -79,12 +84,12 @@ describe "Persistence" do
     open_persist_db do |db|
       20.times do |t|
         val = db.query_one("SELECT col1 FROM tbl#{t} WHERE id = 1", as: String)
-        val.should eq "value_#{t}"
+        assert_equal "value_#{t}", val
       end
     end
   end
 
-  it "indexes are restored after reopen" do
+  def test_indexes_are_restored_after_reopen
     open_persist_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "CREATE INDEX idx_name ON t(name)"
@@ -94,7 +99,8 @@ describe "Persistence" do
 
     open_persist_db do |db|
       name = db.query_one("SELECT name FROM t WHERE name = 'Alice'", as: String)
-      name.should eq "Alice"
+      assert_equal "Alice", name
     end
   end
 end
+

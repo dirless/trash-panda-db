@@ -1,7 +1,7 @@
 require "./spec_helper"
 
-describe "Serialization Debug" do
-  it "debugs serialization process" do
+class SerializationDebugTest < TPDBTest
+  def test_debugs_serialization_process
     File.delete(DB_FILENAME) rescue nil
     File.delete("#{DB_FILENAME}-wal") rescue nil
 
@@ -18,7 +18,8 @@ describe "Serialization Debug" do
 
       File.open(DB_FILENAME, "rb") do |file|
         # Read and display first 100 bytes in hex
-        content = file.read_bytes(100)
+        content = Bytes.new(100)
+        file.read_fully(content)
         hex_content = content.map { |b| b.to_s(16).rjust(2, '0') }.join(" ")
         puts "First 100 bytes (hex): #{hex_content}"
       end
@@ -33,3 +34,4 @@ describe "Serialization Debug" do
     end
   end
 end
+

@@ -4,25 +4,25 @@ def make_pager
   TrashPandaDB::Storage::Pager.new(nil)  # in-memory
 end
 
-describe TrashPandaDB::Storage::BTree do
-  it "inserts and searches single entry" do
+class TrashPandaDBStorageBTreeTest < TPDBTest
+  def test_inserts_and_searches_single_entry
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
     key = Bytes[1, 2, 3]
     val = Bytes[9, 8, 7]
     tree.insert(key, val)
-    tree.search(key).not_nil!.to_a.should eq val.to_a
+    assert_equal val.to_a, tree.search(key).not_nil!.to_a
   end
 
-  it "returns nil for missing key" do
+  def test_returns_nil_for_missing_key
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
-    tree.search(Bytes[1]).should be_nil
+    assert_nil tree.search(Bytes[1])
   end
 
-  it "scans entries in key order" do
+  def test_scans_entries_in_key_order
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -30,10 +30,10 @@ describe TrashPandaDB::Storage::BTree do
     100.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[i.to_u8]) }
     keys = [] of Int64
     tree.scan { |k, _| keys << codec.decode_key(k) }
-    keys.should eq (0...100).map(&.to_i64)
+    assert_equal (0...100).map(&.to_i64), keys
   end
 
-  it "deletes entries" do
+  def test_deletes_entries
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -41,11 +41,11 @@ describe TrashPandaDB::Storage::BTree do
     tree.insert(codec.encode_key(1_i64), Bytes[1])
     tree.insert(codec.encode_key(2_i64), Bytes[2])
     tree.delete(codec.encode_key(1_i64))
-    tree.search(codec.encode_key(1_i64)).should be_nil
-    tree.search(codec.encode_key(2_i64)).should_not be_nil
+    assert_nil tree.search(codec.encode_key(1_i64))
+    refute_nil tree.search(codec.encode_key(2_i64))
   end
 
-  it "handles insertions that cause leaf splits" do
+  def test_handles_insertions_that_cause_leaf_splits
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -57,37 +57,35 @@ describe TrashPandaDB::Storage::BTree do
     end
     count = 0
     tree.scan { |_, _| count += 1 }
-    count.should eq 500
+    assert_equal 500, count
     # Verify a sample
-    tree.search(codec.encode_key(250_i64)).not_nil![0].should eq (250 % 256).to_u8
+    assert_equal (250 % 256).to_u8, tree.search(codec.encode_key(250_i64)).not_nil![0]
   end
 
-  it "updates an entry" do
+  def test_updates_an_entry
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
     codec = TrashPandaDB::Storage::RowCodec
     tree.insert(codec.encode_key(1_i64), Bytes[1])
     tree.update(codec.encode_key(1_i64), Bytes[42])
-    tree.search(codec.encode_key(1_i64)).not_nil![0].should eq 42_u8
+    assert_equal 42_u8, tree.search(codec.encode_key(1_i64)).not_nil![0]
   end
 
-  it "raises DuplicateKeyError on duplicate insert" do
+  def test_raises_duplicatekeyerror_on_duplicate_insert
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
     codec = TrashPandaDB::Storage::RowCodec
     tree.insert(codec.encode_key(1_i64), Bytes[1])
-    expect_raises(TrashPandaDB::Storage::DuplicateKeyError) do
+    assert_raises(TrashPandaDB::Storage::DuplicateKeyError) do
       tree.insert(codec.encode_key(1_i64), Bytes[2])
     end
     # Original value must still be intact
-    tree.search(codec.encode_key(1_i64)).not_nil![0].should eq 1_u8
+    assert_equal 1_u8, tree.search(codec.encode_key(1_i64)).not_nil![0]
   end
 
-  # ── Overflow page tests ───────────────────────────────────────────────────
-
-  it "stores and retrieves a value larger than one page (single overflow page)" do
+  def test_stores_and_retrieves_a_value_larger_than_one_page_single_overflow_page
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -96,11 +94,11 @@ describe TrashPandaDB::Storage::BTree do
     val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i - 8, 0xAB_u8)
     tree.insert(key, val)
     result = tree.search(key).not_nil!
-    result.size.should eq val.size
-    result.should eq val
+    assert_equal val.size, result.size
+    assert_equal val, result
   end
 
-  it "stores and retrieves a value spanning multiple overflow pages" do
+  def test_stores_and_retrieves_a_value_spanning_multiple_overflow_pages
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -109,11 +107,11 @@ describe TrashPandaDB::Storage::BTree do
     val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 3, 0xCD_u8)
     tree.insert(key, val)
     result = tree.search(key).not_nil!
-    result.size.should eq val.size
-    result.should eq val
+    assert_equal val.size, result.size
+    assert_equal val, result
   end
 
-  it "includes overflow values in scan" do
+  def test_includes_overflow_values_in_scan
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -124,12 +122,12 @@ describe TrashPandaDB::Storage::BTree do
     tree.insert(codec.encode_key(2_i64), large_val)
     seen = {} of Int64 => Bytes
     tree.scan { |k, v| seen[codec.decode_key(k)] = v }
-    seen.size.should eq 2
-    seen[1_i64].should eq small_val
-    seen[2_i64].should eq large_val
+    assert_equal 2, seen.size
+    assert_equal small_val, seen[1_i64]
+    assert_equal large_val, seen[2_i64]
   end
 
-  it "deletes a key with an overflow value" do
+  def test_deletes_a_key_with_an_overflow_value
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -137,10 +135,10 @@ describe TrashPandaDB::Storage::BTree do
     val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x11_u8)
     tree.insert(key, val)
     tree.delete(key)
-    tree.search(key).should be_nil
+    assert_nil tree.search(key)
   end
 
-  it "updates a key with an overflow value (old chain freed, new value readable)" do
+  def test_updates_a_key_with_an_overflow_value_old_chain_freed_new_value_readable
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -150,10 +148,10 @@ describe TrashPandaDB::Storage::BTree do
     tree.insert(key, val1)
     tree.update(key, val2)
     result = tree.search(key).not_nil!
-    result.should eq val2
+    assert_equal val2, result
   end
 
-  it "handles a leaf split where the new cell is an overflow cell" do
+  def test_handles_a_leaf_split_where_the_new_cell_is_an_overflow_cell
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -164,12 +162,12 @@ describe TrashPandaDB::Storage::BTree do
     # Now insert a large value that forces an overflow + split
     large_val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x55_u8)
     tree.insert(codec.encode_key(9999_i64), large_val)
-    tree.search(codec.encode_key(9999_i64)).not_nil!.should eq large_val
+    assert_equal large_val, tree.search(codec.encode_key(9999_i64)).not_nil!
     # All small values still readable
-    n.times { |i| tree.search(codec.encode_key(i.to_i64)).should_not be_nil }
+    n.times { |i| refute_nil tree.search(codec.encode_key(i.to_i64)) }
   end
 
-  it "page count does not grow on repeated delete-all + re-insert cycles" do
+  def test_page_count_does_not_grow_on_repeated_delete_all_re_insert_cycles
     pager = make_pager
     root  = TrashPandaDB::Storage::BTree.create(pager)
     tree  = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -191,16 +189,16 @@ describe TrashPandaDB::Storage::BTree do
       n.times { |i| tree.delete(codec.encode_key(i.to_i64)) }
       n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(80, (i % 256).to_u8)) }
       pager.commit
-      pager.page_count.should eq stable
+      assert_equal stable, pager.page_count
     end
 
     # Data must still be correct after all cycles.
     found = [] of Int64
     tree.scan { |k, _| found << codec.decode_key(k) }
-    found.should eq (0...n).map(&.to_i64)
+    assert_equal (0...n).map(&.to_i64), found
   end
 
-  it "mixes inline and overflow values on the same leaf" do
+  def test_mixes_inline_and_overflow_values_on_the_same_leaf
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
@@ -210,8 +208,9 @@ describe TrashPandaDB::Storage::BTree do
     tree.insert(codec.encode_key(1_i64), small)
     tree.insert(codec.encode_key(2_i64), large)
     tree.insert(codec.encode_key(3_i64), small)
-    tree.search(codec.encode_key(1_i64)).not_nil!.should eq small
-    tree.search(codec.encode_key(2_i64)).not_nil!.should eq large
-    tree.search(codec.encode_key(3_i64)).not_nil!.should eq small
+    assert_equal small, tree.search(codec.encode_key(1_i64)).not_nil!
+    assert_equal large, tree.search(codec.encode_key(2_i64)).not_nil!
+    assert_equal small, tree.search(codec.encode_key(3_i64)).not_nil!
   end
 end
+

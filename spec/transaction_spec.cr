@@ -7,188 +7,186 @@ private def cleanup_tx
   File.delete("#{TX_DB}-wal") rescue nil
 end
 
-describe "Transactions" do
-  describe "basic commit and rollback" do
-    it "committed inserts are visible after commit" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          tx.connection.exec "INSERT INTO t (v) VALUES (?)", "hello"
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(1_i64)
+class TransactionsBasicCommitAndRollbackTest < TPDBTest
+  def test_committed_inserts_are_visible_after_commit
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        tx.connection.exec "INSERT INTO t (v) VALUES (?)", "hello"
       end
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
     end
+  end
 
-    it "rolled-back inserts are not visible" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          tx.connection.exec "INSERT INTO t (v) VALUES (?)", "hello"
-          tx.rollback
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(0_i64)
+  def test_rolled_back_inserts_are_not_visible
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        tx.connection.exec "INSERT INTO t (v) VALUES (?)", "hello"
+        tx.rollback
       end
+      assert_equal 0_i64, db.scalar("SELECT COUNT(*) FROM t")
     end
+  end
 
-    it "committed updates are visible after commit" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "old"
-        db.transaction do |tx|
-          tx.connection.exec "UPDATE t SET v = ? WHERE v = ?", "new", "old"
-        end
-        db.scalar("SELECT v FROM t").should eq("new")
+  def test_committed_updates_are_visible_after_commit
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "old"
+      db.transaction do |tx|
+        tx.connection.exec "UPDATE t SET v = ? WHERE v = ?", "new", "old"
       end
+      assert_equal "new", db.scalar("SELECT v FROM t")
     end
+  end
 
-    it "rolled-back updates are not visible" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "old"
-        db.transaction do |tx|
-          tx.connection.exec "UPDATE t SET v = ? WHERE v = ?", "new", "old"
-          tx.rollback
-        end
-        db.scalar("SELECT v FROM t").should eq("old")
+  def test_rolled_back_updates_are_not_visible
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "old"
+      db.transaction do |tx|
+        tx.connection.exec "UPDATE t SET v = ? WHERE v = ?", "new", "old"
+        tx.rollback
       end
+      assert_equal "old", db.scalar("SELECT v FROM t")
     end
+  end
 
-    it "committed deletes are visible after commit" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "gone"
-        db.transaction do |tx|
-          tx.connection.exec "DELETE FROM t WHERE v = ?", "gone"
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(0_i64)
+  def test_committed_deletes_are_visible_after_commit
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "gone"
+      db.transaction do |tx|
+        tx.connection.exec "DELETE FROM t WHERE v = ?", "gone"
       end
+      assert_equal 0_i64, db.scalar("SELECT COUNT(*) FROM t")
     end
+  end
 
-    it "rolled-back deletes are not visible" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "kept"
-        db.transaction do |tx|
-          tx.connection.exec "DELETE FROM t WHERE v = ?", "kept"
-          tx.rollback
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(1_i64)
+  def test_rolled_back_deletes_are_not_visible
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "kept"
+      db.transaction do |tx|
+        tx.connection.exec "DELETE FROM t WHERE v = ?", "kept"
+        tx.rollback
+      end
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+end
+
+class TransactionsReadYourOwnWritesWithinATransactionTest < TPDBTest
+  def test_sees_inserted_rows_within_the_same_transaction
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES (?)", "a"
+        conn.exec "INSERT INTO t (v) VALUES (?)", "b"
+        count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
+        assert_equal 2_i64, count
       end
     end
   end
 
-  describe "read-your-own-writes within a transaction" do
-    it "sees inserted rows within the same transaction" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          conn = tx.connection
-          conn.exec "INSERT INTO t (v) VALUES (?)", "a"
-          conn.exec "INSERT INTO t (v) VALUES (?)", "b"
-          count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
-          count.should eq(2_i64)
-        end
-      end
-    end
-
-    it "sees updated rows within the same transaction" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "before"
-        db.transaction do |tx|
-          conn = tx.connection
-          conn.exec "UPDATE t SET v = ? WHERE v = ?", "after", "before"
-          val = conn.scalar("SELECT v FROM t").as(String)
-          val.should eq("after")
-        end
-      end
-    end
-
-    it "sees deleted rows gone within the same transaction" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "remove_me"
-        db.transaction do |tx|
-          conn = tx.connection
-          conn.exec "DELETE FROM t WHERE v = ?", "remove_me"
-          count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
-          count.should eq(0_i64)
-        end
+  def test_sees_updated_rows_within_the_same_transaction
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "before"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "UPDATE t SET v = ? WHERE v = ?", "after", "before"
+        val = conn.scalar("SELECT v FROM t").as(String)
+        assert_equal "after", val
       end
     end
   end
 
-  describe "savepoints" do
-    it "nested savepoint commit keeps changes" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          conn = tx.connection
-          conn.exec "INSERT INTO t (v) VALUES (?)", "outer"
-          conn.exec "SAVEPOINT sp1"
-          conn.exec "INSERT INTO t (v) VALUES (?)", "inner"
-          conn.exec "RELEASE SAVEPOINT sp1"
-          count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
-          count.should eq(2_i64)
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(2_i64)
-      end
-    end
-
-    it "savepoint rollback discards only the nested changes" do
-      with_mem_db do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          conn = tx.connection
-          conn.exec "INSERT INTO t (v) VALUES (?)", "outer"
-          conn.exec "SAVEPOINT sp1"
-          conn.exec "INSERT INTO t (v) VALUES (?)", "inner"
-          conn.exec "ROLLBACK TO sp1"
-          count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
-          count.should eq(1_i64)
-        end
-        db.scalar("SELECT COUNT(*) FROM t").should eq(1_i64)
+  def test_sees_deleted_rows_gone_within_the_same_transaction
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "remove_me"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "DELETE FROM t WHERE v = ?", "remove_me"
+        count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
+        assert_equal 0_i64, count
       end
     end
   end
+end
 
-  describe "persistence" do
-    it "committed transaction data survives reopen" do
-      cleanup_tx
-      DB.open "trashpanda:#{TX_DB}" do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          tx.connection.exec "INSERT INTO t (v) VALUES (?)", "persisted"
-        end
+class TransactionsSavepointsTest < TPDBTest
+  def test_nested_savepoint_commit_keeps_changes
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES (?)", "outer"
+        conn.exec "SAVEPOINT sp1"
+        conn.exec "INSERT INTO t (v) VALUES (?)", "inner"
+        conn.exec "RELEASE SAVEPOINT sp1"
+        count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
+        assert_equal 2_i64, count
       end
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
 
-      DB.open "trashpanda:#{TX_DB}" do |db|
-        val = db.scalar("SELECT v FROM t").as(String)
-        val.should eq("persisted")
+  def test_savepoint_rollback_discards_only_the_nested_changes
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES (?)", "outer"
+        conn.exec "SAVEPOINT sp1"
+        conn.exec "INSERT INTO t (v) VALUES (?)", "inner"
+        conn.exec "ROLLBACK TO sp1"
+        count = conn.scalar("SELECT COUNT(*) FROM t").as(Int64)
+        assert_equal 1_i64, count
       end
-    ensure
-      cleanup_tx
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+end
+
+class TransactionsPersistenceTest < TPDBTest
+  def test_committed_transaction_data_survives_reopen
+    cleanup_tx
+    DB.open "trashpanda:#{TX_DB}" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        tx.connection.exec "INSERT INTO t (v) VALUES (?)", "persisted"
+      end
     end
 
-    it "rolled-back transaction data does not survive reopen" do
-      cleanup_tx
-      DB.open "trashpanda:#{TX_DB}" do |db|
-        db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
-        db.exec "INSERT INTO t (v) VALUES (?)", "committed"
-        db.transaction do |tx|
-          tx.connection.exec "INSERT INTO t (v) VALUES (?)", "ephemeral"
-          tx.rollback
-        end
-      end
-
-      DB.open "trashpanda:#{TX_DB}" do |db|
-        count = db.scalar("SELECT COUNT(*) FROM t").as(Int64)
-        count.should eq(1_i64)
-        val = db.scalar("SELECT v FROM t").as(String)
-        val.should eq("committed")
-      end
-    ensure
-      cleanup_tx
+    DB.open "trashpanda:#{TX_DB}" do |db|
+      val = db.scalar("SELECT v FROM t").as(String)
+      assert_equal "persisted", val
     end
+  ensure
+    cleanup_tx
+  end
+
+  def test_rolled_back_transaction_data_does_not_survive_reopen
+    cleanup_tx
+    DB.open "trashpanda:#{TX_DB}" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES (?)", "committed"
+      db.transaction do |tx|
+        tx.connection.exec "INSERT INTO t (v) VALUES (?)", "ephemeral"
+        tx.rollback
+      end
+    end
+
+    DB.open "trashpanda:#{TX_DB}" do |db|
+      count = db.scalar("SELECT COUNT(*) FROM t").as(Int64)
+      assert_equal 1_i64, count
+      val = db.scalar("SELECT v FROM t").as(String)
+      assert_equal "committed", val
+    end
+  ensure
+    cleanup_tx
   end
 end

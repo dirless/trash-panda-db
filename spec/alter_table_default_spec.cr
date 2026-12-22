@@ -1,11 +1,7 @@
 require "./spec_helper"
 
-describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantics" do
-  # SQLite semantics: when a column is added via ALTER TABLE ADD COLUMN with
-  # NOT NULL DEFAULT x, existing rows (stored before the ALTER TABLE) behave
-  # as if they have the default value stored. TrashPandaDB must match this.
-
-  it "returns INTEGER DEFAULT value for pre-migration rows via specific column SELECT" do
+class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
+  def test_returns_integer_default_value_for_pre_migration_rows_via_specific_column_select
     with_mem_db do |db|
       db.exec "CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
       db.exec "INSERT INTO nodes VALUES (1, 'node-1')"
@@ -22,44 +18,44 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
       db.query_each("SELECT probe_failure_count FROM nodes ORDER BY id") do |rs|
         counts << rs.read(Int32?)
       end
-      counts.should eq([0, 0, 5])
+      assert_equal [0, 0, 5], counts
     end
   end
 
-  it "returns INTEGER DEFAULT value for SELECT * on pre-migration rows" do
+  def test_returns_integer_default_value_for_select_on_pre_migration_rows
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'hello')"
       db.exec "ALTER TABLE t ADD COLUMN counter INTEGER NOT NULL DEFAULT 42"
 
       row = db.query_one("SELECT id, val, counter FROM t WHERE id = 1", as: {Int64, String, Int64})
-      row[2].should eq(42_i64)
+      assert_equal 42_i64, row[2]
     end
   end
 
-  it "returns TEXT DEFAULT value for pre-migration rows" do
+  def test_returns_text_default_value_for_pre_migration_rows
     with_mem_db do |db|
       db.exec "CREATE TABLE items (id INTEGER PRIMARY KEY)"
       db.exec "INSERT INTO items VALUES (1)"
       db.exec "ALTER TABLE items ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"
 
       status = db.query_one("SELECT status FROM items WHERE id = 1", as: String)
-      status.should eq("pending")
+      assert_equal "pending", status
     end
   end
 
-  it "nullable column without DEFAULT returns nil for pre-migration rows" do
+  def test_nullable_column_without_default_returns_nil_for_pre_migration_rows
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
       db.exec "INSERT INTO t VALUES (1)"
       db.exec "ALTER TABLE t ADD COLUMN optional TEXT"
 
       val = db.query_one("SELECT optional FROM t WHERE id = 1", as: String?)
-      val.should be_nil
+      assert_nil val
     end
   end
 
-  it "WHERE clause uses DEFAULT value for pre-migration rows with NOT NULL DEFAULT" do
+  def test_where_clause_uses_default_value_for_pre_migration_rows_with_not_null_default
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'old')"
@@ -72,11 +68,11 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
       db.query_each("SELECT id FROM t WHERE score > 50") do |rs|
         results << rs.read(Int64)
       end
-      results.should eq([3_i64])
+      assert_equal [3_i64], results
     end
   end
 
-  it "ORDER BY uses DEFAULT value for pre-migration rows" do
+  def test_order_by_uses_default_value_for_pre_migration_rows
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'a')"
@@ -90,12 +86,12 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
         ids << rs.read(Int64)
       end
       # priority: 1(row4), 5(row1), 5(row2), 10(row3) — stable sort within ties
-      ids[0].should eq(4_i64)
-      ids[3].should eq(3_i64)
+      assert_equal 4_i64, ids[0]
+      assert_equal 3_i64, ids[3]
     end
   end
 
-  it "SELECT * pads pre-migration rows with DEFAULT values" do
+  def test_select_pads_pre_migration_rows_with_default_values
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)"
       db.exec "INSERT INTO t VALUES (1, 'old')"
@@ -109,13 +105,13 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
         rs.read(String)  # name
         actives << rs.read(Int64)
       end
-      ids.should eq([1_i64, 2_i64])
-      actives[0].should eq(1_i64)  # old row: DEFAULT 1
-      actives[1].should eq(0_i64)  # new row: explicitly set 0
+      assert_equal [1_i64, 2_i64], ids
+      assert_equal 1_i64, actives[0]  # old row: DEFAULT 1
+      assert_equal 0_i64, actives[1]  # new row: explicitly set 0
     end
   end
 
-  it "emulates Granite-style: non-nilable Int32 column with default on pre-migration row" do
+  def test_emulates_granite_style_non_nilable_int32_column_with_default_on_pre_migration_row
     # This test reproduces the production issue:
     # probe_failure_count INTEGER NOT NULL DEFAULT 0 was added via ALTER TABLE.
     # Old nodes (pre-migration) have no value for it. TPDB must return 0, not nil.
@@ -128,11 +124,11 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
 
       # This must NOT raise ColumnTypeMismatchError
       count = db.query_one("SELECT probe_failure_count FROM nodes WHERE id = 1", as: Int32)
-      count.should eq(0)
+      assert_equal 0, count
     end
   end
 
-  it "emulates Granite-style: Bool column with NOT NULL DEFAULT 1 on pre-migration row" do
+  def test_emulates_granite_style_bool_column_with_not_null_default_1_on_pre_migration_row
     # email_verified INTEGER NOT NULL DEFAULT 1 was added via ALTER TABLE to customer_accounts.
     # Old accounts have no value for it. TPDB must return 1 (true), not nil.
     with_mem_db do |db|
@@ -141,7 +137,8 @@ describe "ALTER TABLE ADD COLUMN NOT NULL DEFAULT — pre-migration row semantic
       db.exec "ALTER TABLE accounts ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1"
 
       val = db.query_one("SELECT email_verified FROM accounts WHERE id = 1", as: Int64)
-      val.should eq(1_i64)
+      assert_equal 1_i64, val
     end
   end
 end
+
