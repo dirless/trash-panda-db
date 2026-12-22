@@ -167,6 +167,95 @@ class TrashPandaDBStoragePagerFileBackedModeTest < TPDBTest
   end
 end
 
+# The header's version byte has to name the format the code actually writes.
+# Files created before the write_header fix say "2" while holding v3 overflow
+# pages; that label is only corrected by the next header write, never migrated.
+class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  private def header_version(path : String) : UInt32
+    buf = Bytes.new(TrashPandaDB::Storage::DB_HEADER_SIZE)
+    File.open(path, "rb") { |f| f.read_fully?(buf) }
+    IO::ByteFormat::LittleEndian.decode(UInt32, buf[TrashPandaDB::Storage::DB_VER_OFFSET, 4])
+  end
+
+  # Rewrite the version field without touching anything else, the way a file
+  # written by an older build looks on disk.
+  private def stamp_version(path : String, version : UInt32) : Nil
+    buf = Bytes.new(4)
+    IO::ByteFormat::LittleEndian.encode(version, buf)
+    File.open(path, "r+b") do |f|
+      f.seek(TrashPandaDB::Storage::DB_VER_OFFSET.to_i64)
+      f.write(buf)
+    end
+  end
+
+  def test_new_database_is_stamped_with_current_version
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.close
+
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+    end
+  end
+
+  def test_checkpoint_keeps_current_version
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x11_u8))
+      pager.commit  # commit checkpoints here, which rewrites the header
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x22_u8))
+      pager.commit
+      pager.checkpoint
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+      pager.close
+
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+    end
+  end
+
+  # The case every existing file falls into: a "2" label over v3 pages,
+  # including an overflow value that only the v3 layout can encode.
+  def test_file_labelled_v2_with_overflow_data_opens_reads_and_relabels
+    with_tmp_path do |path|
+      big_key = "row-1".to_slice
+      big     = Bytes.new(PAGE_SIZE.to_i * 2, 0x5E_u8)
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      root  = TrashPandaDB::Storage::BTree.create(pager)
+      tree  = TrashPandaDB::Storage::BTree.new(pager, root)
+      tree.insert(big_key, big)  # forces an overflow chain
+      tree.insert("row-2".to_slice, "inline".to_slice)
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      stamp_version(path, TrashPandaDB::Storage::DB_VERSION_BTREE)
+      assert_equal TrashPandaDB::Storage::DB_VERSION_BTREE, header_version(path)
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      # Opening reads the pages as-is; nothing is migrated.
+      assert_equal TrashPandaDB::Storage::DB_VERSION_BTREE, header_version(path)
+      tree2 = TrashPandaDB::Storage::BTree.new(pager2, root)
+      assert_equal big, tree2.search(big_key).not_nil!
+      assert_equal "inline".to_slice, tree2.search("row-2".to_slice).not_nil!
+
+      # The next checkpoint relabels it without disturbing the rows.
+      pager2.checkpoint
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+      pager2.close
+
+      pager3 = TrashPandaDB::Storage::Pager.new(path)
+      tree3 = TrashPandaDB::Storage::BTree.new(pager3, root)
+      assert_equal big, tree3.search(big_key).not_nil!
+      assert_equal "inline".to_slice, tree3.search("row-2".to_slice).not_nil!
+      pager3.close
+    end
+  end
+end
+
 # Durability of the directory entries that name the DB and its WAL.  Nothing in
 # user space can observe an fsync, so these pin the call paths and their
 # observable consequences instead: a create still works in a directory that

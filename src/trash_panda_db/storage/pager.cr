@@ -264,6 +264,31 @@ module TrashPandaDB::Storage
               "Delete the file and start fresh, or run: trashpandadb migrate <path>"
       end
 
+      # A newer header describes page layouts this build cannot know about.
+      # Opening it read-write would let the next checkpoint rewrite the header
+      # and reinterpret its pages in the old format, so refuse loudly instead of
+      # silently corrupting a file that is valid for the newer build.
+      if version > DB_VERSION
+        raise DB::Error.new(
+          "database file was written by a newer format (#{version} > #{DB_VERSION}); " \
+          "upgrade TrashPandaDB to open it")
+      end
+
+      # A stored version of 2 is the legacy DB_VERSION_BTREE label, not a v2
+      # payload: write_header kept stamping 2 after the overflow format landed,
+      # so every file created before that fix holds v3 pages under a v2 label.
+      # Both are readable here; deliberately no migration runs for either —
+      # moving "v2" data would rewrite correct pages and corrupt the file.
+      # (Genuine inline-only v2 cells are a strict subset of the v3 layout,
+      # since the overflow bit is simply never set, so those old files read
+      # correctly as-is too.)  The stale label is corrected to DB_VERSION by
+      # the next header write: create, checkpoint, or VACUUM's rebuild.  v1
+      # JSON is the only older format with a materially different payload, and
+      # it is rejected above.
+      unless version == DB_VERSION || version == DB_VERSION_BTREE
+        raise DB::Error.new("unsupported database format version #{version}")
+      end
+
       @page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @page_count = 1_u32 if @page_count < 1  # page 1 is reserved for the catalog
       @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[16, 4])
@@ -280,7 +305,7 @@ module TrashPandaDB::Storage
       return unless f
       buf = Bytes.new(DB_HEADER_SIZE)
       DB_MAGIC.to_slice.copy_to(buf[DB_MAGIC_OFFSET, 8])
-      IO::ByteFormat::LittleEndian.encode(DB_VERSION_BTREE, buf[DB_VER_OFFSET, 4])
+      IO::ByteFormat::LittleEndian.encode(DB_VERSION,       buf[DB_VER_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@page_count,     buf[DB_PGCOUNT_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[16, 4])
       f.seek(0)

@@ -40,8 +40,13 @@ module TrashPandaDB::Storage
   BTREE_PAGE_CATALOG   = 0x04_u8
 
   # ── Format versions ──────────────────────────────────────────────────────────
+  # A header stamped DB_VERSION_BTREE is *not* a different payload: it is the
+  # label every DB carried while the overflow format was already being written,
+  # so Pager#load_header reads it as DB_VERSION and relabels it on the next
+  # header write.  Never migrate a v2-labelled file's pages.
   DB_VERSION_JSON     = 1_u32   # old JSON blob format
-  DB_VERSION_BTREE    = 2_u32   # B+ tree format, inline values only
+  DB_VERSION_BTREE    = 2_u32   # inline-only B+ tree; also the stale label on
+                                # pre-fix v3 files (see Pager#load_header)
   DB_VERSION_OVERFLOW = 3_u32   # B+ tree format with overflow page support
 
   # ── B+ tree page header sizes ────────────────────────────────────────────────

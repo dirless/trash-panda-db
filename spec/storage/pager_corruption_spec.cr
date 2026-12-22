@@ -125,4 +125,26 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
       pager2.close
     end
   end
+
+  # A header from a newer build describes layouts this one cannot interpret;
+  # opening it read-write would rewrite its pages in the old format.
+  def test_rejects_a_header_from_a_newer_format
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+
+      newer = TrashPandaDB::Storage::DB_VERSION + 1
+      buf = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(newer, buf)
+      File.open(path, "r+b") do |f|
+        f.seek(TrashPandaDB::Storage::DB_VER_OFFSET.to_i64)
+        f.write(buf)
+      end
+
+      assert_raises_matching(
+        DB::Error,
+        /newer format \(#{newer} > #{TrashPandaDB::Storage::DB_VERSION}\)/i) do
+        TrashPandaDB::Storage::Pager.new(path)
+      end
+    end
+  end
 end
