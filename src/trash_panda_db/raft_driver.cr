@@ -68,6 +68,9 @@ class TrashPandaDB::RaftDriver < DB::Driver
         j.object do
           j.field "action", action
           j.field "sql", sql
+          if tok = ENV["TPDB_CLIENT_TOKEN"]?
+            j.field "token", tok unless tok.empty?
+          end
           unless args.empty?
             j.field "params" do
               j.array { args.each { |v| encode_value(j, v) } }

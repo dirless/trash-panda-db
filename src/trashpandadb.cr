@@ -21,6 +21,11 @@ require "./trash_panda_db/replication"
 #   {"action":"query","sql":"..."}
 #   {"action":"local_query","sql":"..."}
 #
+# Optional client-plane auth: when TPDB_CLIENT_TOKEN is set, every request must
+# carry a matching "token" field; otherwise the reply is
+# {"ok":false,"error":"unauthorized"} and the connection is closed. Unset, the
+# client port stays open, as it always was.
+#
 # Responses:
 #   {"ok":true,"role":"Leader","node_id":"...","leader_id":"...","term":N}
 #   {"ok":true,"rows_affected":N,"last_id":N}
@@ -48,6 +53,160 @@ module RaftNodeServer
       raise ArgumentError.new(
         "--peer includes this node's own ID '#{node_id}': #{self_peers.join(", ")}. Remove it."
       )
+    end
+  end
+
+  # Raised when a client request does not carry the configured token.
+  class Unauthorized < Exception
+    def initialize
+      super("unauthorized")
+    end
+  end
+
+  CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
+
+  # Addresses a peer could never be dialed at. Raft stores the announced string
+  # verbatim and dials it for every heartbeat, so a wildcard host turns into a
+  # member that can never ack a replicated entry.
+  WILDCARD_HOSTS = {"0.0.0.0", "::", "0:0:0:0:0:0:0:0"}
+
+  # The client plane owns the real authority (propose runs arbitrary SQL, join
+  # rewrites membership), so it takes an optional shared token. Read per request
+  # rather than cached so a restart is all it takes to rotate the token.
+  def self.client_token : String?
+    token = ENV[CLIENT_TOKEN_ENV]?
+    token.nil? || token.empty? ? nil : token
+  end
+
+  # Compares the whole token every time: a wrong token must not be cheaper to
+  # reject than a token that shares a prefix with the real one.
+  def self.token_matches?(expected : String, supplied : String?) : Bool
+    return false unless supplied
+    a = expected.to_slice
+    b = supplied.to_slice
+    return false unless a.size == b.size
+    diff = 0_u8
+    a.size.times { |i| diff |= (a[i] ^ b[i]) }
+    diff == 0
+  end
+
+  # Parses HOST:PORT, accepting a bracketed IPv6 literal ([::1]:9001).
+  # Returns nil for anything that is not exactly host:port.
+  def self.split_host_port(addr : String) : {String, Int32}?
+    if addr.starts_with?('[')
+      close = addr.index(']') || return nil
+      host = addr[1, close - 1]
+      rest = addr[(close + 1)..]
+      return nil unless rest.starts_with?(':') && rest.size > 1
+      port_text = rest[1..]
+    else
+      parts = addr.split(':')
+      return nil unless parts.size == 2
+      host = parts[0]
+      port_text = parts[1]
+    end
+    return nil if host.empty? || port_text.empty?
+    return nil unless port_text.matches?(/\A[0-9]{1,5}\z/)
+    port = port_text.to_i
+    return nil unless port > 0 && port <= 65535
+    {host, port}
+  end
+
+  def self.wildcard_host?(host : String) : Bool
+    WILDCARD_HOSTS.includes?(host) || host == "::0" || host == "0:0:0:0:0:0:0:0"
+  end
+
+  # Validates the caller-supplied identity of a join request before it can
+  # reach the Raft log: node_id keys every vote and replication cursor, and the
+  # addresses are dialed verbatim, so a wildcard/malformed one would leave the
+  # cluster with a member it can never reach.
+  def self.validate_join_params(node_id : String, raft_addr : String, client_addr : String) : Nil
+    unless node_id.matches?(/\A[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\z/)
+      raise ArgumentError.new("node_id #{node_id.inspect} is not a valid node identifier")
+    end
+    validate_join_addr!("raft_addr", raft_addr)
+    validate_join_addr!("client_addr", client_addr)
+  end
+
+  private def self.validate_join_addr!(label : String, addr : String) : Nil
+    host, _ = split_host_port(addr) ||
+              raise ArgumentError.new("#{label} #{addr.inspect} is not a HOST:PORT address")
+    if wildcard_host?(host)
+      raise ArgumentError.new(
+        "#{label} #{addr.inspect} uses the wildcard host #{host.inspect}; " \
+        "announce the address the cluster can reach this node on"
+      )
+    end
+    unless host.matches?(/\A[A-Za-z0-9][A-Za-z0-9._:%-]*\z/)
+      raise ArgumentError.new("#{label} #{addr.inspect} has an invalid host #{host.inspect}")
+    end
+  end
+
+  # A wildcard listen address (0.0.0.0 / [::]) is fine for binding but cannot be
+  # announced, so a joining node substitutes the local end of its connection to
+  # the cluster — the address the cluster reaches it on.
+  def self.announce_addr(listen_addr : String, reachable_host : String?) : String
+    return listen_addr unless reachable_host
+    host, port = split_host_port(listen_addr) || return listen_addr
+    return listen_addr unless wildcard_host?(host)
+    tcp_host = reachable_host.includes?(':') ? "[#{reachable_host}]" : reachable_host
+    "#{tcp_host}:#{port}"
+  end
+
+  private def self.source_host_towards(addr : String) : String?
+    host, port = split_host_port(addr) || return nil
+    sock = TCPSocket.new(host, port, connect_timeout: 2.seconds)
+    begin
+      local = sock.local_address
+      local.is_a?(Socket::IPAddress) ? local.address : nil
+    ensure
+      sock.close rescue nil
+    end
+  rescue
+    nil
+  end
+
+  private def self.join_reply(ok : Bool, error : String? = nil) : String
+    JSON.build do |j|
+      j.object do
+        j.field "ok", ok
+        j.field "error", error if error
+      end
+    end
+  end
+
+  # Applies a join: validate, reject identity conflicts, then ask Raft. A
+  # follower forwards the original line so the leader re-runs the same checks
+  # (and the token gate) rather than trusting the proxy.
+  private def self.handle_join(line : String, req : JSON::Any,
+                               node : TrashPandaDB::Replication::RaftNode) : String
+    new_id          = req["node_id"]?.try(&.as_s?) || ""
+    new_raft_addr   = req["raft_addr"]?.try(&.as_s?) || ""
+    new_client_addr = req["client_addr"]?.try(&.as_s?) || ""
+    validate_join_params(new_id, new_raft_addr, new_client_addr)
+
+    if new_id == node.node_id
+      return join_reply(false, "'#{new_id}' is already a cluster member")
+    end
+    if existing = node.members[new_id]?
+      # Same identity, same addresses: a joining node retrying an admission that
+      # already committed. A different address for a taken node_id is either a
+      # misconfiguration or an attempt to hijack the member's replication target.
+      return join_reply(true) if existing[:raft] == new_raft_addr && existing[:client] == new_client_addr
+      return join_reply(false, "'#{new_id}' is already a member with raft=#{existing[:raft]} " \
+                               "client=#{existing[:client]}")
+    end
+
+    begin
+      node.propose_add_node(new_id, new_raft_addr, new_client_addr)
+      join_reply(true)
+    rescue ex : DB::Error
+      leader = node.leader_id
+      if leader && (leader_addr = node.client_addr_for(leader))
+        forward_to(leader_addr, line)
+      else
+        join_reply(false, ex.message || "not leader")
+      end
     end
   end
 
@@ -146,7 +305,7 @@ module RaftNodeServer
   end
 
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
-                         db : TrashPandaDB::SQL::Database)
+                         db : TrashPandaDB::SQL::Database, token : String? = client_token)
     sock.read_timeout = 5.seconds
     line = sock.gets
     unless line
@@ -157,6 +316,13 @@ module RaftNodeServer
     response = begin
       req    = JSON.parse(line.strip)
       action = req["action"]?.try(&.as_s) || "unknown"
+
+      # No action is exempt: status and metrics leak topology, and the rest
+      # mutate data or membership. Read the token off the request object so the
+      # existing {"action":...} shape stays valid for old clients.
+      if expected = token
+        raise Unauthorized.new unless token_matches?(expected, req["token"]?.try(&.as_s?))
+      end
 
       case action
       when "status"
@@ -205,21 +371,7 @@ module RaftNodeServer
 
       when "join"
         # A new node requests admission. node_id, raft_addr, client_addr are required.
-        new_id          = req["node_id"].as_s
-        new_raft_addr   = req["raft_addr"].as_s
-        new_client_addr = req["client_addr"].as_s
-        begin
-          node.propose_add_node(new_id, new_raft_addr, new_client_addr)
-          JSON.build { |j| j.object { j.field "ok", true } }
-        rescue ex : DB::Error
-          # Not the leader — forward to leader.
-          leader = node.leader_id
-          if leader && (leader_addr = node.client_addr_for(leader))
-            forward_to(leader_addr, line.strip)
-          else
-            JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "not leader" } }
-          end
-        end
+        handle_join(line.strip, req, node)
 
       when "propose"
         sql = req["sql"].as_s
@@ -421,13 +573,25 @@ module RaftNodeServer
     # If --join was given, send a join request to the existing cluster and wait
     # for it to be committed before enabling elections on this node.
     if addr = join_addr
+      # The cluster dials whatever we announce, so a wildcard --raft/--client
+      # bind address is replaced with the local address we reach --join on.
+      reachable_host   = source_host_towards(addr)
+      announced_raft   = announce_addr(raft_addr, reachable_host)
+      announced_client = announce_addr(client_addr, reachable_host)
+      if announced_raft != raft_addr || announced_client != client_addr
+        STDERR.puts "[#{node_id}] announcing raft=#{announced_raft} client=#{announced_client}"
+      end
+
       spawn do
         join_payload = JSON.build do |j|
           j.object do
             j.field "action",      "join"
             j.field "node_id",     node_id
-            j.field "raft_addr",   raft_addr
-            j.field "client_addr", client_addr
+            j.field "raft_addr",   announced_raft
+            j.field "client_addr", announced_client
+            if tok = client_token
+              j.field "token", tok
+            end
           end
         end
 

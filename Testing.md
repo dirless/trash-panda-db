@@ -28,6 +28,8 @@ Writes are spread round-robin across **all** nodes. Followers transparently forw
 
 **Encryption** (`--encrypt` / `--key`) wires the same `TPDB_REPLICATION_KEY` into every container so the cluster's Raft RPC traffic is exercised under ChaCha20-Poly1305 encryption — see [README.md § Transport Encryption](README.md#transport-encryption).
 
+**Client auth**: `TPDB_CLIENT_TOKEN` protects the client port (see [README.md § Client API Authentication](README.md#client-api-authentication)). The hammer tool does not send a token yet, so run it against clusters started without the variable; the token-gated client API is covered by `spec/client_api_auth_spec.cr`.
+
 Build and run:
 
 ```bash

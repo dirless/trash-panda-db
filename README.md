@@ -18,6 +18,7 @@ A pure Crystal embedded SQL database with Raft replication and [crystal-db](http
 - [Raft Replication](#raft-replication)
   - [Standalone Server](#standalone-server)
   - [Transport Encryption](#transport-encryption)
+  - [Client API Authentication](#client-api-authentication)
   - [Peer Discovery](#peer-discovery)
   - [DNS Peer Discovery](#dns-peer-discovery)
   - [Expanding the Cluster](#expanding-the-cluster)
@@ -150,6 +151,49 @@ the public internet.
 `hammer.cr` (the load-test harness — see [Testing § Load Testing](#load-testing)) can
 generate and wire up a key automatically via its own `--encrypt` / `--key` flags.
 
+### Client API Authentication
+
+The client port is where the real authority lives: `propose` runs arbitrary SQL and
+`join` changes cluster membership. By default it is open to anyone who can reach it.
+To require a shared token, set `TPDB_CLIENT_TOKEN` on the server (any non-empty
+string; `openssl rand -hex 32` is a good source):
+
+```bash
+export TPDB_CLIENT_TOKEN=$(openssl rand -hex 32)
+trashpandadb --node-id n1 --raft 0.0.0.0:9001 --client 0.0.0.0:9002 --data-dir /var/lib/trashpandadb
+```
+
+Every client request must then carry the token as an extra `token` field:
+
+```json
+{"action":"propose","sql":"INSERT INTO t VALUES (1)","token":"<TPDB_CLIENT_TOKEN>"}
+```
+
+A missing or wrong token is answered with `{"ok":false,"error":"unauthorized"}` and the
+connection is closed. Nothing is exempt — `status` and `metrics` expose cluster
+topology, so they are gated too. Every node in the cluster needs the same value: a
+follower forwards the request line verbatim to the leader, which re-checks the token.
+When `TPDB_CLIENT_TOKEN` is unset (or empty) the client port behaves as it always did.
+
+Set the same variable on joining nodes: they include it in their `--join` request, and
+a node that presents no token cannot join a token-protected cluster.
+
+The token travels in cleartext on the client connection, so treat the client port as
+trusted-network-only (or terminate TLS in front of it); it stops unauthenticated
+callers, it does not stop a passive eavesdropper.
+
+The crystal-db `trashpandaraft://` driver does not send a token yet, so it can only
+talk to nodes started without `TPDB_CLIENT_TOKEN`.
+
+Join requests are validated independently of the token: `node_id` must be a plain
+identifier (letters, digits, `.`, `_`, `-`, `:`, `@`) and `raft_addr` / `client_addr`
+must be a real `HOST:PORT` with a dialable host — wildcard hosts (`0.0.0.0`, `[::]`) and
+port `0` are rejected, because Raft stores the announced address verbatim and would
+otherwise hold a member it can never reach. Repeating a join for an existing `node_id`
+with the same addresses is idempotent; the same `node_id` with different addresses is
+rejected. A node started with a wildcard `--raft` / `--client` bind address announces
+the local address it uses to reach `--join` instead, so container setups keep working.
+
 ### Peer Discovery
 
 **Explicit peers** — specify each peer's Raft and client address manually:
@@ -233,6 +277,8 @@ trashpandadb \
 **Going from 3 → 5 nodes**: start n4 with `--join`, wait for it to join, then start n5 with `--join`. Each change is committed one at a time. Only one membership change may be in flight at once; a second concurrent `--join` retries automatically until the first commits.
 
 **Safety**: quorum overlap is guaranteed because only one node is added at a time, so the old and new majorities always share at least one member. A 3→5 expansion goes 3→4→5 internally, never risking a split-brain.
+
+**Announced addresses**: the cluster dials the `raft_addr` / `client_addr` a joining node announces, so they must be reachable — wildcard hosts (`0.0.0.0`, `[::]`) and port `0` are rejected. A node that binds a wildcard address announces the local address it uses to reach `--join` (printed at startup as `announcing raft=… client=…`); pass a routable `--raft` / `--client` if that guess is wrong. If the cluster runs with `TPDB_CLIENT_TOKEN`, the joining node needs the same value in its environment.
 
 ### Durability guarantees
 
@@ -360,6 +406,8 @@ systemctl start trashpandadb
 ### Client API
 
 Each node listens on a TCP client port (default 9002). Send one JSON line per connection; the response is one JSON line.
+
+If the server runs with `TPDB_CLIENT_TOKEN`, every request also needs a matching `"token"` field — see [Client API Authentication](#client-api-authentication). Without it the reply is `{"ok":false,"error":"unauthorized"}` and the connection is closed.
 
 **status**
 ```json

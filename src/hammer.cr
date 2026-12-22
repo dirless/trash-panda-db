@@ -49,7 +49,15 @@ CLIENT_PORT = 9002
 def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSON::Any
   TCPSocket.open(host, port) do |sock|
     sock.read_timeout = 10.seconds
-    req = JSON.build { |j| j.object { j.field "action", action; j.field "sql", sql if sql } }
+    req = JSON.build do |j|
+      j.object do
+        j.field "action", action
+        j.field "sql", sql if sql
+        if tok = ENV["TPDB_CLIENT_TOKEN"]?
+          j.field "token", tok unless tok.empty?
+        end
+      end
+    end
     sock.puts req
     JSON.parse(sock.gets.not_nil!)
   end
