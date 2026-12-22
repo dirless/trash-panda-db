@@ -24,3 +24,6 @@ raft_log.jsonl
 # RPM build output
 /dist/
 CLAUDE.md
+
+# Local agent report files
+*REPORT*.md
