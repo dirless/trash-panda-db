@@ -151,3 +151,64 @@ class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
     end
   end
 end
+
+# The WAL is only durable if the directory entry naming it survives the crash
+# too: a commit fdatasyncs the frames, but losing the name loses every frame not
+# yet checkpointed into the DB.  As in the pager specs, the fsync itself is not
+# observable from user space, so these guard the creation paths it was added to.
+class TrashPandaDBStorageWalFileDurabilityTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  def test_creates_wal_in_never_used_directory_and_replays
+    with_tmp_dir do |dir|
+      wal_path = "#{dir}/nested/db.tpdb-wal"
+      FileUtils.mkdir_p(File.dirname(wal_path))
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert File.exists?(wal_path)
+      assert_equal TrashPandaDB::Storage::WAL_MAGIC, File.read(wal_path)[0, 8]
+      wal.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x6B_u8))
+      wal.commit
+      wal.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x6B_u8, wal2.read_page(1_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_creates_wal_from_bare_filename_in_cwd
+    with_tmp_dir do |dir|
+      Dir.cd(dir) do
+        wal = TrashPandaDB::Storage::WAL.new("bare.tpdb-wal")
+        assert File.exists?("bare.tpdb-wal")
+        wal.write_page(2_u32, Bytes.new(PAGE_SIZE, 0x99_u8))
+        wal.commit
+        wal.close
+
+        wal2 = TrashPandaDB::Storage::WAL.new("bare.tpdb-wal")
+        assert_equal 0x99_u8, wal2.read_page(2_u32).not_nil![0]
+        wal2.close
+      end
+    end
+  end
+
+  # Reopening must take the open_existing path: header and size are left alone
+  # (no re-create, no truncate) and committed frames still replay.
+  def test_reopening_existing_wal_does_not_recreate_or_truncate
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal1 = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal1.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x11_u8))
+      wal1.commit
+      wal1.close
+      size = File.size(wal_path)
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal size, File.size(wal_path)
+      assert_equal TrashPandaDB::Storage::WAL_MAGIC, File.read(wal_path)[0, 8]
+      assert_equal 0x11_u8, wal2.read_page(1_u32).not_nil![0]
+      wal2.close
+    end
+  end
+end

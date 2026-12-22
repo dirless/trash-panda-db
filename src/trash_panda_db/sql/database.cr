@@ -741,13 +741,20 @@ module TrashPandaDB::SQL
     end
 
     private def cleanup_vacuum_tmp(tmp_path : String) : Nil
-      File.delete(tmp_path) rescue nil
-      File.delete("#{tmp_path}-wal") rescue nil
+      removed = delete_if_present(tmp_path)
+      removed = delete_if_present("#{tmp_path}-wal") || removed
+      Storage::Durability.fsync_dir(tmp_path) if removed
+    end
+
+    private def delete_if_present(path : String) : Bool
+      File.delete(path)
+      true
+    rescue
+      false
     end
 
     private def fsync_dir(path : String) : Nil
-      File.open(File.dirname(path), "r") { |f| f.fsync }
-    rescue
+      Storage::Durability.fsync_dir(path)
     end
 
     private def exec_insert(stmt : AST::Insert, binder : ParamBinder) : ExecuteResult

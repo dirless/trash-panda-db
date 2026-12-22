@@ -166,3 +166,102 @@ class TrashPandaDBStoragePagerFileBackedModeTest < TPDBTest
     end
   end
 end
+
+# Durability of the directory entries that name the DB and its WAL.  Nothing in
+# user space can observe an fsync, so these pin the call paths and their
+# observable consequences instead: a create still works in a directory that
+# never held the file, the bare-filename (dirname ".") shape works, stale
+# VACUUM temp files are gone after an open, and a directory that refuses to be
+# opened surfaces the error rather than being silently skipped.
+class TrashPandaDBStoragePagerDurabilityTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  def test_creates_and_reopens_db_file_in_never_used_directory
+    with_tmp_dir do |dir|
+      path = "#{dir}/nested/db.tpdb"
+      FileUtils.mkdir_p(File.dirname(path))
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x5A_u8))
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      assert File.exists?(path)
+      assert_equal TrashPandaDB::Storage::DB_MAGIC, File.read(path)[0, 8]
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0x5A_u8, pager2.read_page(1_u32)[0]
+      pager2.close
+    end
+  end
+
+  # A bare filename gives File.dirname == "." — the cwd, which really does hold
+  # the file — so it must be synced, not skipped.
+  def test_creates_and_reopens_db_file_from_bare_filename
+    with_tmp_dir do |dir|
+      Dir.cd(dir) do
+        pager = TrashPandaDB::Storage::Pager.new("bare.tpdb")
+        pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x7C_u8))
+        pager.commit
+        pager.checkpoint
+        pager.close
+
+        assert File.exists?("bare.tpdb")
+
+        pager2 = TrashPandaDB::Storage::Pager.new("bare.tpdb")
+        assert_equal 0x7C_u8, pager2.read_page(1_u32)[0]
+        pager2.close
+      end
+    end
+  end
+
+  # A crash mid-VACUUM leaves the temp DB/WAL behind; opening must remove them
+  # (and fsync that unlink) and still open the real file with its data intact.
+  def test_open_discards_stale_vacuum_tmp_files_and_db_still_opens
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x33_u8))
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      tmp     = "#{path}.vacuum-tmp"
+      tmp_wal = "#{path}.vacuum-tmp-wal"
+      File.write(tmp, "half-written compacted database")
+      File.write(tmp_wal, "half-written compacted wal")
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      refute File.exists?(tmp)
+      refute File.exists?(tmp_wal)
+      assert_equal 0x33_u8, pager2.read_page(1_u32)[0]
+      pager2.close
+
+      # Only one of the two temp files present is the common case (VACUUM
+      # checkpoints and deletes the temp WAL before the swap).
+      File.write(tmp, "leftover")
+      pager3 = TrashPandaDB::Storage::Pager.new(path)
+      refute File.exists?(tmp)
+      assert_equal 0x33_u8, pager3.read_page(1_u32)[0]
+      pager3.close
+    end
+  end
+
+  def test_fsync_dir_helper_handles_dot_and_nested_paths
+    with_tmp_dir do |dir|
+      Dir.cd(dir) do
+        TrashPandaDB::Storage::Durability.fsync_dir("bare.tpdb")
+        TrashPandaDB::Storage::Durability.fsync_dir("./bare.tpdb")
+      end
+      nested = "#{dir}/a/b"
+      FileUtils.mkdir_p(nested)
+      TrashPandaDB::Storage::Durability.fsync_dir("#{nested}/db.tpdb")
+    end
+  end
+
+  def test_fsync_dir_helper_surfaces_failure_for_missing_directory
+    assert_raises(File::NotFoundError) do
+      TrashPandaDB::Storage::Durability.fsync_dir("#{STORAGE_TEST_FILE}_no_such_dir/db.tpdb")
+    end
+  end
+end

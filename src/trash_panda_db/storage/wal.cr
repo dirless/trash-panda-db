@@ -1,4 +1,5 @@
 require "./constants"
+require "./durability"
 
 module TrashPandaDB::Storage
   # Write-ahead log. Frames are appended sequentially; a commit frame (flag bit 0)
@@ -124,6 +125,13 @@ module TrashPandaDB::Storage
       f = File.open(path, "w+b")
       write_wal_header(f)
       f.flush
+      # A commit fdatasyncs the frame bytes, but that says nothing about the
+      # directory entry naming the WAL.  If the entry is lost in a crash the
+      # file becomes unreachable and every committed frame not yet
+      # checkpointed into the DB vanishes with it, so sync the header and the
+      # parent dir while we still know the WAL is brand new.
+      f.fsync
+      Durability.fsync_dir(path)
       @file = f
     end
 

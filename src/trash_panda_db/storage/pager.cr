@@ -1,6 +1,7 @@
 require "db"
 
 require "./constants"
+require "./durability"
 require "./wal"
 
 module TrashPandaDB::Storage
@@ -26,17 +27,28 @@ module TrashPandaDB::Storage
       if p = path
         # A crash mid-VACUUM (before the compacted file was renamed into
         # place) can leave one of these behind; the original file was never
-        # touched, so it's always safe to discard them.
-        File.delete("#{p}.vacuum-tmp") rescue nil
-        File.delete("#{p}.vacuum-tmp-wal") rescue nil
+        # touched, so it's always safe to discard them.  The unlinks change
+        # only the directory entry, so they are not durable until the parent
+        # dir is fsynced — otherwise a crash can bring the stale temp file
+        # back and a later VACUUM trips over it.
+        if delete_stale_vacuum_tmp(p)
+          Durability.fsync_dir(p)
+        end
 
         @wal = WAL.new("#{p}-wal")
         if File.exists?(p)
           @file = File.open(p, "r+b")
           load_header
         else
-          @file = File.open(p, "w+b")
-          write_header
+          file = File.open(p, "w+b")
+          @file = file
+          write_header(file)
+          # A brand-new DB is crash-safe only once its header *and* the
+          # directory entry naming it are on disk.  The dir fsync alone would
+          # leave a durable name pointing at an unwritten file, which reopens
+          # as a valid but silently empty database.
+          file.fsync
+          Durability.fsync_dir(p)
         end
       else
         @wal  = WAL.new(nil)
@@ -186,6 +198,21 @@ module TrashPandaDB::Storage
         f.flush
         f.close
       end
+    end
+
+    # Discard remnants of a VACUUM that crashed before its final rename.
+    # Returns true when the parent directory changed (there was a file to
+    # remove), which tells the caller it owes the directory an fsync.
+    private def delete_stale_vacuum_tmp(path : String) : Bool
+      deleted = false
+      {".vacuum-tmp", ".vacuum-tmp-wal"}.each do |suffix|
+        stale = "#{path}#{suffix}"
+        next unless File.exists?(stale)
+        deleted = true
+        # Best effort, as before: a file that vanished under us is already gone.
+        File.delete(stale) rescue nil
+      end
+      deleted
     end
 
     private def page_offset(page_no : UInt32) : Int64
