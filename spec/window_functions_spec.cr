@@ -14,7 +14,7 @@ private def setup_scores(db : DB::Database)
   end
 end
 
-class WindowFunctionsRow_numberTest < TPDBTest
+class WindowFunctionsRowNumberTest < TPDBTest
   def test_assigns_sequential_numbers_globally
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"
@@ -69,7 +69,7 @@ class WindowFunctionsRankTest < TPDBTest
   end
 end
 
-class WindowFunctionsDense_rankTest < TPDBTest
+class WindowFunctionsDenseRankTest < TPDBTest
   def test_assigns_same_rank_to_ties_no_gaps
     with_mem_db do |db|
       setup_scores(db)
@@ -209,7 +209,7 @@ class WindowFunctionsMinMaxOverTest < TPDBTest
   end
 end
 
-class WindowFunctionsFirst_valueLast_valueTest < TPDBTest
+class WindowFunctionsFirstValueLastValueTest < TPDBTest
   def test_returns_first_value_of_sorted_partition
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER)"

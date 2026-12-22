@@ -89,7 +89,7 @@ class ReplicationMessagesInstallSnapshotTest < TPDBTest
   end
 end
 
-class ReplicationMessagesParse_messageTest < TPDBTest
+class ReplicationMessagesParseMessageTest < TPDBTest
   def test_dispatches_requestvote
     wire = RequestVote.new(1_i64, "n1", 0_i64, 0_i64).to_wire
     msg = Replication.parse_message(wire)

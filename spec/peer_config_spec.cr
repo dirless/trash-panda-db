@@ -4,7 +4,7 @@ require "../src/trashpandadb"
 PEER_RAFT_PORT   = 9001
 PEER_CLIENT_PORT = 9002
 
-class RaftNodeServerValidate_explicit_peersTest < TPDBTest
+class RaftNodeServerValidateExplicitPeersTest < TPDBTest
   def test_raises_when_a_peer_id_matches_the_node
     assert_raises_matching(ArgumentError, /own ID/) do
       RaftNodeServer.validate_explicit_peers!("n1", ["n1=10.0.0.1:9001", "n2=10.0.0.2:9001"])
@@ -28,7 +28,7 @@ class RaftNodeServerValidate_explicit_peersTest < TPDBTest
   end
 end
 
-class RaftNodeServerBuild_peer_configMinimumClusterSizeGuardTest < TPDBTest
+class RaftNodeServerBuildPeerConfigMinimumClusterSizeGuardTest < TPDBTest
   def test_accepts_exactly_the_minimum_number_of_ips
     ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
     specs, _, _ = RaftNodeServer.build_peer_config(ips, nil, PEER_RAFT_PORT, PEER_CLIENT_PORT, 3)
@@ -66,7 +66,7 @@ class RaftNodeServerBuild_peer_configMinimumClusterSizeGuardTest < TPDBTest
   end
 end
 
-class RaftNodeServerBuild_peer_configOwnIpExclusionTest < TPDBTest
+class RaftNodeServerBuildPeerConfigOwnIpExclusionTest < TPDBTest
   def test_excludes_own_ip_from_peers
     ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
     specs, client_map, own = RaftNodeServer.build_peer_config(ips, "10.0.0.1", PEER_RAFT_PORT, PEER_CLIENT_PORT, 3)
@@ -92,7 +92,7 @@ class RaftNodeServerBuild_peer_configOwnIpExclusionTest < TPDBTest
   end
 end
 
-class RaftNodeServerBuild_peer_configPeerSpecFormatTest < TPDBTest
+class RaftNodeServerBuildPeerConfigPeerSpecFormatTest < TPDBTest
   def test_builds_raft_specs_as_id_ip_port
     ips = ["10.0.0.2", "10.0.0.3"]
     specs, _, _ = RaftNodeServer.build_peer_config(ips, nil, PEER_RAFT_PORT, PEER_CLIENT_PORT, 2)
@@ -115,7 +115,7 @@ class RaftNodeServerBuild_peer_configPeerSpecFormatTest < TPDBTest
   end
 end
 
-class RaftNodeServerBuild_peer_configSingleNodeClusterTest < TPDBTest
+class RaftNodeServerBuildPeerConfigSingleNodeClusterTest < TPDBTest
   def test_results_in_no_peers_when_own_ip_is_the_only_node
     ips = ["10.0.0.1"]
     specs, client_map, own = RaftNodeServer.build_peer_config(ips, "10.0.0.1", PEER_RAFT_PORT, PEER_CLIENT_PORT, 1)

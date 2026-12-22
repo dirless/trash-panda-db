@@ -8,7 +8,7 @@ private def fresh_leaf : Bytes
   page
 end
 
-class TrashPandaDBStoragePageLayoutLeaf_remove_atTest < TPDBTest
+class TrashPandaDBStoragePageLayoutLeafRemoveAtTest < TPDBTest
   def test_resets_free_end_to_page_size_when_the_last_cell_is_removed
     page = fresh_leaf
     key  = "hello".to_slice

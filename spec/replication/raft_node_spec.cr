@@ -109,7 +109,7 @@ class RaftNodeErrorHandlingTest < TPDBTest
   end
 end
 
-class RaftNodeInline_argsValueCoercionTest < TPDBTest
+class RaftNodeInlineArgsValueCoercionTest < TPDBTest
   def test_inlines_all_sql_value_types_into_sql_text
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
