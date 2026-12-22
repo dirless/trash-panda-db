@@ -14,7 +14,7 @@ module TrashPandaDB::Storage
     getter wal : WAL
     getter path : String?
 
-    def initialize(path : String | Nil)
+    def initialize(path : String?)
       @path           = path
       @page_count     = 1_u32  # page 1 is reserved for the catalog
       @free_list_head = 0_u32

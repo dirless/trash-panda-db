@@ -1,0 +1,87 @@
+Style/RedundantNilInControlExpression:
+  Enabled: false
+
+Lint/ElseNil:
+  Enabled: false
+
+Lint/Formatting:
+  Enabled: false
+
+Lint/NotNil:
+  Enabled: false
+
+Metrics/CyclomaticComplexity:
+  Enabled: false
+
+Naming/BlockParameterName:
+  Enabled: false
+
+Naming/QueryBoolMethods:
+  Enabled: false
+
+Style/MultilineCurlyBlock:
+  Enabled: false
+
+Style/VerboseBlock:
+  Enabled: false
+
+Style/VerboseNilType:
+  Excluded:
+    - src/trash_panda_db/sql/value.cr
+
+Lint/SignalTrap:
+  Excluded:
+    - src/trashpandadb.cr
+
+Lint/UnusedArgument:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/UselessAssign:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/ShadowingOuterLocalVar:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/NotNilAfterNoBang:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/UnusedBlockArgument:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/SpecEqWithBoolOrNilLiteral:
+  Excluded:
+    - spec/**/*.cr
+
+Lint/SpecFilename:
+  Excluded:
+    - spec/debug_serialization.cr
+
+Layout/TrailingBlankLines:
+  Excluded:
+    - spec/**/*.cr
+
+Performance/ChainedCallWithNoBang:
+  Excluded:
+    - spec/**/*.cr
+
+Style/IsAFilter:
+  Excluded:
+    - spec/**/*.cr
+
+Style/RedundantBegin:
+  Excluded:
+    - spec/**/*.cr
+
+Style/HeredocIndent:
+  Excluded:
+    - spec/dirless_compat_spec.cr
+    - spec/granite_compat_spec.cr
+
+Style/PercentLiteralDelimiters:
+  Excluded:
+    - spec/granite_compat_spec.cr

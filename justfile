@@ -15,6 +15,10 @@ default:
 test:
     crystal spec --no-color
 
+# Lint sources and specs with Ameba 1.7.0 (rules in .ameba.yml)
+lint:
+    ameba src spec
+
 # Fast debug build (no-debug keeps symbols out of DWARF to speed up link)
 build-dev:
     mkdir -p bin

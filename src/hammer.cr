@@ -242,7 +242,7 @@ if chaos_mode && using_podman
       end
 
       if v = victim
-        label = node_label(addrs, addrs[cnames.index(v).not_nil!])
+        label = node_label(addrs, addrs[cnames.index!(v)])
         STDERR.print "\n  [chaos] killing #{label}... "
         system("podman kill #{v} > /dev/null 2>&1")
         chaos_kills.add(1)
@@ -271,7 +271,7 @@ if chaos_mode && using_podman
     unless dead_nodes.empty?
       STDERR.puts ""
       dead_nodes.each do |cname|
-        label = node_label(addrs, addrs[cnames.index(cname).not_nil!])
+        label = node_label(addrs, addrs[cnames.index!(cname)])
         STDERR.print "  [chaos] restarting #{label} before verify... "
         system("podman start #{cname} > /dev/null 2>&1")
         chaos_restarts.add(1)
@@ -390,7 +390,7 @@ addrs.each do |addr|
 end
 puts ""
 
-unique_counts = counts.values.uniq
+unique_counts = counts.values.uniq!
 if unique_counts.size > 1
   nodes_ok = false
   puts "✗  Nodes disagree on row count: #{counts.map { |a, c| "#{node_label(addrs, a)}=#{c}" }.join(", ")}"

@@ -1,0 +1,27 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ameba:
+    name: Ameba
+    runs-on: ubuntu-latest
+
+    env:
+      AMEBA_VERSION: 1.7.0
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ameba
+        run: |
+          curl -fsSL -o ameba.tar.gz \
+            "https://github.com/crystal-ameba/ameba/releases/download/v${AMEBA_VERSION}/ameba-${AMEBA_VERSION}-linux-musl-x86_64.tar.gz"
+          tar xzf ameba.tar.gz
+          chmod +x ameba
+
+      - name: Run Ameba
+        run: ./ameba src spec

@@ -191,7 +191,7 @@ module TrashPandaDB::Storage
       root_page = decode_io(UInt32, io)
       col_count = decode_io(UInt16, io).to_i
       pk_idx_raw = decode_io(Int16, io).to_i
-      auto_pk = io.read_byte.not_nil! != 0_u8
+      io.read_byte.not_nil!
       next_rowid = decode_io(Int64, io)
 
       cols = Array(SQL::ColSchema).new(col_count)
