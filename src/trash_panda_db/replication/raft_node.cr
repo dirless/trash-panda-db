@@ -1136,8 +1136,9 @@ module TrashPandaDB::Replication
       # Replace the pager's DB file with the snapshot and reload.
       @sql_db.replace_pager_from_file(tmp_path)
 
-      # Persist snapshot to its canonical path BEFORE updating log metadata,
-      # so a crash here leaves base_index unchanged and replay reconstructs.
+      # Persist snapshot to its canonical path BEFORE installing it into the
+      # log, so a crash here leaves base_index unchanged and replay rebuilds
+      # the state from the snapshot file plus the untruncated log.
       if snap_path = @snapshot_path
         File.copy(tmp_path, snap_path)
         File.open(snap_path, "r") { |f| f.fsync }
@@ -1152,6 +1153,9 @@ module TrashPandaDB::Replication
         @xfer_index  = 0_i64
         @xfer_offset = 0_i64
 
+        # install_snapshot rewrites the log file (whose first line carries the
+        # new base index) before the metadata file, so a crash inside it cannot
+        # leave old entries slotted after the new sentinel.
         @log.install_snapshot(msg.last_included_index, msg.last_included_term, [] of LogEntry)
 
         @commit_index        = msg.last_included_index

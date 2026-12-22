@@ -174,3 +174,260 @@ class RaftLogPersistenceTest < TPDBTest
     log2.close
   end
 end
+
+# Installing a snapshot replaces everything below the new base index. These
+# tests pin the on-disk ordering: an interrupted install must reopen to a
+# consistent log, never one where entry_at answers with the wrong entries.
+class RaftLogSnapshotInstallTest < TPDBTest
+  def setup
+    system("rm -rf #{tmp_dir}")
+    Dir.mkdir_p(tmp_dir)
+  end
+
+  def teardown
+    system("rm -rf #{tmp_dir}")
+  end
+
+  private def tmp_dir
+    "/tmp/raft_log_snapshot_spec_#{Process.pid}"
+  end
+
+  private def log_path
+    File.join(tmp_dir, "raft_log.jsonl")
+  end
+
+  private def meta_path
+    File.join(tmp_dir, "raft_log_meta.json")
+  end
+
+  # Entries 1..6 in terms 1,1,2,2,3,3 so every index and term is distinct.
+  private def append_six(log : RaftLog)
+    [1_i64, 1_i64, 2_i64, 2_i64, 3_i64, 3_i64].each_with_index do |term, i|
+      log.append(term, "op-#{i + 1}")
+    end
+  end
+
+  private def write_v1_log(entries : Array(LogEntry))
+    File.write(log_path, entries.map(&.to_json).join('\n') + "\n")
+  end
+
+  def test_install_snapshot_keeps_entries_at_their_indices
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.install_snapshot(4_i64, log.term_at(4), log.entries_after(4_i64))
+
+    assert_equal 4, log.base_index
+    assert_equal 6, log.last_index
+    assert_nil log.entry_at(3)
+    assert_equal 4, log.entry_at(4).not_nil!.index
+    assert_equal 2, log.term_at(4)
+    assert_equal "op-5", log.entry_at(5).not_nil!.sql
+    assert_equal 3, log.term_at(5)
+    assert_equal "op-6", log.entry_at(6).not_nil!.sql
+    log.close
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 4, reopened.base_index
+    assert_equal 6, reopened.last_index
+    assert_equal "op-5", reopened.entry_at(5).not_nil!.sql
+    assert_equal 3, reopened.term_at(6)
+    reopened.close
+  end
+
+  def test_entries_survive_repeated_reopen_after_snapshot
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.install_snapshot(4_i64, 2_i64, log.entries_after(4_i64))
+    log.close
+
+    log = RaftLog.new(tmp_dir)
+    log.append(4_i64, "op-7")
+    log.close
+
+    log = RaftLog.new(tmp_dir)
+    assert_equal 4, log.base_index
+    assert_equal 7, log.last_index
+    assert_equal "op-6", log.entry_at(6).not_nil!.sql
+    assert_equal "op-7", log.entry_at(7).not_nil!.sql
+    assert_equal 4, log.term_at(7)
+    log.close
+  end
+
+  # Crash window: the metadata holds the new base but the log file was never
+  # rewritten (the old write order). The file is authoritative, so the log must
+  # reopen unchanged instead of re-slotting its entries under the new base.
+  def test_reopen_with_metadata_ahead_of_the_log_file
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.close
+
+    File.write(meta_path, RaftLogMeta.new(4_i64, 2_i64).to_json)
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 0, reopened.base_index
+    assert_equal 6, reopened.last_index
+    assert_equal "op-1", reopened.entry_at(1).not_nil!.sql
+    assert_equal "op-5", reopened.entry_at(5).not_nil!.sql
+    reopened.close
+
+    # the derived copy is refreshed to agree with the file
+    assert_equal 0, RaftLogMeta.from_json(File.read(meta_path)).base_index
+  end
+
+  # Crash window: the log file was rewritten but the metadata was not. The
+  # first line of the file carries the base, so this reopens correctly too.
+  def test_reopen_with_metadata_behind_the_log_file
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.install_snapshot(4_i64, 2_i64, log.entries_after(4_i64))
+    log.close
+
+    File.write(meta_path, RaftLogMeta.new(0_i64, 0_i64).to_json)
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 4, reopened.base_index
+    assert_equal 2, reopened.term_at(4)
+    assert_equal 6, reopened.last_index
+    assert_equal "op-5", reopened.entry_at(5).not_nil!.sql
+    reopened.close
+  end
+
+  # Crash window: a partially written last line. Replay drops it and rewrites
+  # the file, so later appends are not stranded behind the torn record.
+  def test_reopen_drops_a_torn_last_line
+    log = RaftLog.new(tmp_dir)
+    log.append(1_i64, "A")
+    log.append(1_i64, "B")
+    log.close
+
+    File.open(log_path, "a") { |f| f.print(%({"term":1,"index":3,"sql":"torn)) }
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 2, reopened.last_index
+    assert_equal "B", reopened.entry_at(2).not_nil!.sql
+    reopened.append(2_i64, "C")
+    reopened.close
+
+    refute File.read(log_path).includes?("torn")
+
+    again = RaftLog.new(tmp_dir)
+    assert_equal 3, again.last_index
+    assert_equal "C", again.entry_at(3).not_nil!.sql
+    again.close
+  end
+
+  def test_missing_meta_file_is_not_an_error
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.install_snapshot(4_i64, 2_i64, log.entries_after(4_i64))
+    log.close
+    File.delete(meta_path)
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 4, reopened.base_index
+    assert_equal "op-6", reopened.entry_at(6).not_nil!.sql
+    reopened.close
+  end
+
+  def test_corrupt_meta_raises_instead_of_resetting_the_base
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.close
+    File.write(meta_path, %({"base_index":4,))
+
+    error = assert_raises_matching(RaftLog::CorruptError, /cannot read/) do
+      RaftLog.new(tmp_dir)
+    end
+    assert_match(/raft_log_meta\.json/, error.message.to_s)
+  end
+
+  def test_meta_with_the_wrong_shape_raises
+    log = RaftLog.new(tmp_dir)
+    append_six(log)
+    log.close
+    File.write(meta_path, %({"base_index":"four","base_term":0}))
+
+    assert_raises_matching(RaftLog::CorruptError, /cannot read/) do
+      RaftLog.new(tmp_dir)
+    end
+  end
+
+  # A pre-change (format 1) directory: bare entry lines, base index only in the
+  # metadata file. It must still load, and open migrates it.
+  def test_reads_and_migrates_a_pre_change_log_file
+    write_v1_log([LogEntry.new(1_i64, 1_i64, "op-1"), LogEntry.new(2_i64, 2_i64, "op-2")])
+    File.write(meta_path, %({"base_index":0,"base_term":0}))
+
+    log = RaftLog.new(tmp_dir)
+    assert_equal 0, log.base_index
+    assert_equal 2, log.last_index
+    assert_equal "op-2", log.entry_at(2).not_nil!.sql
+    log.close
+
+    lines = File.read_lines(log_path)
+    assert_equal 3, lines.size   # header + the two entries
+    assert_equal RaftLog::LOG_FORMAT, JSON.parse(lines.first)["log_format"].as_i
+    assert_equal "op-1", LogEntry.from_json(lines[1]).sql
+    assert_equal "op-2", LogEntry.from_json(lines[2]).sql
+  end
+
+  def test_reads_a_pre_change_log_file_written_after_a_snapshot
+    write_v1_log([LogEntry.new(3_i64, 11_i64, "op-11"), LogEntry.new(3_i64, 12_i64, "op-12")])
+    File.write(meta_path, %({"base_index":10,"base_term":2}))
+
+    log = RaftLog.new(tmp_dir)
+    assert_equal 10, log.base_index
+    assert_equal 2, log.term_at(10)
+    assert_equal 12, log.last_index
+    assert_equal "op-11", log.entry_at(11).not_nil!.sql
+    log.close
+  end
+
+  # A directory that already hit the old bug: the metadata advanced to the new
+  # base while the pre-snapshot entries stayed on disk. Those entries sit at or
+  # below the base, so they are dropped rather than shifted above it.
+  def test_heals_a_pre_change_directory_scrambled_by_the_old_write_order
+    stale = (1..6).map { |i| LogEntry.new(i <= 2 ? 1_i64 : 2_i64, i.to_i64, "op-#{i}") }
+    write_v1_log(stale)
+    File.write(meta_path, %({"base_index":4,"base_term":2}))
+
+    log = RaftLog.new(tmp_dir)
+    assert_equal 4, log.base_index
+    assert_equal 6, log.last_index
+    assert_nil log.entry_at(3)
+    assert_equal "op-5", log.entry_at(5).not_nil!.sql
+    assert_equal "op-6", log.entry_at(6).not_nil!.sql
+    log.close
+
+    lines = File.read_lines(log_path)
+    assert_equal 3, lines.size   # header + the two entries above the base
+    assert_equal 5, LogEntry.from_json(lines[1]).index
+  end
+
+  def test_a_gap_in_a_pre_change_log_file_raises
+    write_v1_log([LogEntry.new(1_i64, 1_i64, "op-1"), LogEntry.new(1_i64, 3_i64, "op-3")])
+    File.write(meta_path, %({"base_index":0,"base_term":0}))
+
+    assert_raises_matching(RaftLog::CorruptError, /inconsistent/) do
+      RaftLog.new(tmp_dir)
+    end
+  end
+
+  def test_a_mis_indexed_entry_in_a_current_format_log_raises
+    header = %({"type":"sentinel","term":2,"index":10,"sql":"","log_format":2})
+    File.write(log_path, header + "\n" + LogEntry.new(2_i64, 12_i64, "op-12").to_json + "\n")
+
+    assert_raises_matching(RaftLog::CorruptError, /inconsistent/) do
+      RaftLog.new(tmp_dir)
+    end
+  end
+
+  def test_a_newer_log_format_raises_instead_of_being_guessed_at
+    header = %({"type":"sentinel","term":2,"index":10,"sql":"","log_format":99})
+    File.write(log_path, header + "\n")
+
+    assert_raises_matching(RaftLog::CorruptError, /log format 99/) do
+      RaftLog.new(tmp_dir)
+    end
+  end
+end

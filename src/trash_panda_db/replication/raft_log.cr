@@ -2,11 +2,49 @@ require "json"
 require "./log_entry"
 
 module TrashPandaDB::Replication
+  # On-disk shape of raft_log_meta.json. It used to be the only record of the
+  # log's base index; since LOG_FORMAT 2 the log file carries the base itself
+  # and this file is a derived copy, still written (and still read) so that
+  # directories created by older versions keep working.
+  struct RaftLogMeta
+    include JSON::Serializable
+
+    getter base_index : Int64
+    getter base_term : Int64
+
+    def initialize(@base_index : Int64, @base_term : Int64); end
+  end
+
   # Append-only log persisted as JSONL (one entry per line).
   # Index is offset by @base_index: @entries[0] is the sentinel at index @base_index,
   # @entries[1] is at index @base_index+1, etc. When base_index=0 (no snapshot),
   # the sentinel is at index 0 with term=0, used for prev-log checks.
+  #
+  # The log file is self-describing: its first line is a header record that
+  # carries the base as a sentinel (index/term), followed by the entries at
+  # base_index+1 …. Older files (format 1) have no header and get their base
+  # from raft_log_meta.json; they are migrated on open.
+  #
+  # Why the base lives in the file: installing a snapshot replaces every entry
+  # below the new base. When the base was only in the metadata file, the write
+  # order decided what a crash left behind — writing the base first left the new
+  # base pointing at a file full of pre-snapshot entries, and replay slotted
+  # those at base_index+1, base_index+2, … , i.e. entry_at answered with
+  # entries that were never at those indices. With the base inside the log file,
+  # that file is always internally consistent, and the metadata can be stale
+  # without consequence.
   class RaftLog
+    # Raised when the log or its metadata on disk cannot be trusted. A node
+    # must not run on a mis-indexed log: it would vote and replicate on entries
+    # it never agreed to.
+    class CorruptError < Exception
+    end
+
+    # Bumped only when the layout of raft_log.jsonl changes.
+    #   1 — bare entry lines, base index in raft_log_meta.json
+    #   2 — the same entry lines preceded by a header line
+    LOG_FORMAT = 2
+
     getter entries : Array(LogEntry)
     getter base_index : Int64
     @base_term : Int64
@@ -21,10 +59,22 @@ module TrashPandaDB::Replication
         @path = File.join(dir, "raft_log.jsonl")
         @meta_path = File.join(dir, "raft_log_meta.json")
         Dir.mkdir_p(dir)
-        read_log_meta
-        @entries = [LogEntry.new(@base_term, @base_index, "")]
-        replay
-        @file = File.open(@path.not_nil!, "a")
+        meta = read_log_meta
+        @entries = [LogEntry.new(0_i64, 0_i64, "")]
+        needs_rewrite = replay(meta)
+        if needs_rewrite
+          # Format-1 file or a torn tail: rewrite once, so that every later
+          # append lands in a self-describing file.
+          rewrite_file
+          write_log_meta
+        elsif meta.nil? || meta.base_index != @base_index || meta.base_term != @base_term
+          # The file is authoritative; refresh the derived copy. The expected
+          # cause is a crash between the log rename and the metadata rename in
+          # install_snapshot, which is precisely the window this design makes
+          # harmless.
+          write_log_meta
+        end
+        @file ||= File.open(@path.not_nil!, "a")
       else
         @entries = [LogEntry.new(0_i64, 0_i64, "")]
       end
@@ -115,15 +165,22 @@ module TrashPandaDB::Replication
       @entries[slot..]
     end
 
-    # Replace entire log with snapshot sentinel + remaining entries.
-    # Rewrites both log metadata and the log file.
+    # Replace the entire log with a snapshot sentinel plus the entries that
+    # follow it. Returns once both the log file and its metadata are durable.
+    #
+    # The ordering here is the whole point: the log file is rewritten first,
+    # and it carries the new base index in its header. A crash between the two
+    # writes leaves a log file describing the new base next to a stale
+    # raft_log_meta.json, which replays correctly because the file wins. Doing
+    # it the other way round (base first) left old entries slotted after a new
+    # sentinel — the bug this replaces.
     def install_snapshot(snapshot_index : Int64, snapshot_term : Int64, remaining_entries : Array(LogEntry)) : Nil
       @base_index = snapshot_index
       @base_term = snapshot_term
       sentinel = LogEntry.new(snapshot_term, snapshot_index, "")
       @entries = [sentinel] + remaining_entries
-      write_log_meta
       rewrite_file
+      write_log_meta
     end
 
     private def truncate_from(slot : Int32)
@@ -131,18 +188,87 @@ module TrashPandaDB::Replication
       rewrite_file
     end
 
-    private def replay
+    # Load the log file. Returns true when the file must be rewritten: it is a
+    # format-1 file, it does not exist yet, or it holds a torn record.
+    private def replay(meta : RaftLogMeta?) : Bool
       path = @path.not_nil!
-      return unless File.exists?(path)
-      File.each_line(path) do |line|
-        line = line.strip
-        next if line.empty?
-        begin
-          @entries << LogEntry.from_json(line)
-        rescue
-          # skip corrupt lines
+      needs_rewrite = false
+      format = 0
+
+      if File.exists?(path)
+        File.read_lines(path).each do |raw|
+          line = raw.strip
+          next if line.empty?
+
+          if format == 0
+            if header = parse_log_header(line)
+              format = LOG_FORMAT
+              @base_index = header.base_index
+              @base_term = header.base_term
+              @entries = [LogEntry.new(@base_term, @base_index, "")]
+              next
+            end
+            # No header: the file predates LOG_FORMAT 2, so its first line is
+            # the entry after the sentinel and the base lives in the metadata.
+            format = 1
+            needs_rewrite = true
+            @base_index = meta.try(&.base_index) || 0_i64
+            @base_term = meta.try(&.base_term) || 0_i64
+            @entries = [LogEntry.new(@base_term, @base_index, "")]
+          end
+
+          entry = LogEntry.from_json(line) rescue nil
+          if entry.nil?
+            # Appends are fsynced in batches, so a crash can leave one
+            # partially written line. Skip it — the lines after it still carry
+            # the indices this slot expects — and rewrite the file to drop it.
+            needs_rewrite = true
+            next
+          end
+
+          if format == 1 && entry.index <= @base_index
+            # A format-1 directory caught by the crash this format exists to
+            # remove: the metadata advanced to the snapshot boundary but the
+            # file still holds the pre-snapshot entries. They are at or below
+            # the base, i.e. outside the log, so drop them instead of letting
+            # them shift the entries above them.
+            needs_rewrite = true
+            next
+          end
+
+          expected = last_index + 1
+          unless entry.index == expected
+            raise CorruptError.new(
+              "raft_log.jsonl is inconsistent: found entry #{entry.index} where index #{expected} belongs " \
+              "(base_index=#{@base_index}, format #{format}). Replay would place entries at the wrong indices."
+            )
+          end
+          @entries << entry
         end
       end
+
+      # format 0 means the file was absent or held no records: write it with a
+      # header so the base index is recoverable from the file alone.
+      needs_rewrite || format == 0
+    end
+
+    # The first line of a LOG_FORMAT 2 file, or nil for a line that is an entry
+    # (format-1 file). The header is sentinel-shaped, so its "index"/"term" are
+    # the base index/term. A line that does not parse at all is left to
+    # `replay`, which treats it as a torn record; a format this build does not
+    # know is refused rather than guessed at.
+    private def parse_log_header(line : String) : RaftLogMeta?
+      json = JSON.parse(line)
+      return nil unless json.as_h?.try(&.has_key?("log_format"))
+      version = json["log_format"].as_i
+      if version > LOG_FORMAT
+        raise CorruptError.new("raft_log.jsonl uses log format #{version}; this build reads up to #{LOG_FORMAT}")
+      end
+      RaftLogMeta.new(json["index"].as_i64, json["term"].as_i64)
+    rescue ex : CorruptError
+      raise ex
+    rescue
+      nil
     end
 
     private def write_to_file(entry : LogEntry)
@@ -163,6 +289,9 @@ module TrashPandaDB::Replication
       sync_file
     end
 
+    # Replace the log file with the in-memory log: temp file, fsync, atomic
+    # rename over the old file, parent-dir fsync. A crash therefore leaves
+    # either the whole old file or the whole new one, never a mix of the two.
     private def rewrite_file
       if f = @file
         f.close
@@ -170,22 +299,32 @@ module TrashPandaDB::Replication
       if path = @path
         tmp = path + ".tmp"
         File.open(tmp, "w") do |file|
+          file.puts(log_header_json)
           @entries.each_with_index do |e, i|
-            next if i == 0  # skip sentinel
+            next if i == 0  # the sentinel is the header line
             file.puts(e.to_json)
           end
           file.fsync
         end
         File.rename(tmp, path)
+        fsync_dir(path)
         @file = File.open(path, "a")
       end
     end
 
     # ── Log metadata persistence ──────────────────────────────────────────────
 
+    # Header line of the log file: the sentinel itself plus a format marker, so
+    # the base index survives even if raft_log_meta.json does not (or is stale).
+    # It carries "index"/"term" so that tools which assume every line of
+    # raft_log.jsonl is an entry still read something meaningful.
+    private def log_header_json : String
+      %({"type":"sentinel","term":#{@base_term},"index":#{@base_index},"sql":"","log_format":#{LOG_FORMAT}})
+    end
+
     private def write_log_meta
       mpath = @meta_path || return
-      write_json_atomic(mpath, %({"base_index":#{@base_index},"base_term":#{@base_term}}))
+      write_json_atomic(mpath, RaftLogMeta.new(@base_index, @base_term).to_json)
     end
 
     private def write_json_atomic(path : String, json : String) : Nil
@@ -200,15 +339,21 @@ module TrashPandaDB::Replication
     rescue
     end
 
-    private def read_log_meta
-      mpath = @meta_path || return
-      return unless File.exists?(mpath)
-      data = File.read(mpath)
-      parsed = JSON.parse(data)
-      @base_index = parsed["base_index"].as_i64
-      @base_term = parsed["base_term"].as_i64
-    rescue
-      # corrupt or missing — leave defaults at 0
+    # The metadata is derived from the log file, but a file we cannot parse
+    # means the directory is not what we think it is: raise rather than
+    # silently pretend base_index/base_term are 0, which would drop the
+    # snapshot boundary and make the node replicate entries at wrong indices.
+    # An absent file is legitimate (no snapshot installed yet, and format-1
+    # logs may predate the metadata file).
+    private def read_log_meta : RaftLogMeta?
+      mpath = @meta_path || return nil
+      return nil unless File.exists?(mpath)
+      RaftLogMeta.from_json(File.read(mpath))
+    rescue ex
+      raise CorruptError.new(
+        "cannot read #{mpath}: #{ex.message || ex.class.name}. " \
+        "Delete it only if the first line of raft_log.jsonl carries a log_format marker."
+      )
     end
 
     def close
