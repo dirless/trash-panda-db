@@ -33,6 +33,19 @@ module TrashPandaDB::Replication
   # entries that were never at those indices. With the base inside the log file,
   # that file is always internally consistent, and the metadata can be stale
   # without consequence.
+  #
+  # Threading: every read and every mutation of @entries / @base_index /
+  # @base_term / @file goes through @mu. The log is mutated from several fibers
+  # (connection fibers appending entries, the apply fiber compacting it after a
+  # snapshot), and a rewrite swaps the whole entry array and the file handle;
+  # without one lock a concurrent append can land in the array being discarded
+  # or write to the handle that is being closed and reopened. A single lock on
+  # the log itself — rather than the node's @mu — makes the class safe for any
+  # caller, and the lock ordering is always node @mu → log @mu because the log
+  # never calls back into the node.
+  #
+  # @mu is not reentrant: public methods take it and then call the private
+  # `*_unlocked` helpers, never each other.
   class RaftLog
     # Raised when the log or its metadata on disk cannot be trusted. A node
     # must not run on a mis-indexed log: it would vote and replicate on entries
@@ -45,12 +58,13 @@ module TrashPandaDB::Replication
     #   2 — the same entry lines preceded by a header line
     LOG_FORMAT = 2
 
-    getter entries : Array(LogEntry)
-    getter base_index : Int64
+    @base_index : Int64
     @base_term : Int64
     @path : String?
     @meta_path : String?
     @file : File?
+    @entries : Array(LogEntry)
+    @mu = Mutex.new
 
     def initialize(data_dir : String? = nil)
       @base_index = 0_i64
@@ -80,15 +94,31 @@ module TrashPandaDB::Replication
       end
     end
 
+    def entries : Array(LogEntry)
+      @mu.synchronize { @entries.dup }
+    end
+
+    def base_index : Int64
+      @mu.synchronize { @base_index }
+    end
+
     def last_index : Int64
+      @mu.synchronize { last_index_unlocked }
+    end
+
+    private def last_index_unlocked : Int64
       @base_index + @entries.size - 1
     end
 
     def last_term : Int64
-      @entries.last.term
+      @mu.synchronize { @entries.last.term }
     end
 
     def term_at(index : Int64) : Int64
+      @mu.synchronize { term_at_unlocked(index) }
+    end
+
+    private def term_at_unlocked(index : Int64) : Int64
       return 0_i64 if index < @base_index
       slot = (index - @base_index).to_i32
       return 0_i64 if slot >= @entries.size
@@ -96,6 +126,10 @@ module TrashPandaDB::Replication
     end
 
     def entry_at(index : Int64) : LogEntry?
+      @mu.synchronize { entry_at_unlocked(index) }
+    end
+
+    private def entry_at_unlocked(index : Int64) : LogEntry?
       return nil if index < @base_index
       slot = (index - @base_index).to_i32
       return nil if slot >= @entries.size
@@ -104,65 +138,75 @@ module TrashPandaDB::Replication
 
     # Append a SQL (or no-op) entry and persist it.
     def append(term : Int64, sql : String) : LogEntry
-      idx = last_index + 1
-      entry = LogEntry.sql_entry(term, idx, sql)
-      @entries << entry
-      persist(entry)
-      entry
+      @mu.synchronize do
+        idx = last_index_unlocked + 1
+        entry = LogEntry.sql_entry(term, idx, sql)
+        @entries << entry
+        persist(entry)
+        entry
+      end
     end
 
     # Append a membership-change entry and persist it.
     def append_add_node(term : Int64, node_id : String, raft_addr : String, client_addr : String) : LogEntry
-      idx = last_index + 1
-      entry = LogEntry.add_node(term, idx, node_id, raft_addr, client_addr)
-      @entries << entry
-      persist(entry)
-      entry
+      @mu.synchronize do
+        idx = last_index_unlocked + 1
+        entry = LogEntry.add_node(term, idx, node_id, raft_addr, client_addr)
+        @entries << entry
+        persist(entry)
+        entry
+      end
     end
 
     # Append entries from a leader, truncating any conflicting suffix.
     # One fsync covers the entire batch rather than one per entry.
     # Returns true if any entries were newly appended.
     def append_entries(prev_index : Int64, prev_term : Int64, new_entries : Array(LogEntry)) : Bool
-      return false if prev_index < @base_index
-      return false if term_at(prev_index) != prev_term
+      @mu.synchronize do
+        return false if prev_index < @base_index
+        return false if term_at_unlocked(prev_index) != prev_term
 
-      needs_sync = false
-      base_slot = (prev_index - @base_index).to_i32
-      new_entries.each_with_index do |entry, i|
-        slot = (base_slot + 1 + i).to_i32
-        if slot < @entries.size
-          if @entries[slot].term != entry.term
-            truncate_from(slot)   # rewrites + fsyncs the prefix
+        needs_sync = false
+        base_slot = (prev_index - @base_index).to_i32
+        new_entries.each_with_index do |entry, i|
+          slot = (base_slot + 1 + i).to_i32
+          if slot < @entries.size
+            if @entries[slot].term != entry.term
+              truncate_from(slot)   # rewrites + fsyncs the prefix
+              @entries << entry
+              write_to_file(entry)
+              needs_sync = true
+            end
+            # else: already have this entry, skip
+          else
             @entries << entry
             write_to_file(entry)
             needs_sync = true
           end
-          # else: already have this entry, skip
-        else
-          @entries << entry
-          write_to_file(entry)
-          needs_sync = true
         end
+        sync_file if needs_sync
+        true
       end
-      sync_file if needs_sync
-      true
     end
 
     # Entries from (start+1) to last_index, inclusive.
     # Optional limit caps the slice so AppendEntries messages stay small.
     def entries_from(start : Int64, limit : Int32 = Int32::MAX) : Array(LogEntry)
-      first = (start + 1 - @base_index).to_i32
-      return [] of LogEntry if first >= @entries.size
-      slice = @entries[first..]
-      limit < slice.size ? slice[0, limit] : slice
+      @mu.synchronize do
+        first = (start + 1 - @base_index).to_i32
+        return [] of LogEntry if first >= @entries.size
+        slice = @entries[first..]
+        limit < slice.size ? slice[0, limit] : slice
+      end
     end
 
     # Returns all entries strictly after the given index.
     def entries_after(index : Int64) : Array(LogEntry)
-      slot = (index + 1 - @base_index).to_i32
-      return [] of LogEntry if slot >= @entries.size
-      @entries[slot..]
+      @mu.synchronize do
+        slot = (index + 1 - @base_index).to_i32
+        return [] of LogEntry if slot >= @entries.size
+        @entries[slot..]
+      end
     end
 
     # Replace the entire log with a snapshot sentinel plus the entries that
@@ -175,6 +219,41 @@ module TrashPandaDB::Replication
     # it the other way round (base first) left old entries slotted after a new
     # sentinel — the bug this replaces.
     def install_snapshot(snapshot_index : Int64, snapshot_term : Int64, remaining_entries : Array(LogEntry)) : Nil
+      @mu.synchronize do
+        install_snapshot_unlocked(snapshot_index, snapshot_term, remaining_entries)
+      end
+    end
+
+    # Compact the log to a snapshot boundary in a single atomic step: keep the
+    # entries after snapshot_index, replace everything up to it with a single
+    # sentinel at the snapshot boundary, and rewrite the file.
+    #
+    # The snapshot caller must use this rather than entries_after +
+    # install_snapshot: between those two calls a connection fiber could append
+    # (or truncate) the log, and installing the already-captured remainder
+    # would silently drop the new entries. Returns false, changing nothing,
+    # when the boundary no longer matches — a concurrent AppendEntries
+    # truncation or a newer installed snapshot won the race, and the caller
+    # must not advance its snapshot/applied markers.
+    def compact_to(snapshot_index : Int64, snapshot_term : Int64) : Bool
+      @mu.synchronize do
+        return false if snapshot_index < @base_index
+        slot = (snapshot_index - @base_index).to_i32
+        return false if slot >= @entries.size
+        return false unless @entries[slot].term == snapshot_term
+
+        remaining = @entries[(slot + 1)..]
+        before_replace_hook
+        @base_index = snapshot_index
+        @base_term = snapshot_term
+        @entries = [LogEntry.new(snapshot_term, snapshot_index, "")] + remaining
+        rewrite_file
+        write_log_meta
+        true
+      end
+    end
+
+    private def install_snapshot_unlocked(snapshot_index : Int64, snapshot_term : Int64, remaining_entries : Array(LogEntry)) : Nil
       @base_index = snapshot_index
       @base_term = snapshot_term
       sentinel = LogEntry.new(snapshot_term, snapshot_index, "")
@@ -186,6 +265,30 @@ module TrashPandaDB::Replication
     private def truncate_from(slot : Int32)
       @entries = @entries[0...slot]
       rewrite_file
+    end
+
+    # Test seams, invoked while @mu is held so a spec can prove that a
+    # concurrent append cannot interleave with a log rewrite (a correct mutex
+    # parks that append until the rewrite is done). Nil in production. A hook
+    # must not call back into the log it was invoked from: @mu is not
+    # reentrant.
+    @@before_replace_hook : Proc(Nil)? = nil
+    @@after_close_hook : Proc(Nil)? = nil
+
+    def self.before_replace_hook=(hook : Proc(Nil)?)
+      @@before_replace_hook = hook
+    end
+
+    def self.after_close_hook=(hook : Proc(Nil)?)
+      @@after_close_hook = hook
+    end
+
+    private def before_replace_hook
+      @@before_replace_hook.try &.call
+    end
+
+    private def after_close_hook
+      @@after_close_hook.try &.call
     end
 
     # Load the log file. Returns true when the file must be rewritten: it is a
@@ -236,7 +339,7 @@ module TrashPandaDB::Replication
             next
           end
 
-          expected = last_index + 1
+          expected = last_index_unlocked + 1
           unless entry.index == expected
             raise CorruptError.new(
               "raft_log.jsonl is inconsistent: found entry #{entry.index} where index #{expected} belongs " \
@@ -296,6 +399,7 @@ module TrashPandaDB::Replication
       if f = @file
         f.close
       end
+      after_close_hook
       if path = @path
         tmp = path + ".tmp"
         File.open(tmp, "w") do |file|
@@ -357,7 +461,7 @@ module TrashPandaDB::Replication
     end
 
     def close
-      @file.try &.close
+      @mu.synchronize { @file.try &.close }
     end
   end
 end

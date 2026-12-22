@@ -431,3 +431,125 @@ class RaftLogSnapshotInstallTest < TPDBTest
     end
   end
 end
+
+# Compaction swaps the whole entry array and reassigns the file handle. These
+# tests pin that a concurrent append cannot land in the array being discarded
+# or on the handle that is being closed: the log's own mutex must serialise it
+# against the rewrite. The hooks below run on the rewriting fiber while that
+# mutex is held, so the spawned append is guaranteed to park until compaction
+# commits.
+class RaftLogConcurrentRewriteTest < TPDBTest
+  def setup
+    system("rm -rf #{tmp_dir}")
+    Dir.mkdir_p(tmp_dir)
+    RaftLog.before_replace_hook = nil
+    RaftLog.after_close_hook = nil
+  end
+
+  def teardown
+    RaftLog.before_replace_hook = nil
+    RaftLog.after_close_hook = nil
+    system("rm -rf #{tmp_dir}")
+  end
+
+  private def tmp_dir
+    "/tmp/raft_log_concurrent_spec_#{Process.pid}"
+  end
+
+  def test_an_append_cannot_slip_into_the_compaction_window_and_is_not_lost
+    log = RaftLog.new(tmp_dir)
+    [1_i64, 1_i64, 2_i64, 2_i64, 3_i64, 3_i64].each_with_index do |term, i|
+      log.append(term, "op-#{i + 1}")
+    end
+
+    slipped = Channel(Bool).new(1)
+    append_result = Channel(Exception?).new(1)
+    appended_index = Channel(Int64).new(1)
+
+    RaftLog.before_replace_hook = ->{
+      RaftLog.before_replace_hook = nil
+      spawn do
+        begin
+          entry = log.append(4_i64, "appended-during-compaction")
+          appended_index.send(entry.index) rescue nil
+          append_result.send(nil) rescue nil
+        rescue ex
+          append_result.send(ex) rescue nil
+        end
+      end
+
+      flag = false
+      select
+      when ex = append_result.receive
+        flag = true
+      when timeout(150.milliseconds)
+      end
+      slipped.send(flag) rescue nil
+    }
+
+    assert log.compact_to(4_i64, 2_i64)
+    refute slipped.receive, "the append mutated the log while compaction held the lock"
+
+    result = select
+             when ex = append_result.receive
+               ex
+             when timeout(2.seconds)
+               :timeout
+             end
+    refute_equal :timeout, result, "the append never completed after compaction"
+    refute result.is_a?(Exception), "append raised from the rewrite window: #{result}"
+
+    assert_equal 7, appended_index.receive
+    assert_equal 4, log.base_index
+    assert_equal 7, log.last_index
+    assert_equal [4_i64, 5_i64, 6_i64, 7_i64], log.entries.map(&.index)
+    assert_equal "appended-during-compaction", log.entry_at(7).not_nil!.sql
+    (4_i64..7_i64).each { |i| assert_equal i, log.entry_at(i).not_nil!.index }
+    log.close
+  end
+
+  def test_an_append_during_the_rewrite_does_not_hit_a_closed_file
+    log = RaftLog.new(tmp_dir)
+    (1..6).each { |i| log.append(1_i64, "op-#{i}") }
+
+    slipped = Channel(Bool).new(1)
+    append_result = Channel(Exception?).new(1)
+
+    RaftLog.after_close_hook = ->{
+      RaftLog.after_close_hook = nil
+      spawn do
+        begin
+          log.append(2_i64, "appended-while-closed")
+          append_result.send(nil) rescue nil
+        rescue ex
+          append_result.send(ex) rescue nil
+        end
+      end
+
+      flag = false
+      select
+      when ex = append_result.receive
+        flag = true
+      when timeout(150.milliseconds)
+      end
+      slipped.send(flag) rescue nil
+    }
+
+    assert log.compact_to(4_i64, 1_i64)
+    refute slipped.receive, "the append ran while the log file was closed"
+
+    result = select
+             when ex = append_result.receive
+               ex
+             when timeout(2.seconds)
+               :timeout
+             end
+    refute_equal :timeout, result, "the append never completed after the rewrite"
+    refute result.is_a?(Exception), "append raised from a closed log file: #{result}"
+
+    assert_equal 7, log.last_index
+    assert_equal "appended-while-closed", log.entry_at(7).not_nil!.sql
+    assert_equal [4_i64, 5_i64, 6_i64, 7_i64], log.entries.map(&.index)
+    log.close
+  end
+end

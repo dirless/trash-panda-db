@@ -966,19 +966,33 @@ module TrashPandaDB::Replication
 
     # Capture a snapshot of the current SQL state at @last_applied.
     # Called periodically by the leader from apply_committed.
+    #
+    # Lock scope is the hard part. The snapshot file copy is large and must not
+    # run under @mu: heartbeats, AppendEntries and votes all need @mu, so a
+    # multi-megabyte copy under the lock would stall them past the 2–4 s
+    # election timeout. So the boundary is captured under @mu, all the slow file
+    # I/O runs unlocked, and the log compaction is committed under @mu again.
+    #
+    # Between those two locked sections a connection fiber can append to or
+    # truncate the log, so the boundary captured first may no longer describe
+    # the same entry. The commit re-validates it (compact_to returns false when
+    # the entry at snapshot_index is gone or has a different term) rather than
+    # compacting a log that moved under us.
     private def take_snapshot
       snap_path = @snapshot_path || return
-      return if @last_applied <= @snapshot_last_index
-      return if @last_applied == 0
 
-      # Capture the index atomically so all snapshot operations agree on the
-      # same boundary.  The apply loop runs concurrently and can advance
-      # @last_applied between our flush_and_checkpoint and metadata write,
-      # which would cause the metadata to claim a higher index than the
-      # checkpointed DB file reflects.
-      snapshot_index = @last_applied
-      term = @log.term_at(snapshot_index)
-      return if term == 0
+      # Capture the index and its term atomically with the snapshot marker.
+      # @last_applied is written by this apply fiber, but handle_append_entries
+      # and handle_install_snapshot reset it under @mu when the log is
+      # truncated, so the read and the comparison must take @mu too.
+      snapshot_index, term = @mu.synchronize do
+        index = @last_applied
+        return if index <= @snapshot_last_index
+        return if index == 0
+        t = @log.term_at(index)
+        return if t == 0
+        {index, t}
+      end
 
       # 1. Flush all dirty pages to the WAL, then checkpoint into the main file.
       @sql_db.flush_and_checkpoint
@@ -997,21 +1011,34 @@ module TrashPandaDB::Replication
       meta = SnapshotMetadata.new(snapshot_index, term)
       write_json_atomic(snapshot_meta_path(snap_path), meta.to_json)
 
-      # 4. Install snapshot into the log (truncate entries before the captured index).
-      remaining = @log.entries_after(snapshot_index)
-      @log.install_snapshot(snapshot_index, term, remaining)
+      # 4. Commit the log compaction, re-checking the boundary captured above.
+      #    A connection fiber can have appended, truncated, or replaced the log
+      #    while the copy ran, so compact_to validates the entry at
+      #    snapshot_index again and returns false when it no longer matches (a
+      #    truncation set @apply_reset, or a newer snapshot advanced the base).
+      #    In that case leave the log and the applied marker untouched; the
+      #    snapshot file written above is left for the next attempt to replace.
+      @mu.synchronize do
+        return if @apply_reset
+        return if @last_applied < snapshot_index
+        return unless @log.compact_to(snapshot_index, term)
 
-      # 5. Persist state with @last_applied capped to snapshot_index so that
-      #    apply_snapshot_if_present on restart finds
-      #    meta.last_included_index >= @last_applied and applies the snapshot.
-      #    Without this the persisted @last_applied (advanced by the apply loop)
-      #    would exceed the snapshot boundary, causing the node to skip the
-      #    snapshot and run with stale pager state.
-      @snapshot_last_index = snapshot_index
-      actual_applied = @last_applied
-      @last_applied = snapshot_index
-      save_persistent_state
-      @last_applied = actual_applied
+        # 5. Persist state with @last_applied capped to snapshot_index so that
+        #    apply_snapshot_if_present on restart finds
+        #    meta.last_included_index >= @last_applied and applies the snapshot.
+        #    Without this the persisted @last_applied (advanced by the apply loop)
+        #    would exceed the snapshot boundary, causing the node to skip the
+        #    snapshot and run with stale pager state.
+        #
+        #    The cap/restore and the state write stay under @mu: another fiber
+        #    resets @last_applied, and persisting a half-updated marker would
+        #    let a restart resume from the wrong index.
+        @snapshot_last_index = snapshot_index
+        actual_applied = @last_applied
+        @last_applied = snapshot_index
+        save_persistent_state
+        @last_applied = actual_applied
+      end
     end
 
     # Send a snapshot to a follower that is behind the snapshot boundary.

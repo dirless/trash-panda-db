@@ -444,3 +444,100 @@ class RaftNodeEncryptedClusterChaCha20Poly1305Test < TPDBTest
     nodes.each(&.node.stop)
   end
 end
+
+# A single-node leader takes a snapshot from the apply fiber once
+# SNAPSHOT_INTERVAL entries are applied. These tests drive a write from another
+# fiber into the exact window where the snapshot compacts the log, proving the
+# apply fiber and connection fibers cannot mutate the RaftLog at the same time
+# and that the interleaved entry is still applied.
+class RaftNodeSnapshotCompactionRaceTest < TPDBTest
+  @node : RaftNode?
+
+  def setup
+    system("rm -rf #{tmp_dir}") rescue nil
+    Dir.mkdir_p(tmp_dir)
+    RaftLog.before_replace_hook = nil
+    RaftLog.after_close_hook = nil
+  end
+
+  def teardown
+    RaftLog.before_replace_hook = nil
+    RaftLog.after_close_hook = nil
+    @node.try &.stop rescue nil
+    system("rm -rf #{tmp_dir}") rescue nil
+  end
+
+  private def tmp_dir
+    "/tmp/raft_snapshot_race_#{Process.pid}"
+  end
+
+  def test_a_propose_racing_the_snapshot_compaction_is_applied_and_not_lost
+    dir = tmp_dir
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, data_dir: dir)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE snap_race (n INTEGER)")
+
+    slipped = Channel(Bool).new(1)
+    proposed = Channel(Exception?).new(1)
+
+    # Runs on the apply fiber inside take_snapshot's @mu section, with the log
+    # mutex held. On correct locking this propose parks until compaction
+    # commits; without it the append lands in the entry array the snapshot is
+    # about to discard.
+    RaftLog.before_replace_hook = ->{
+      RaftLog.before_replace_hook = nil
+      spawn do
+        begin
+          node.propose("INSERT INTO snap_race VALUES (1)")
+          proposed.send(nil) rescue nil
+        rescue ex
+          proposed.send(ex) rescue nil
+        end
+      end
+
+      flag = false
+      select
+      when ex = proposed.receive
+        flag = true
+      when timeout(150.milliseconds)
+      end
+      slipped.send(flag) rescue nil
+    }
+
+    # Entry 1 is the CREATE TABLE; 256 inserts push last_applied to 256, the
+    # SNAPSHOT_INTERVAL boundary, which is where take_snapshot runs.
+    256.times { |i| node.propose("INSERT INTO snap_race VALUES (#{i + 100})") }
+
+    outcome = select
+              when value = slipped.receive
+                value
+              when timeout(10.seconds)
+                :snapshot_never_fired
+              end
+    assert_equal false, outcome, "snapshot did not run, or a propose mutated the log inside its window"
+
+    result = select
+             when ex = proposed.receive
+               ex
+             when timeout(5.seconds)
+               :timeout
+             end
+    refute_equal :timeout, result, "the interleaved propose never completed"
+    refute result.is_a?(Exception), "the interleaved propose raised: #{result}"
+
+    # The snapshot compacts at index 256; the entry appended during (or just
+    # before) the snapshot must still be at/after it, not overwritten.
+    assert_equal 256, node.log_base_index
+    assert node.log_last_index >= 257
+
+    assert_equal node.log_last_index, node.commit_index
+    assert_equal node.log_last_index, node.last_applied
+
+    assert_equal 1_i64, node.query("SELECT COUNT(*) FROM snap_race WHERE n = 1").rows.first.first
+    assert_equal 257_i64, node.query("SELECT COUNT(*) FROM snap_race").rows.first.first
+  end
+end
