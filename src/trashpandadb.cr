@@ -92,7 +92,7 @@ module RaftNodeServer
   ) : {Array(String), Hash(String, String), String?}
     addrs = Socket::Addrinfo.resolve(hostname, raft_port.to_s,
       type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
-    ips = addrs.map(&.ip_address.address).uniq
+    ips = addrs.map(&.ip_address.address).uniq!
 
     STDERR.puts "DNS #{hostname} → #{ips.join(", ")} (#{ips.size} address#{ips.size == 1 ? "" : "es"})"
 
@@ -432,27 +432,25 @@ module RaftNodeServer
         end
 
         loop do
-          begin
-            reply_raw = forward_to(addr, join_payload)
-            reply     = JSON.parse(reply_raw)
-            if reply["ok"]?.try(&.as_bool)
-              STDERR.puts "[#{node_id}] joined cluster successfully"
-              node.finish_joining
-              break
+          reply_raw = forward_to(addr, join_payload)
+          reply     = JSON.parse(reply_raw)
+          if reply["ok"]?.try(&.as_bool)
+            STDERR.puts "[#{node_id}] joined cluster successfully"
+            node.finish_joining
+            break
+          else
+            err = reply["error"]?.try(&.as_s) || "unknown error"
+            if err.includes?("retry in a moment") || err.includes?("not leader")
+              STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
+              sleep 1.second
             else
-              err = reply["error"]?.try(&.as_s) || "unknown error"
-              if err.includes?("retry in a moment") || err.includes?("not leader")
-                STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
-                sleep 1.second
-              else
-                STDERR.puts "[#{node_id}] join failed: #{err}"
-                sleep 2.seconds
-              end
+              STDERR.puts "[#{node_id}] join failed: #{err}"
+              sleep 2.seconds
             end
-          rescue join_ex
-            STDERR.puts "[#{node_id}] join error: #{join_ex.message}, retrying…"
-            sleep 2.seconds
           end
+        rescue exception
+          STDERR.puts "[#{node_id}] join error: #{exception.message}, retrying…"
+          sleep 2.seconds
         end
       end
     end

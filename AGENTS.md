@@ -8,6 +8,7 @@ single runtime dependency: `crystal-lang/crystal-db`.
 
 ```bash
 shards install                # first-time setup (lib/ is gitignored)
+just lint                     # Ameba 1.7 over src/ and spec/ (rules in .ameba.yml)
 crystal run spec/minitest_entry.cr --no-color  # full Minitest suite; also: just test
 crystal run spec/db_spec.cr --no-color         # crystal-db conformance suite (stdlib Spec)
 crystal run spec/storage/wal_spec.cr --no-color  # single file (any spec file works alone)
@@ -20,6 +21,11 @@ crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
 - `just rpm-x86` / `rpm-aarch64` / `rpm-all` — RPMs into `dist/`.
 - `just release` — tag `v{version}`, push, create GitHub release with the x86_64 RPM.
 - `just install` — release build copied to `/usr/local/bin` (needs sudo).
+- `just lint` — Ameba 1.7.0 with the rules in `.ameba.yml`; it needs an `ameba`
+  1.7.0 binary on `PATH` (CI downloads the prebuilt release binary, since the
+  dev shard has to be built against stock Crystal: compiler forks that turn
+  `Crystal::Location` into a struct cannot build Ameba 1.7, which reopens it as
+  a class).
 
 `spec/replication/podman_spec.cr` self-skips when `podman` is not in PATH —
 a full local suite run does not require container tooling.

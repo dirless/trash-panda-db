@@ -169,12 +169,12 @@ module TrashPandaDB::Replication
       end
       if path = @path
         tmp = path + ".tmp"
-        File.open(tmp, "w") do |f|
+        File.open(tmp, "w") do |file|
           @entries.each_with_index do |e, i|
             next if i == 0  # skip sentinel
-            f.puts(e.to_json)
+            file.puts(e.to_json)
           end
-          f.fsync
+          file.fsync
         end
         File.rename(tmp, path)
         @file = File.open(path, "a")

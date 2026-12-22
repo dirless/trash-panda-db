@@ -360,7 +360,7 @@ module TrashPandaDB::SQL
 
       # Auto-create implicit unique indexes for columns declared UNIQUE
       stmt.col_defs.each do |c|
-        next unless c.unique && !c.pk  # PK is already unique via the btree key
+        next if c.pk || !c.unique  # PK is already unique via the btree key
         idx_name = "_uq_#{name}_#{c.name}"
         idx_root = Storage::BTree.create(@pager)
         meta = Storage::IndexMeta.new(idx_name, name, [c.name], idx_root, true)
@@ -395,10 +395,10 @@ module TrashPandaDB::SQL
 
       plan_lines = Array(Array(Value)).new
 
-      if sel.joins.any?
+      if sel.joins.present?
         join_desc = sel.joins.map { |j| "#{j.join_type} JOIN #{j.tbl}" }.join(", ")
         plan_lines << ["JOIN: #{from_tbl} with #{join_desc} (~#{row_count} rows each)".as(Value)]
-      elsif pk_key = extract_pk_key(schema, sel.where_expr, binder)
+      elsif extract_pk_key(schema, sel.where_expr, binder)
         pk_col = schema.pk_idx ? schema.cols[schema.pk_idx.not_nil!].name : "rowid"
         plan_lines << ["PK lookup on #{from_tbl}.#{pk_col} (est. 1 row)".as(Value)]
       elsif idx_pair = extract_index_lookup(from_tbl, schema, sel.where_expr, binder)
@@ -420,10 +420,10 @@ module TrashPandaDB::SQL
       if sel.where_expr
         plan_lines << ["Filter: WHERE condition".as(Value)]
       end
-      if sel.group_by.any?
+      if sel.group_by.present?
         plan_lines << ["GroupBy: #{sel.group_by.size} expression(s)".as(Value)]
       end
-      if sel.order_by.any?
+      if sel.order_by.present?
         plan_lines << ["Sort: #{sel.order_by.map { |cr, asc| "#{cr.col} #{asc ? "ASC" : "DESC"}" }.join(", ")}".as(Value)]
       end
       if sel.limit_expr
@@ -457,10 +457,10 @@ module TrashPandaDB::SQL
 
       if stmt.unique
         seen = Hash(String, Nil).new
-        bt.scan do |k, v|
+        bt.scan do |_k, v|
           row = codec.decode(v)
           vals = col_is.map { |i| row[i] }
-          next if vals.any?(&.nil?)
+          next if vals.any?(Nil)
           key_str = vals.map(&.inspect).join(",")
           raise DB::Error.new("UNIQUE constraint failed: #{stmt.tbl}.(#{stmt.cols.join(",")})") if seen.has_key?(key_str)
           seen[key_str] = nil
@@ -471,7 +471,7 @@ module TrashPandaDB::SQL
         row = codec.decode(v)
         rowid = codec.decode_key(k)
         vals = col_is.map { |i| row[i] }
-        next if vals.any?(&.nil?)
+        next if vals.any?(Nil)
         idx_bt.insert(codec.encode_index_key(vals, rowid), Bytes.new(0))
       end
 
@@ -523,7 +523,6 @@ module TrashPandaDB::SQL
         new_cols = schema.cols + [new_col]
         pk_names = schema.pk_idx ? [schema.cols[schema.pk_idx.not_nil!].name] : [] of String
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
-        new_col_idx = new_cols.size - 1
 
         # Rewrite every row to include the new column value
         default_val : Value = nil
@@ -665,7 +664,7 @@ module TrashPandaDB::SQL
         tbl = meta.table
         tbl_schema = @tables[tbl]?.try(&.schema) || next
         col_is = meta.cols.map { |cn| tbl_schema.cols.index { |c| c.name == cn } }
-        next if col_is.any?(&.nil?)
+        next if col_is.any?(Nil)
         col_is_nn = col_is.map(&.not_nil!)
         bt_main = @btrees[tbl]? || next
         bt_old = @index_btrees[idx_name]? || next
@@ -676,7 +675,7 @@ module TrashPandaDB::SQL
           row = codec.decode(v)
           rowid = codec.decode_key(k)
           vals = col_is_nn.map { |i| row[i] }
-          next if vals.any?(&.nil?)
+          next if vals.any?(Nil)
           bt_new.insert(codec.encode_index_key(vals, rowid), Bytes.new(0))
         end
         @index_btrees[idx_name] = bt_new
@@ -808,12 +807,12 @@ module TrashPandaDB::SQL
         bt = @btrees[stmt.tbl]? || raise DB::Error.new("no btree for table: #{stmt.tbl}")
 
         # Capture excluded_row for ON CONFLICT DO UPDATE SET excluded.col references
-        excluded_row = row.dup if stmt.on_conflict_cols.any?
+        excluded_row = row.dup if stmt.on_conflict_cols.present?
 
-        if stmt.on_conflict_cols.any?
+        if stmt.on_conflict_cols.present?
           existing_rowid = nil
-          bt.scan do |k, v|
-            existing = codec.decode(v)
+          bt.scan do |k, raw|
+            existing = codec.decode(raw)
             match = stmt.on_conflict_cols.all? do |cn|
               ci = schema.col_index(cn)
               compare_values(existing[ci], row[ci]) == 0
@@ -875,7 +874,6 @@ module TrashPandaDB::SQL
         @last_insert_rowid = rowid
         rows_affected += 1
         returning_rows.try(&.<< row)
-        bt = @btrees[stmt.tbl]?  # re-get after possible split
       end
 
       save_catalog if @btrees[stmt.tbl]?
@@ -891,7 +889,7 @@ module TrashPandaDB::SQL
 
       # ── Sub-select in FROM ──────────────────────────────────────────────────
       if from_subq = stmt.from_subquery
-        raise DB::Error.new("JOINs on subquery in FROM not yet supported") if stmt.joins.any?
+        raise DB::Error.new("JOINs on subquery in FROM not yet supported") if stmt.joins.present?
         alias_name = stmt.from_alias || "_sub_"
         inner = exec_select(from_subq, binder, committed_only)
         inner_qr = inner.as?(QueryResult) || raise DB::Error.new("subquery failed")
@@ -902,8 +900,8 @@ module TrashPandaDB::SQL
         if where = stmt.where_expr
           sub_rows = sub_rows.select { |row| truthy?(eval_expr(where, row, sub_schema, binder)) }
         end
-        return exec_group_by(stmt, sub_rows, sub_schema, binder) if stmt.group_by.any?
-        if is_aggregate_select?(stmt)
+        return exec_group_by(stmt, sub_rows, sub_schema, binder) if stmt.group_by.present?
+        if aggregate_select?(stmt)
           sc = stmt.sel_cols[0]
           agg = eval_with_group(sc.expr, sub_rows, sub_schema, binder)
           return QueryResult.new([sel_col_name(sc)], [[agg]])
@@ -959,7 +957,7 @@ module TrashPandaDB::SQL
         bt = committed_only ? Storage::BTree.new(@pager, bt_base.root_page, committed_only: true) : bt_base
 
         # ── JOIN path ──────────────────────────────────────────────────────────
-        if stmt.joins.any?
+        if stmt.joins.present?
           left_alias = stmt.from_alias || from_tbl
 
           # Collect all (alias, schema, btree) triples
@@ -983,7 +981,7 @@ module TrashPandaDB::SQL
 
           # Expand through each JOIN
           stmt.joins.each_with_index do |join, i|
-            j_alias2, j_schema2, j_bt2 = join_parts[i + 1]
+            _, j_schema2, j_bt2 = join_parts[i + 1]
             j_cols = j_schema2.cols.size
             partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
 
@@ -1017,10 +1015,10 @@ module TrashPandaDB::SQL
           end
 
           # GROUP BY on joined rows
-          return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.any?
+          return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.present?
 
           # Aggregates on joined rows
-          if is_aggregate_select?(stmt)
+          if aggregate_select?(stmt)
             sc = stmt.sel_cols[0]
             agg = eval_with_group(sc.expr, joined_rows, joined_schema, binder)
             return QueryResult.new([sel_col_name(sc)], [[agg]])
@@ -1060,7 +1058,7 @@ module TrashPandaDB::SQL
         end
         # ── end JOIN path ──────────────────────────────────────────────────────
 
-        if is_aggregate_select?(stmt)
+        if aggregate_select?(stmt)
           sc = stmt.sel_cols[0]
           col_name = sel_col_name(sc)
           agg_val = if sc.expr.is_a?(AST::FnCall) && {"COUNT", "MAX", "MIN", "SUM", "AVG"}.includes?(sc.expr.as(AST::FnCall).fn)
@@ -1172,7 +1170,7 @@ module TrashPandaDB::SQL
           end
         else
           scan_count = 0
-          bt.scan do |k, v|
+          bt.scan do |_k, v|
             scan_count += 1
             row = codec.decode(v)
             if where = stmt.where_expr
@@ -1182,7 +1180,7 @@ module TrashPandaDB::SQL
           end
         end
 
-        return exec_group_by(stmt, rows, schema, binder) if stmt.group_by.any?
+        return exec_group_by(stmt, rows, schema, binder) if stmt.group_by.present?
 
         has_windows = stmt.sel_cols.any? { |sc| sc.expr.is_a?(AST::WindowExpr) }
         col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
@@ -1232,7 +1230,7 @@ module TrashPandaDB::SQL
       codec = Storage::RowCodec
       to_update = [] of Tuple(Int64, Row, Row)
 
-      if stmt.from_joins.any?
+      if stmt.from_joins.present?
         # UPDATE ... FROM: join target table with FROM tables, filter, collect updates
         tbl_alias = stmt.tbl
         join_parts = [{tbl_alias, schema, bt}] of Tuple(String, TableSchema, Storage::BTree)
@@ -1253,7 +1251,6 @@ module TrashPandaDB::SQL
           current = [target_row] of Row
           stmt.from_joins.each_with_index do |join, i|
             _, _, j_bt2 = join_parts[i + 1]
-            _, j_schema2, _ = join_parts[i + 1]
             partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
             next_rows = [] of Row
             current.each do |cur_row|
@@ -1322,15 +1319,15 @@ module TrashPandaDB::SQL
       end
 
       returning_rows = stmt.returning ? [] of Row : nil
-      to_update.each do |rowid, old_row, new_row|
+      to_update.each do |rowid, old_row, updated_row|
         schema.cols.each_with_index do |col, i|
-          raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && new_row[i].nil?
+          raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && updated_row[i].nil?
         end
         key = codec.encode_key(rowid)
-        bt.update(key, codec.encode(new_row))
-        update_index_entries(stmt.tbl, schema, old_row, new_row, rowid)
+        bt.update(key, codec.encode(updated_row))
+        update_index_entries(stmt.tbl, schema, old_row, updated_row, rowid)
         rows_affected += 1
-        returning_rows.try(&.<< new_row)
+        returning_rows.try(&.<< updated_row)
       end
 
       save_catalog if @btrees[stmt.tbl]?
@@ -1350,7 +1347,7 @@ module TrashPandaDB::SQL
       codec = Storage::RowCodec
       to_delete = [] of Tuple(Bytes, Row)
 
-      if stmt.using_joins.any?
+      if stmt.using_joins.present?
         # DELETE ... USING: join target with USING tables, collect matching target keys
         tbl_alias = stmt.tbl
         join_parts = [{tbl_alias, schema, bt}] of Tuple(String, TableSchema, Storage::BTree)
@@ -1418,12 +1415,12 @@ module TrashPandaDB::SQL
       end
 
       returning_rows = stmt.returning ? [] of Row : nil
-      to_delete.each do |k, row|
+      to_delete.each do |k, deleted_row|
         rowid = codec.decode_key(k)
         bt.delete(k)
-        delete_index_entries(stmt.tbl, schema, row, rowid)
+        delete_index_entries(stmt.tbl, schema, deleted_row, rowid)
         rows_affected += 1
-        returning_rows.try(&.<< row)
+        returning_rows.try(&.<< deleted_row)
       end
 
       save_catalog if @btrees[stmt.tbl]?
@@ -1470,9 +1467,9 @@ module TrashPandaDB::SQL
       return nil if pk_idx.nil? || where_expr.nil?
       op = where_expr.as?(AST::BinOp)
       return nil unless op && op.op == AST::BinOp::Op::Eq
-      col_ref, val_expr = if (l = op.left.as?(AST::ColRef))
+      col_ref, val_expr = if l = op.left.as?(AST::ColRef)
         {l, op.right}
-      elsif (r = op.right.as?(AST::ColRef))
+      elsif r = op.right.as?(AST::ColRef)
         {r, op.left}
       else
         return nil
@@ -1489,16 +1486,16 @@ module TrashPandaDB::SQL
       return nil if where_expr.nil?
       op = where_expr.as?(AST::BinOp)
       return nil unless op && op.op == AST::BinOp::Op::Eq
-      col_ref, val_expr = if (l = op.left.as?(AST::ColRef))
+      col_ref, val_expr = if l = op.left.as?(AST::ColRef)
         {l, op.right}
-      elsif (r = op.right.as?(AST::ColRef))
+      elsif r = op.right.as?(AST::ColRef)
         {r, op.left}
       else
         return nil
       end
       col_key = "#{tbl}.#{col_ref.col}"
       idx_names = @col_indexes[col_key]?
-      return nil unless idx_names && !idx_names.empty?
+      return nil if idx_names.nil? || idx_names.empty?
       idx_bt = @index_btrees[idx_names.first]? || return nil
       val = eval_expr(val_expr, [] of Value, schema, binder)
       return nil if val.nil?
@@ -1518,9 +1515,9 @@ module TrashPandaDB::SQL
         return nil
       end
 
-      col_ref, val_expr, effective_op = if (l = op.left.as?(AST::ColRef))
+      col_ref, val_expr, effective_op = if l = op.left.as?(AST::ColRef)
         {l, op.right, raw_op}
-      elsif (r = op.right.as?(AST::ColRef))
+      elsif r = op.right.as?(AST::ColRef)
         flipped = case raw_op
         when AST::BinOp::Op::Gt then AST::BinOp::Op::Lt
         when AST::BinOp::Op::Ge then AST::BinOp::Op::Le
@@ -1535,7 +1532,7 @@ module TrashPandaDB::SQL
 
       col_key = "#{tbl}.#{col_ref.col}"
       idx_names = @col_indexes[col_key]?
-      return nil unless idx_names && !idx_names.empty?
+      return nil if idx_names.nil? || idx_names.empty?
       idx_bt = @index_btrees[idx_names.first]? || return nil
 
       val = eval_expr(val_expr, [] of Value, schema, binder)
@@ -1584,7 +1581,7 @@ module TrashPandaDB::SQL
           meta = @indexes[idx_name]? || next
           bt   = @index_btrees[idx_name]? || next
           vals = meta.cols.map { |cn| row[schema.col_index(cn)] }
-          next if vals.any?(&.nil?)
+          next if vals.any?(Nil)
           if meta.unique
             prefix = Storage::RowCodec.encode_index_prefix(vals)
             dup = false
@@ -1608,7 +1605,7 @@ module TrashPandaDB::SQL
           meta = @indexes[idx_name]? || next
           bt   = @index_btrees[idx_name]? || next
           vals = meta.cols.map { |cn| row[schema.col_index(cn)] }
-          next if vals.any?(&.nil?)
+          next if vals.any?(Nil)
           bt.delete(Storage::RowCodec.encode_index_key(vals, rowid))
         end
       end
@@ -1625,8 +1622,8 @@ module TrashPandaDB::SQL
           old_vals = meta.cols.map { |cn| old_row[schema.col_index(cn)] }
           new_vals = meta.cols.map { |cn| new_row[schema.col_index(cn)] }
           next if old_vals == new_vals
-          bt.delete(Storage::RowCodec.encode_index_key(old_vals, rowid)) unless old_vals.any?(&.nil?)
-          unless new_vals.any?(&.nil?)
+          bt.delete(Storage::RowCodec.encode_index_key(old_vals, rowid)) unless old_vals.any?(Nil)
+          unless new_vals.any?(Nil)
             if meta.unique
               prefix = Storage::RowCodec.encode_index_prefix(new_vals)
               dup = false
@@ -1652,9 +1649,9 @@ module TrashPandaDB::SQL
           count_star_scan(bt, codec, schema, binder, where_expr)
         end
       when "MAX", "MIN"
-        return nil unless (arg = fn.args[0]?)
+        return nil unless arg = fn.args[0]?
         best : Value = nil
-        bt.scan do |k, v|
+        bt.scan do |_k, v|
           row = codec.decode(v)
           next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
           val = eval_expr(arg, row, schema, binder)
@@ -1665,9 +1662,9 @@ module TrashPandaDB::SQL
         end
         best
       when "SUM"
-        return nil unless (arg = fn.args[0]?)
+        return nil unless arg = fn.args[0]?
         acc : Value = 0_i64
-        bt.scan do |k, v|
+        bt.scan do |_k, v|
           row = codec.decode(v)
           next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
           val = eval_expr(arg, row, schema, binder)
@@ -1688,7 +1685,7 @@ module TrashPandaDB::SQL
 
     private def count_scan(bt : Storage::BTree, codec : Storage::RowCodec.class, schema : TableSchema, binder : ParamBinder, where_expr : AST::Expr?, arg : AST::Expr) : Value
       count = 0_i64
-      bt.scan do |k, v|
+      bt.scan do |_k, v|
         row = codec.decode(v)
         next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
         val = eval_expr(arg, row, schema, binder)
@@ -1699,7 +1696,7 @@ module TrashPandaDB::SQL
 
     private def count_star_scan(bt : Storage::BTree, codec : Storage::RowCodec.class, schema : TableSchema, binder : ParamBinder, where_expr : AST::Expr?) : Value
       count = 0_i64
-      bt.scan do |k, v|
+      bt.scan do |_k, v|
         row = codec.decode(v)
         next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
         count += 1
@@ -1763,8 +1760,8 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def is_aggregate_select?(stmt : AST::Select) : Bool
-      return false if stmt.group_by.any?
+    private def aggregate_select?(stmt : AST::Select) : Bool
+      return false if stmt.group_by.present?
       return false unless stmt.sel_cols.size == 1
       contains_aggregate?(stmt.sel_cols[0].expr)
     end
@@ -1972,7 +1969,7 @@ module TrashPandaDB::SQL
       end
 
       partition_groups.each do |_, indices|
-        sorted = if w.order_by.any?
+        sorted = if w.order_by.present?
           indices.sort { |a, b|
             cmp = 0
             w.order_by.each do |ob_expr, asc|
@@ -1989,7 +1986,7 @@ module TrashPandaDB::SQL
         end
 
         # Determine frame: use explicit frame, or default based on presence of ORDER BY
-        has_order = w.order_by.any?
+        has_order = w.order_by.present?
         frame = w.frame
 
         case w.fn
@@ -2153,7 +2150,7 @@ module TrashPandaDB::SQL
               padded = row.dup
               (row.size...schema_size).each do |i|
                 col = schema.cols[i]
-                default_val = if (dsql = col.default_sql)
+                default_val = if dsql = col.default_sql
                   default_ast = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
                   eval_expr(default_ast, [] of Value, nil, ParamBinder.new([] of Value))
                 else

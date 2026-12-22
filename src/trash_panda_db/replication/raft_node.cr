@@ -323,13 +323,11 @@ module TrashPandaDB::Replication
       @tcp_server = server
       spawn do
         loop do
-          begin
-            sock = server.accept?
-            break unless sock
-            spawn handle_connection(sock)
-          rescue
-            break
-          end
+          sock = server.accept?
+          break unless sock
+          spawn handle_connection(sock)
+        rescue
+          break
         end
       end
     end
@@ -360,23 +358,21 @@ module TrashPandaDB::Replication
     private def spawn_election_timeout
       spawn do
         loop do
-          begin
-            select
-            when @stop_channel.receive
-              break
-            when timeout(rand_election_timeout)
-              timed_out = false
-              @mu.synchronize do
-                next if @role == Role::Leader || @joining
-                next if Time.instant < @election_start_not_before
-                elapsed = (Time.instant - @last_heartbeat).total_milliseconds
-                timed_out = elapsed >= ELECTION_TIMEOUT_MIN
-              end
-              start_election if timed_out
-            end
-          rescue Channel::ClosedError
+          select
+          when @stop_channel.receive
             break
+          when timeout(rand_election_timeout)
+            timed_out = false
+            @mu.synchronize do
+              next if @role == Role::Leader || @joining
+              next if Time.instant < @election_start_not_before
+              elapsed = (Time.instant - @last_heartbeat).total_milliseconds
+              timed_out = elapsed >= ELECTION_TIMEOUT_MIN
+            end
+            start_election if timed_out
           end
+        rescue Channel::ClosedError
+          break
         end
       end
     end
@@ -391,17 +387,15 @@ module TrashPandaDB::Replication
     private def spawn_heartbeat_loop
       spawn do
         loop do
-          begin
-            select
-            when @stop_channel.receive
-              break
-            when timeout(HEARTBEAT_INTERVAL.milliseconds)
-              break unless @role == Role::Leader
-              replicate_to_all
-            end
-          rescue Channel::ClosedError
+          select
+          when @stop_channel.receive
             break
+          when timeout(HEARTBEAT_INTERVAL.milliseconds)
+            break unless @role == Role::Leader
+            replicate_to_all
           end
+        rescue Channel::ClosedError
+          break
         end
       end
     end
@@ -767,20 +761,18 @@ module TrashPandaDB::Replication
     private def spawn_apply_loop
       spawn do
         loop do
-          begin
-            select
-            when @stop_channel.receive
-              break
-            when @apply_channel.receive
-              begin
-                apply_committed
-              rescue ex
-                STDERR.puts "FATAL apply_committed: #{ex.class}: #{ex.message}"
-              end
-            end
-          rescue Channel::ClosedError
+          select
+          when @stop_channel.receive
             break
+          when @apply_channel.receive
+            begin
+              apply_committed
+            rescue ex
+              STDERR.puts "FATAL apply_committed: #{ex.class}: #{ex.message}"
+            end
           end
+        rescue Channel::ClosedError
+          break
         end
       end
     end

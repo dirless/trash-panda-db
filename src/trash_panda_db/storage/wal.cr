@@ -16,7 +16,7 @@ module TrashPandaDB::Storage
     # Stack of (savepoint_name, snapshot_of_dirty) pairs.
     @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
 
-    def initialize(@path : String | Nil)
+    def initialize(@path : String?)
       @committed = Hash(UInt32, Bytes).new
       @dirty     = Hash(UInt32, Bytes).new
       @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
