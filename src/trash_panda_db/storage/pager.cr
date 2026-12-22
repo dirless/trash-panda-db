@@ -1,3 +1,5 @@
+require "db"
+
 require "./constants"
 require "./wal"
 
@@ -60,13 +62,12 @@ module TrashPandaDB::Storage
 
       if page_no <= @page_count
         if f = @file
-          buf = Bytes.new(PAGE_SIZE)
-          f.seek(page_offset(page_no))
-          f.read_fully?(buf)
-          @cache[page_no] = buf
-          copy = Bytes.new(PAGE_SIZE)
-          buf.copy_to(copy)
-          return copy
+          if buf = read_page_from_file(f, page_no)
+            @cache[page_no] = buf
+            copy = Bytes.new(PAGE_SIZE)
+            buf.copy_to(copy)
+            return copy
+          end
         end
       end
 
@@ -92,13 +93,12 @@ module TrashPandaDB::Storage
 
       if page_no <= @page_count
         if f = @file
-          buf = Bytes.new(PAGE_SIZE)
-          f.seek(page_offset(page_no))
-          f.read_fully?(buf)
-          @cache[page_no] = buf
-          copy = Bytes.new(PAGE_SIZE)
-          buf.copy_to(copy)
-          return copy
+          if buf = read_page_from_file(f, page_no)
+            @cache[page_no] = buf
+            copy = Bytes.new(PAGE_SIZE)
+            buf.copy_to(copy)
+            return copy
+          end
         end
       end
 
@@ -190,6 +190,34 @@ module TrashPandaDB::Storage
 
     private def page_offset(page_no : UInt32) : Int64
       DB_HEADER_SIZE.to_i64 + (page_no - 1).to_i64 * PAGE_SIZE.to_i64
+    end
+
+    # Read one page from the main file into a fresh PAGE_SIZE buffer.
+    #
+    # Returns nil when the page starts at or beyond EOF.  That is a legitimate
+    # state, not corruption: allocate_page bumps @page_count before anything is
+    # written, and a brand-new file holds only the 64-byte header, so the tail
+    # of the file is routinely missing for pages that were allocated but never
+    # written.  Callers zero-fill those and do not cache them, so the page is
+    # re-read from disk once a real write (or checkpoint file extension) lands.
+    #
+    # A page that starts inside the file but cannot be read in full means the
+    # file was truncated or damaged.  Zero-filling that would fabricate an empty
+    # page and cache it, hiding the corruption for the rest of the process, so
+    # raise instead and leave @cache untouched — the next read retries and fails
+    # the same way.
+    private def read_page_from_file(f : File, page_no : UInt32) : Bytes?
+      offset = page_offset(page_no)
+      buf = Bytes.new(PAGE_SIZE)
+      f.seek(offset)
+      return buf if f.read_fully?(buf)
+
+      if f.size > offset
+        raise DB::Error.new(
+          "corrupt or truncated database file: page #{page_no} short read " \
+          "(offset #{offset}, file size #{f.size}, page size #{PAGE_SIZE})")
+      end
+      nil
     end
 
     private def load_header : Nil
