@@ -317,9 +317,15 @@ module TrashPandaDB::Storage
       (LE.decode(UInt32, page[offset + 2, 4]) & ~OVERFLOW_FLAG).to_i
     end
 
-    # True when a value is too large to store inline in any leaf page.
+    # True when a value is too large to store inline safely. The threshold is a
+    # third of the largest cell that fits an empty leaf, not the max itself: a
+    # near-page-max inline cell can be forced into either half of a split
+    # alongside existing cells, and no two-way split can then keep both halves
+    # within one page. Capping inline cells at a third of usable space
+    # guarantees a byte-size-balanced split always fits both halves.
     def self.needs_overflow?(key : Bytes, val : Bytes) : Bool
-      6 + key.size + val.size > PAGE_SIZE.to_i - LEAF_HEADER_SIZE.to_i - CELL_PTR_SIZE.to_i
+      usable = PAGE_SIZE.to_i - LEAF_HEADER_SIZE.to_i - CELL_PTR_SIZE.to_i
+      6 + key.size + val.size > usable / 3
     end
 
     # Inline byte size for an overflow cell (stores a 4-byte page pointer, not the value).
