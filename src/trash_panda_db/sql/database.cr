@@ -143,9 +143,18 @@ module TrashPandaDB::SQL
   class Table
     getter schema : TableSchema
     property next_rowid : Int64
-    def initialize(@schema : TableSchema, @next_rowid : Int64 = 1_i64); end
+    # Approximate live row count for EXPLAIN estimates (nil = unknown, e.g.
+    # a catalog written before row counts were persisted). Maintained
+    # in-memory on insert/delete and persisted in the catalog entry; never
+    # derived from next_rowid, which is an upper bound that overcounts
+    # deleted rows. EXPLAIN reads this in O(1) instead of scanning the btree.
+    property est_rows : Int64?
+    def initialize(@schema : TableSchema, @next_rowid : Int64 = 1_i64, @est_rows : Int64? = 0_i64); end
     def deep_copy : Table
-      Table.new(@schema, @next_rowid)
+      Table.new(@schema, @next_rowid, @est_rows)
+    end
+    def bump_est_rows(delta : Int64) : Nil
+      @est_rows = (@est_rows || 0_i64) + delta if @est_rows
     end
   end
 
@@ -224,7 +233,7 @@ module TrashPandaDB::SQL
       return if @pager.page_count < Storage::CATALOG_PAGE
       result = Storage::Catalog.load(@pager)
       result[:tables].each do |name, info|
-        @tables[name] = Table.new(info[:schema], info[:next_rowid])
+        @tables[name] = Table.new(info[:schema], info[:next_rowid], info[:est_rows])
         @btrees[name] = Storage::BTree.new(@pager, info[:root_page])
       end
       result[:indexes].each do |name, meta|
@@ -502,16 +511,19 @@ module TrashPandaDB::SQL
         return QueryResult.new(["QUERY PLAN"], [["Error: no such table: #{from_tbl}".as(Value)]])
       end
       schema = table.schema
-      bt = @btrees[from_tbl]? || return QueryResult.new(["QUERY PLAN"], [["Error: no btree for #{from_tbl}".as(Value)]])
+      return QueryResult.new(["QUERY PLAN"], [["Error: no btree for #{from_tbl}".as(Value)]]) unless @btrees[from_tbl]?
 
-      row_count = 0_i64
-      bt.scan { row_count += 1 }
+      # Approximate only: EXPLAIN must not scan the table, so this is the
+      # tracked est_rows (persisted in the catalog), not a btree walk.
+      # nil (legacy catalog without a stored count) renders as "unknown".
+      row_count = table.est_rows || 0_i64
+      rows_label = table.est_rows ? "~#{table.est_rows}" : "~unknown"
 
       plan_lines = Array(Array(Value)).new
 
       if sel.joins.present?
         join_desc = sel.joins.map { |j| "#{j.join_type} JOIN #{j.tbl}" }.join(", ")
-        plan_lines << ["JOIN: #{from_tbl} with #{join_desc} (~#{row_count} rows each)".as(Value)]
+        plan_lines << ["JOIN: #{from_tbl} with #{join_desc} (#{rows_label} rows each)".as(Value)]
       elsif extract_pk_key(schema, sel.where_expr, binder)
         pk_col = schema.pk_idx ? schema.cols[schema.pk_idx.not_nil!].name : "rowid"
         plan_lines << ["PK lookup on #{from_tbl}.#{pk_col} (est. 1 row)".as(Value)]
@@ -528,7 +540,7 @@ module TrashPandaDB::SQL
         idx_name = @indexes.find { |n, m| m.table == from_tbl && @index_btrees[n]?.try(&.root_page) == idx_bt.root_page }.try(&.first) || "index"
         plan_lines << ["Index range scan: #{idx_name} on #{from_tbl} (est. ~#{[row_count / 2 + 1, row_count].min} rows)".as(Value)]
       else
-        plan_lines << ["Full scan on #{from_tbl} (~#{row_count} rows)".as(Value)]
+        plan_lines << ["Full scan on #{from_tbl} (#{rows_label} rows)".as(Value)]
       end
 
       if sel.where_expr
@@ -863,7 +875,7 @@ module TrashPandaDB::SQL
           bt.update(k, codec.encode(row))
         end
 
-        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid)
+        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid, table.est_rows)
 
       when AST::AlterDropColumn
         col_name = cmd.col
@@ -894,7 +906,7 @@ module TrashPandaDB::SQL
           bt.update(k, codec.encode(row))
         end
 
-        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid)
+        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid, table.est_rows)
 
       when AST::AlterRenameColumn
         old_name = cmd.old_col
@@ -908,7 +920,7 @@ module TrashPandaDB::SQL
         }.to_a
         pk_names = schema.pk_idx ? [new_cols[schema.pk_idx.not_nil!].name] : [] of String
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
-        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid)
+        @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid, table.est_rows)
 
         # Update index metadata and @col_indexes for this column
         old_col_key = "#{stmt.tbl}.#{old_name}"
@@ -930,7 +942,7 @@ module TrashPandaDB::SQL
         old_tbl = @tables.delete(stmt.tbl).not_nil!
         new_schema = TableSchema.new(new_tbl_name, old_tbl.schema.cols,
                                      old_tbl.schema.pk_idx ? [old_tbl.schema.cols[old_tbl.schema.pk_idx.not_nil!].name] : [] of String)
-        @tables[new_tbl_name] = Table.new(new_schema, old_tbl.next_rowid)
+        @tables[new_tbl_name] = Table.new(new_schema, old_tbl.next_rowid, old_tbl.est_rows)
 
         if bt = @btrees.delete(stmt.tbl)
           @btrees[new_tbl_name] = bt
@@ -980,6 +992,9 @@ module TrashPandaDB::SQL
         bt_new = Storage::BTree.new(@pager, new_root)
         rows.each { |rowid, row| bt_new.insert(codec.encode_key(rowid), codec.encode(row)) }
         @btrees[tbl] = bt_new
+        if t = @tables[tbl]?
+          t.est_rows = rows.size.to_i64
+        end
       end
       @indexes.each_key do |idx_name|
         meta = @indexes[idx_name]
@@ -1184,11 +1199,13 @@ module TrashPandaDB::SQL
           else
             bt.insert(key, val)
             table.next_rowid = rowid + 1 if rowid >= table.next_rowid
+            table.bump_est_rows(1_i64)
           end
         when AST::Insert::Conflict::Ignore
           unless bt.search(key)
             bt.insert(key, val)
             table.next_rowid = rowid + 1 if rowid >= table.next_rowid
+            table.bump_est_rows(1_i64)
           end
         else
           if bt.search(key)
@@ -1201,6 +1218,7 @@ module TrashPandaDB::SQL
           end
           bt.insert(key, val)
           table.next_rowid = rowid + 1 if rowid >= table.next_rowid
+          table.bump_est_rows(1_i64)
         end
 
         insert_index_entries(stmt.tbl, schema, row, rowid)
@@ -1705,6 +1723,7 @@ module TrashPandaDB::SQL
         rowid = codec.decode_key(k)
         bt.delete(k)
         delete_index_entries(stmt.tbl, schema, deleted_row, rowid)
+        table.bump_est_rows(-1_i64)
         rows_affected += 1
         returning_rows.try(&.<< deleted_row)
       end

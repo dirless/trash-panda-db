@@ -41,6 +41,32 @@ class ExplainTest < TPDBTest
       assert rows.size > 0
     end
   end
+
+  def test_explain_estimate_tracks_live_rows_without_scanning
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      1000.times { |i| db.exec "INSERT INTO t (id, v) VALUES (?, ?)", i + 1, "val#{i + 1}" }
+      db.exec "DELETE FROM t WHERE id <= 400"
+      rows = db.query_all "EXPLAIN SELECT * FROM t", as: String
+      assert_includes rows.first, "~600 rows"
+      refute_includes rows.first, "~1000 rows"
+    end
+  end
+
+  def test_explain_estimate_survives_reopen
+    delete_db_files(DB_FILENAME)
+    DB.open "trashpanda:#{DB_FILENAME}" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      10.times { |i| db.exec "INSERT INTO t (id, v) VALUES (?, ?)", i + 1, "val#{i + 1}" }
+      db.exec "DELETE FROM t WHERE id <= 4"
+    end
+    DB.open "trashpanda:#{DB_FILENAME}" do |db|
+      rows = db.query_all "EXPLAIN SELECT * FROM t", as: String
+      assert_includes rows.first, "~6 rows"
+    end
+  ensure
+    delete_db_files(DB_FILENAME)
+  end
 end
 
 class MetricsCountersTest < TPDBTest

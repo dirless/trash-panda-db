@@ -58,7 +58,7 @@ module TrashPandaDB::Storage
       content = IO::Memory.new
       tables.each do |name, table|
         root_page = btrees[name]?.try(&.root_page) || 0_u32
-        encode_entry(content, name, table.schema, table.next_rowid, root_page)
+        encode_entry(content, name, table.schema, table.next_rowid, root_page, table.est_rows)
       end
       indexes.each { |_, meta| encode_index_entry(content, meta) }
       content_bytes = content.to_slice
@@ -100,6 +100,7 @@ module TrashPandaDB::Storage
       LE.encode(cont_page_nos.first? || 0_u32, io1)
       LE.encode(indexes.size.to_u16, io1)
       reserved = Bytes.new(7)
+      reserved[5] = 1_u8 # row-count flag (byte 14 overall)
       reserved[6] = 1_u8 # extensions flag (byte 15 overall)
       io1.write(reserved)
       io1.write(chunks[0])
@@ -121,10 +122,10 @@ module TrashPandaDB::Storage
 
     # Load table schemas and index metadata, following the multi-page chain.
     def self.load(pager : Pager) : NamedTuple(
-      tables: Hash(String, NamedTuple(schema: SQL::TableSchema, next_rowid: Int64, root_page: UInt32)),
+      tables: Hash(String, NamedTuple(schema: SQL::TableSchema, next_rowid: Int64, root_page: UInt32, est_rows: Int64?)),
       indexes: Hash(String, IndexMeta)
     )
-      tables = Hash(String, NamedTuple(schema: SQL::TableSchema, next_rowid: Int64, root_page: UInt32)).new
+      tables = Hash(String, NamedTuple(schema: SQL::TableSchema, next_rowid: Int64, root_page: UInt32, est_rows: Int64?)).new
       indexes = Hash(String, IndexMeta).new
       empty = {tables: tables, indexes: indexes}
       return empty if pager.page_count < CATALOG_PAGE
@@ -147,9 +148,10 @@ module TrashPandaDB::Storage
       content.rewind
 
       extended = page[15] == 1_u8
+      has_counts = page[14] == 1_u8
       table_count.times do
-        name, schema, next_rowid, root_page = decode_entry(content, extended)
-        tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page}
+        name, schema, next_rowid, root_page, est_rows = decode_entry(content, extended, has_counts)
+        tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page, est_rows: est_rows}
       end
 
       index_count.times do
@@ -160,7 +162,7 @@ module TrashPandaDB::Storage
       {tables: tables, indexes: indexes}
     end
 
-    private def self.encode_entry(io : IO, name : String, schema : SQL::TableSchema, next_rowid : Int64, root_page : UInt32) : Nil
+    private def self.encode_entry(io : IO, name : String, schema : SQL::TableSchema, next_rowid : Int64, root_page : UInt32, est_rows : Int64? = nil) : Nil
       name_bytes = name.to_slice
       io.write_byte(name_bytes.size.to_u8)
       io.write(name_bytes)
@@ -170,6 +172,7 @@ module TrashPandaDB::Storage
       LE.encode(pk_idx_val.to_i16, io)
       io.write_byte(schema.auto_pk ? 1_u8 : 0_u8)
       LE.encode(next_rowid, io)
+      LE.encode(est_rows || -1_i64, io)
       schema.cols.each do |col|
         col_name = col.name.to_slice
         col_type = col.type_str.to_slice
@@ -213,7 +216,7 @@ module TrashPandaDB::Storage
       end
     end
 
-    private def self.decode_entry(io : IO::Memory, extended : Bool = false) : Tuple(String, SQL::TableSchema, Int64, UInt32)
+    private def self.decode_entry(io : IO::Memory, extended : Bool = false, has_counts : Bool = false) : Tuple(String, SQL::TableSchema, Int64, UInt32, Int64?)
       name_len = io.read_byte.not_nil!.to_i
       name_buf = Bytes.new(name_len); io.read_fully(name_buf)
       name = String.new(name_buf)
@@ -223,6 +226,11 @@ module TrashPandaDB::Storage
       pk_idx_raw = decode_io(Int16, io).to_i
       io.read_byte.not_nil!
       next_rowid = decode_io(Int64, io)
+      est_rows : Int64? = nil
+      if has_counts
+        raw = decode_io(Int64, io)
+        est_rows = raw >= 0 ? raw : nil
+      end
 
       cols = Array(SQL::ColSchema).new(col_count)
       col_count.times do
@@ -255,7 +263,7 @@ module TrashPandaDB::Storage
 
       pk_col_names = pk_idx_raw >= 0 ? [cols[pk_idx_raw].name] : [] of String
       schema = SQL::TableSchema.new(name, cols, pk_col_names)
-      {name, schema, next_rowid, root_page}
+      {name, schema, next_rowid, root_page, est_rows}
     end
 
     private def self.encode_index_entry(io : IO, meta : IndexMeta) : Nil
