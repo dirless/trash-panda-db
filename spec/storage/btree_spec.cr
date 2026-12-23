@@ -436,13 +436,13 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     root = TrashPandaDB::Storage::BTree.create(pager)
     tree = TrashPandaDB::Storage::BTree.new(pager, root)
     codec = TrashPandaDB::Storage::RowCodec
-    # 2000-byte keys (index-key-shaped) with 500-byte values: each cell
-    # overflows by key+value footprint, so leaves hold one cell each and
-    # every insert exercises split + internal promotion of a long key.
+    # Near-max-size keys (MAX_KEY_SIZE is 1347) with 500-byte values: each
+    # cell overflows by key+value footprint, so leaves hold only a few cells
+    # and every insert exercises split + internal promotion of a long key.
     make_key = ->(i : Int32) do
-      k = Bytes.new(2000, 0x61_u8)
-      k[1998] = (i >> 8).to_u8
-      k[1999] = (i & 0xFF).to_u8
+      k = Bytes.new(1200, 0x61_u8)
+      k[1198] = (i >> 8).to_u8
+      k[1199] = (i & 0xFF).to_u8
       k
     end
     20.times { |i| tree.insert(make_key.call(i), Bytes.new(500, 0x62_u8)) }
@@ -810,5 +810,133 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
       assert_nil tree.search(codec.encode_key(i.to_i64)) unless model.has_key?(i.to_i64)
     end
   end
+  def test_rejects_key_over_max_key_size_and_accepts_max
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    max = TrashPandaDB::Storage::MAX_KEY_SIZE
+    assert_raises_matching DB::Error, /key too large/ do
+      tree.insert(Bytes.new(max + 1, 0x41_u8), Bytes[1_u8])
+    end
+    key = Bytes.new(max, 0x42_u8)
+    tree.insert(key, Bytes[1_u8])
+    assert_equal Bytes[1_u8], tree.search(key).not_nil!
+  end
+
+  def test_update_growing_cell_on_full_leaf_falls_back_without_corruption
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # 240 cells of 8-byte key + 1-byte value fill a leaf exactly.
+    n = 240
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[1_u8]) }
+    tree.update(codec.encode_key(0_i64), Bytes[1, 2, 3, 4, 5])
+    assert_equal Bytes[1, 2, 3, 4, 5], tree.search(codec.encode_key(0_i64)).not_nil!
+    count = 0
+    tree.scan do |k, v|
+      count += 1
+      id = codec.decode_key(k)
+      expected = id == 0 ? Bytes[1, 2, 3, 4, 5] : Bytes[1_u8]
+      assert_equal expected, v, "key #{id}"
+    end
+    assert_equal n, count
+  end
+
+  def test_update_inline_to_overflow_on_full_leaf_does_not_leak_overflow_pages
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    n = 240
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[1_u8]) }
+    big = Bytes.new(2000, 0xAB_u8)
+    tree.update(codec.encode_key(0_i64), big)
+    assert_equal big, tree.search(codec.encode_key(0_i64)).not_nil!
+    overflow_pages = 0
+    (1_u32..pager.page_count).each do |pg|
+      overflow_pages += 1 if pager.read_page(pg)[0] == TrashPandaDB::Storage::BTREE_PAGE_OVERFLOW
+    end
+    # 2000 bytes fit one overflow page; the failed in-place update must not
+    # have allocated a second (leaked) chain before the delete+insert retry.
+    assert_equal 1, overflow_pages
+  end
+
+  def test_split_internal_balances_mixed_key_sizes_by_bytes
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    make_key = ->(i : Int32, size : Int32) do
+      k = Bytes.new(size, 0x61_u8)
+      k[0] = ((i >> 24) & 0xFF).to_u8
+      k[1] = ((i >> 16) & 0xFF).to_u8
+      k[2] = ((i >> 8) & 0xFF).to_u8
+      k[3] = (i & 0xFF).to_u8
+      k
+    end
+    entries = [] of Tuple(Bytes, UInt8)
+    400.times do |i|
+      size = i % 20 == 0 ? 1340 : 12
+      k = make_key.call(i, size)
+      v = (i % 251).to_u8
+      tree.insert(k, Bytes[v])
+      entries << {k, v}
+    end
+    entries.each do |k, v|
+      assert_equal Bytes[v], tree.search(k).not_nil!
+    end
+    count = 0
+    tree.scan { |_, _| count += 1 }
+    assert_equal entries.size, count
+  end
+
+  def test_delete_all_with_large_keys_keeps_free_list_consistent
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    make_key = ->(i : Int32) do
+      k = Bytes.new(1340, 0x62_u8)
+      k[0] = (i & 0xFF).to_u8
+      k
+    end
+    40.times { |i| tree.insert(make_key.call(i), Bytes[1_u8]) }
+    pager.commit
+    full_pages = pager.page_count
+    40.times { |i| tree.delete(make_key.call(i)) }
+    pager.commit
+    assert_equal full_pages - 2, pager.freelist_count.to_u32
+    refute_equal 0_u32, pager.free_list_head
+  end
+
+  def test_search_raises_on_internal_null_child
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    500.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[1_u8]) }
+    root_page = pager.read_page(tree.root_page)
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_INTERNAL, root_page[0]
+    TrashPandaDB::Storage::PageLayout.internal_set_rightmost(root_page, 0_u32)
+    pager.write_page(tree.root_page, root_page)
+    assert_raises_matching(DB::Error, /null child/) do
+      tree.search(codec.encode_key(9999_i64))
+    end
+  end
+
+  def test_free_tree_raises_on_subtree_cycle
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    500.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[1_u8]) }
+    root_page = pager.read_page(tree.root_page)
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_INTERNAL, root_page[0]
+    TrashPandaDB::Storage::PageLayout.internal_set_rightmost(root_page, tree.root_page)
+    pager.write_page(tree.root_page, root_page)
+    assert_raises_matching(DB::Error, /cycle in subtree/) do
+      tree.free_tree
+    end
+  end
+
 end
 

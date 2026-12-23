@@ -42,6 +42,18 @@ module TrashPandaDB::Storage
   module PageLayout
     LE = IO::ByteFormat::LittleEndian
 
+    private def self.ensure_slice(page : Bytes, offset : Int64, length : Int64, what : String) : Nil
+      if offset < 0 || length < 0 || offset + length > page.size.to_i64
+        raise DB::Error.new("corrupt btree page: #{what} at offset #{offset} length #{length} exceeds #{page.size}-byte page")
+      end
+    end
+
+    private def self.ensure_key_size(key : Bytes) : Nil
+      if key.size > UInt16::MAX
+        raise DB::Error.new("key too large to store on page: #{key.size} bytes")
+      end
+    end
+
     # ── Leaf header accessors ─────────────────────────────────────────────
 
     def self.leaf_cell_count(page : Bytes) : UInt16
@@ -111,11 +123,15 @@ module TrashPandaDB::Storage
 
     # Value of the i-th cell pointer (offset from start of page)
     def self.cell_ptr(page : Bytes, i : Int32) : UInt16
-      LE.decode(UInt16, page[cell_ptr_offset(i), 2])
+      ptr_offset = cell_ptr_offset(i)
+      ensure_slice(page, ptr_offset.to_i64, 2, "cell pointer #{i}")
+      LE.decode(UInt16, page[ptr_offset, 2])
     end
 
     def self.set_cell_ptr(page : Bytes, i : Int32, offset : UInt16) : Nil
-      LE.encode(offset, page[cell_ptr_offset(i), 2])
+      ptr_offset = cell_ptr_offset(i)
+      ensure_slice(page, ptr_offset.to_i64, 2, "cell pointer #{i}")
+      LE.encode(offset, page[ptr_offset, 2])
     end
 
     # Space used by the pointer array
@@ -148,11 +164,15 @@ module TrashPandaDB::Storage
     # For overflow cells val_or_ptr is the 4-byte first overflow page number
     # (little-endian UInt32); use leaf_cell_is_overflow? to distinguish.
     def self.read_leaf_cell(page : Bytes, offset : Int32) : Tuple(Bytes, Bytes)
+      ensure_slice(page, offset.to_i64, 6, "leaf cell header")
       key_size     = LE.decode(UInt16, page[offset, 2]).to_i
       raw_val_size = LE.decode(UInt32, page[offset + 2, 4])
       base = offset + 6
+      overflow = (raw_val_size & OVERFLOW_FLAG) != 0
+      val_len = overflow ? 4_i64 : raw_val_size.to_i64
+      ensure_slice(page, base.to_i64, key_size.to_i64 + val_len, "leaf cell")
       key  = page[base, key_size]
-      val  = if (raw_val_size & OVERFLOW_FLAG) != 0
+      val  = if overflow
                page[base + key_size, 4]  # 4-byte overflow page pointer
              else
                page[base + key_size, raw_val_size.to_i]
@@ -162,6 +182,11 @@ module TrashPandaDB::Storage
 
     # Write an inline leaf cell at the given page offset.
     def self.write_leaf_cell(page : Bytes, offset : Int32, key : Bytes, val : Bytes) : Nil
+      ensure_key_size(key)
+      if val.size >= OVERFLOW_FLAG.to_i64 || val.size > Int32::MAX
+        raise DB::Error.new("value too large to store inline: #{val.size} bytes")
+      end
+      ensure_slice(page, offset.to_i64, 6_i64 + key.size + val.size, "leaf cell")
       LE.encode(key.size.to_u16, page[offset, 2])
       LE.encode(val.size.to_u32, page[offset + 2, 4])
       key.copy_to(page[offset + 6, key.size])
@@ -172,6 +197,11 @@ module TrashPandaDB::Storage
     # the value; actual_val_size is stored in bits 30..0 of the val_size field.
     def self.write_leaf_cell_overflow(page : Bytes, offset : Int32, key : Bytes,
                                       first_overflow_page : UInt32, actual_val_size : Int32) : Nil
+      ensure_key_size(key)
+      if actual_val_size < 0 || actual_val_size >= OVERFLOW_FLAG.to_i64
+        raise DB::Error.new("overflow value size out of range: #{actual_val_size}")
+      end
+      ensure_slice(page, offset.to_i64, 6_i64 + key.size + 4, "overflow leaf cell")
       LE.encode(key.size.to_u16, page[offset, 2])
       LE.encode(OVERFLOW_FLAG | actual_val_size.to_u32, page[offset + 2, 4])
       key.copy_to(page[offset + 6, key.size])
@@ -186,13 +216,17 @@ module TrashPandaDB::Storage
 
     # Returns {left_child_page, key}
     def self.read_internal_cell(page : Bytes, offset : Int32) : Tuple(UInt32, Bytes)
+      ensure_slice(page, offset.to_i64, 6, "internal cell header")
       left_child = LE.decode(UInt32, page[offset, 4])
       key_size   = LE.decode(UInt16, page[offset + 4, 2]).to_i
+      ensure_slice(page, (offset + 6).to_i64, key_size.to_i64, "internal cell key")
       key        = page[offset + 6, key_size]
       {left_child, key}
     end
 
     def self.write_internal_cell(page : Bytes, offset : Int32, left_child : UInt32, key : Bytes) : Nil
+      ensure_key_size(key)
+      ensure_slice(page, offset.to_i64, 6_i64 + key.size, "internal cell")
       LE.encode(left_child, page[offset, 4])
       LE.encode(key.size.to_u16, page[offset + 4, 2])
       key.copy_to(page[offset + 6, key.size])
@@ -299,17 +333,21 @@ module TrashPandaDB::Storage
     # ── Overflow cell detection helpers ──────────────────────────────────────
 
     def self.leaf_cell_is_overflow?(page : Bytes, offset : Int32) : Bool
+      ensure_slice(page, offset.to_i64, 6, "leaf cell header")
       (LE.decode(UInt32, page[offset + 2, 4]) & OVERFLOW_FLAG) != 0
     end
 
     # Returns the first overflow page number. Call only when leaf_cell_is_overflow?.
     def self.leaf_cell_overflow_page_no(page : Bytes, offset : Int32) : UInt32
+      ensure_slice(page, offset.to_i64, 6, "leaf cell header")
       key_size = LE.decode(UInt16, page[offset, 2]).to_i
+      ensure_slice(page, (offset + 6).to_i64, key_size.to_i64 + 4, "overflow leaf cell pointer")
       LE.decode(UInt32, page[offset + 6 + key_size, 4])
     end
 
     # Returns the actual (uncompressed) value byte count. Call only when leaf_cell_is_overflow?.
     def self.leaf_cell_overflow_actual_size(page : Bytes, offset : Int32) : Int32
+      ensure_slice(page, offset.to_i64, 6, "leaf cell header")
       (LE.decode(UInt32, page[offset + 2, 4]) & ~OVERFLOW_FLAG).to_i
     end
 
