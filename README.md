@@ -81,7 +81,7 @@ All `crystal-db` patterns work: connection pools, transactions, prepared stateme
 | Window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTILE`) with `OVER`, `PARTITION BY`, `ORDER BY`, frame clauses | Yes |
 | `RETURNING` on `INSERT`, `UPDATE`, `DELETE` | Yes |
 | `VACUUM` | Yes |
-| `PRAGMA` (accepted as no-ops) | Yes |
+| `PRAGMA` (`table_info`, `user_version`, `application_id`, `schema_version`, `page_count`, `page_size`, `freelist_count`, `database_list`, `foreign_keys`, `foreign_key_list`, `journal_mode`, `synchronous`, `busy_timeout`, `integrity_check`) | Yes |
 | Qualified star (`t.*` in JOINs) | Yes |
 | Parameter binding (`?`) | Yes |
 

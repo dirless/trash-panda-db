@@ -136,12 +136,38 @@ DB::DriverSpecs(TrashPandaDB::Any).run do |ctx|
     end
   end
 
-  pending "handles single-step pragma statements" do
-    # PRAGMA is SQLite3-specific
+  it "handles single-step pragma statements" do |db|
+    db.query("PRAGMA user_version") do |rs|
+      rs.move_next.should be_true
+      rs.column_count.should eq(1)
+      rs.column_name(0).should eq("user_version")
+      rs.read(Int64).should eq(0_i64)
+      rs.move_next.should be_false
+    end
+    db.scalar("PRAGMA page_size").as(Int64).should eq(4096_i64)
+    db.scalar("PRAGMA integrity_check").as(String).should eq("ok")
   end
 
-  pending "handles multi-step pragma statements" do
-    # PRAGMA is SQLite3-specific
+  it "handles multi-step pragma statements" do |db|
+    db.exec "create table person (name text, age integer)"
+    rows = [] of Array(DB::Any)
+    db.query("PRAGMA table_info(person)") do |rs|
+      rs.column_count.should eq(6)
+      rs.column_name(1).should eq("name")
+      while rs.move_next
+        row = [] of DB::Any
+        rs.column_count.times { row << rs.read }
+        rows << row
+      end
+    end
+    rows.size.should eq(2)
+    rows[0][1].as(String).should eq("name")
+    rows[1][1].as(String).should eq("age")
+    db.query("PRAGMA user_version = 5") do |rs|
+      rs.move_next.should be_true
+      rs.read(Int64).should eq(5_i64)
+    end
+    db.scalar("PRAGMA user_version").as(Int64).should eq(5_i64)
   end
 
   pending "handles REGEXP operator" do

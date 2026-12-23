@@ -62,7 +62,7 @@ module TrashPandaDB::SQL
         arg = pragma_value
       elsif peek.kind == TokenKind::LParen
         advance
-        arg = pragma_value
+        arg = pragma_value unless peek.kind == TokenKind::RParen
         consume(TokenKind::RParen)
       end
       unless peek.kind == TokenKind::Semicolon || peek.kind == TokenKind::Eof

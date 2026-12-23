@@ -11,8 +11,49 @@ class PragmaConstraintsTest < TPDBTest
 
   def test_readonly_pragma_set_errors
     with_mem_db do |db|
-      assert_raises_matching(DB::Error, /read-only/) { db.exec "PRAGMA schema_version = 3" }
+      assert_raises_matching(DB::Error, /read-only/) { db.exec "PRAGMA page_count = 3" }
       assert_raises_matching(DB::Error, /no such table/) { db.query "PRAGMA table_info(nope)" }
+    end
+  end
+
+  def test_schema_and_application_version_roundtrip
+    with_mem_db do |db|
+      assert_equal 42_i64, db.scalar("PRAGMA schema_version = 42").as(Int64)
+      assert_equal 42_i64, db.scalar("PRAGMA schema_version").as(Int64)
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
+      assert_equal 43_i64, db.scalar("PRAGMA schema_version").as(Int64)
+      assert_equal 7_i64, db.scalar("PRAGMA application_id = 7").as(Int64)
+      assert_equal 7_i64, db.scalar("PRAGMA application_id").as(Int64)
+    end
+  end
+
+  def test_database_page_and_freelist_pragmas
+    with_mem_db do |db|
+      assert_equal 4096_i64, db.scalar("PRAGMA page_size").as(Int64)
+      assert_equal 4096_i64, db.scalar("PRAGMA page_size = 4096").as(Int64)
+      assert_raises(DB::Error) { db.exec "PRAGMA page_size = 8192" }
+      assert(db.scalar("PRAGMA page_count").as(Int64) >= 1)
+      assert_equal 0_i64, db.scalar("PRAGMA freelist_count").as(Int64)
+      rows = [] of Array(DB::Any)
+      db.query("PRAGMA database_list") do |rs|
+        rs.each { r = [] of DB::Any; 3.times { r << rs.read }; rows << r }
+      end
+      assert_equal 1, rows.size
+      assert_equal 0_i64, rows[0][0].as(Int64)
+      assert_equal "main", rows[0][1].as(String)
+    end
+  end
+
+  def test_pragma_empty_parens_and_quoted_table_info
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      rows = [] of Array(DB::Any)
+      db.query("PRAGMA table_info('t')") do |rs|
+        rs.each { r = [] of DB::Any; 6.times { r << rs.read }; rows << r }
+      end
+      assert_equal 2, rows.size
+      assert_equal "v", rows[1][1].as(String)
+      assert(rows[0][4].nil?, "expected NULL default, got #{rows[0][4].inspect}")
     end
   end
 

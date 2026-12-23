@@ -176,7 +176,11 @@ module TrashPandaDB::SQL
     getter indexes : Hash(String, Storage::IndexMeta)
     getter col_indexes : Hash(String, Array(String))
     getter savepoint_name : String?
-    def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil); end
+    getter user_version : Int64
+    getter application_id : Int32
+    getter schema_version : Int32
+    def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil,
+                   @user_version : Int64 = 0_i64, @application_id : Int32 = 0_i32, @schema_version : Int32 = 0_i32); end
   end
 
   class ParamBinder
@@ -201,6 +205,8 @@ module TrashPandaDB::SQL
     @pager : Storage::Pager
     @raw_tx_fiber : Fiber?
     @user_version : Int64
+    @application_id : Int32
+    @schema_version : Int32
     @foreign_keys : Bool
     @journal_mode : String
     @synchronous : String
@@ -227,6 +233,8 @@ module TrashPandaDB::SQL
       @tx_stack = Array(Snapshot).new
       @raw_tx_fiber = nil
       @user_version = 0_i64 # replaced from pager after load_catalog below
+      @application_id = 0_i32
+      @schema_version = 0_i32
       @foreign_keys = false
       @journal_mode = "delete"
       @synchronous = "full"
@@ -234,7 +242,6 @@ module TrashPandaDB::SQL
       @like_pattern_cache = Hash({String, Char?}, Regex).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
-      @user_version = @pager.user_version
     end
 
     private def load_catalog : Nil
@@ -243,21 +250,35 @@ module TrashPandaDB::SQL
       @indexes.clear
       @index_btrees.clear
       @col_indexes.clear
-      return if @pager.page_count < Storage::CATALOG_PAGE
-      result = Storage::Catalog.load(@pager)
-      result[:tables].each do |name, info|
-        @tables[name] = Table.new(info[:schema], info[:next_rowid], info[:est_rows])
-        @btrees[name] = Storage::BTree.new(@pager, info[:root_page])
+      if @pager.page_count >= Storage::CATALOG_PAGE
+        result = Storage::Catalog.load(@pager)
+        result[:tables].each do |name, info|
+          @tables[name] = Table.new(info[:schema], info[:next_rowid], info[:est_rows])
+          @btrees[name] = Storage::BTree.new(@pager, info[:root_page])
+        end
+        result[:indexes].each do |name, meta|
+          @indexes[name] = meta
+          @index_btrees[name] = Storage::BTree.new(@pager, meta.root_page)
+          col_key = "#{meta.table}.#{meta.cols[0]}"
+          (@col_indexes[col_key] ||= [] of String) << name
+        end
       end
-      result[:indexes].each do |name, meta|
-        @indexes[name] = meta
-        @index_btrees[name] = Storage::BTree.new(@pager, meta.root_page)
-        col_key = "#{meta.table}.#{meta.cols[0]}"
-        (@col_indexes[col_key] ||= [] of String) << name
-      end
+      # Header versions persist across reopen; a legacy file with a zero
+      # schema_version but existing tables reads as the table count so it
+      # never reports 0 for a non-empty schema.
+      @user_version = @pager.user_version
+      @application_id = @pager.application_id
+      @schema_version = @pager.schema_version.zero? && !@tables.empty? ? @tables.size.to_i32 : @pager.schema_version
     end
 
-    private def save_catalog : Nil
+    # Single choke point for catalog persistence: every schema-changing
+    # statement bumps schema_version here so all DDL paths (create/drop
+    # table/index, alter, vacuum) stay consistent, and mirrors the header
+    # fields into the pager so the next checkpoint writes them.
+    private def save_catalog(count_schema_change : Bool = true) : Nil
+      @schema_version += 1 if count_schema_change
+      @pager.schema_version = @schema_version
+      @pager.application_id = @application_id
       @index_btrees.each do |name, bt|
         @indexes[name]?.try { |m| m.root_page = bt.root_page }
       end
@@ -316,7 +337,7 @@ module TrashPandaDB::SQL
     def begin_transaction : Nil
       @mutex.synchronize do
         @committed_tables = deep_copy_tables if @tx_stack.empty?
-        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup))
+        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), nil, @user_version, @application_id, @schema_version)
       end
     end
 
@@ -326,7 +347,7 @@ module TrashPandaDB::SQL
         @tx_stack.clear
         @committed_tables = nil
         @raw_tx_fiber = nil
-        save_catalog
+        save_catalog(count_schema_change: false)
         @pager.commit unless in_transaction?
       end
     end
@@ -397,6 +418,9 @@ module TrashPandaDB::SQL
           @last_insert_rowid = snap.last_insert_rowid
           @indexes = snap.indexes
           @col_indexes = snap.col_indexes
+          @user_version = snap.user_version
+          @application_id = snap.application_id
+          @schema_version = snap.schema_version
         end
         @tx_stack.clear
         @committed_tables = nil
@@ -409,7 +433,7 @@ module TrashPandaDB::SQL
     def create_savepoint(name : String) : Nil
       @mutex.synchronize do
         @committed_tables = deep_copy_tables if @tx_stack.empty?
-        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name)
+        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name, @user_version, @application_id, @schema_version)
         @pager.push_savepoint(name)
       end
     end
@@ -437,6 +461,9 @@ module TrashPandaDB::SQL
         @last_insert_rowid = snap.last_insert_rowid
         @indexes = snap.indexes.dup
         @col_indexes = snap.col_indexes.transform_values(&.dup)
+        @user_version = snap.user_version
+        @application_id = snap.application_id
+        @schema_version = snap.schema_version
         @pager.pop_savepoint(name)
         load_catalog if tx_depth == 0
       end
@@ -575,15 +602,21 @@ module TrashPandaDB::SQL
     end
 
     # Supported pragmas (anything else is an error, never a silent no-op):
-    #   user_version    get/set (persisted in catalog header byte 9-15)
-    #   table_info(t)   rows: cid,name,type,notnull,dflt_value,pk
+    #   user_version          get/set (persisted in DB header bytes 20..27)
+    #   application_id        get/set (persisted in DB header bytes 28..31)
+    #   schema_version        get/set (persisted in DB header bytes 32..35; bumps on DDL)
+    #   table_info(t)         rows: cid,name,type,notnull,dflt_value,pk
+    #   table_xinfo(t)        same as table_info (no hidden columns in this engine)
     #   foreign_key_list(t)
-    #   foreign_keys    get/set ON|OFF|1|0 (session state; enforces REFERENCES when on)
-    #   journal_mode    get/set (session state; reported value accepted as-is, normalized lowercased except WAL->wal)
-    #   synchronous     get/set NORMAL|FULL|OFF|EXTRA (session state)
-    #   busy_timeout    get/set integer ms (session state)
+    #   foreign_keys          get/set ON|OFF|1|0 (session state; enforces REFERENCES when on)
+    #   journal_mode          get/set (session state; accepted values lowercased)
+    #   synchronous           get/set NORMAL|FULL|OFF|EXTRA|0..3 (session state)
+    #   busy_timeout          get/set integer ms (session state)
     #   quick_check/integrity_check  -> "ok"
-    #   schema_version/application_id/page_count -> derived integers
+    #   page_count            get (pager page count)
+    #   page_size             get (PAGE_SIZE; set only accepts the current size)
+    #   freelist_count        get (pages reachable from the free-list head)
+    #   database_list         rows: seq,name,file (main database only)
     private def exec_pragma(stmt : AST::Pragma) : ExecuteResult
       name = stmt.name
       arg = stmt.arg
@@ -592,19 +625,38 @@ module TrashPandaDB::SQL
         if arg
           v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA user_version: #{arg}")
           @user_version = v
-          persist_user_version(v)
+          persist_header_versions
           return QueryResult.new(["user_version"], [[v.as(Value)]])
         end
         QueryResult.new(["user_version"], [[@user_version.as(Value)]])
+      when "application_id"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA application_id: #{arg}")
+          raise DB::Error.new("application_id out of Int32 range: #{arg}") unless v >= Int32::MIN && v <= Int32::MAX
+          @application_id = v.to_i32
+          persist_header_versions
+          return QueryResult.new(["application_id"], [[@application_id.to_i64.as(Value)]])
+        end
+        QueryResult.new(["application_id"], [[@application_id.to_i64.as(Value)]])
+      when "schema_version"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA schema_version: #{arg}")
+          raise DB::Error.new("schema_version out of Int32 range: #{arg}") unless v >= Int32::MIN && v <= Int32::MAX
+          @schema_version = v.to_i32
+          persist_header_versions
+          return QueryResult.new(["schema_version"], [[@schema_version.to_i64.as(Value)]])
+        end
+        QueryResult.new(["schema_version"], [[@schema_version.to_i64.as(Value)]])
       when "table_info", "table_xinfo"
         tbl_name = arg || raise DB::Error.new("PRAGMA #{name} requires a table name")
         table = @tables[tbl_name]? || raise DB::Error.new("no such table: #{tbl_name}")
         rows = [] of Row
         table.schema.cols.each_with_index do |col, i|
           pk_flag = table.schema.pk_idx == i ? 1_i64 : 0_i64
+          dflt = col.default_sql.as(Value)
           rows << [i.to_i64.as(Value), col.name.as(Value), col.type_str.as(Value),
                    (col.not_null ? 1_i64 : 0_i64).as(Value),
-                   col.default_sql.as(Value), pk_flag.as(Value)]
+                   dflt, pk_flag.as(Value)]
         end
         QueryResult.new(["cid", "name", "type", "notnull", "dflt_value", "pk"], rows)
       when "foreign_key_list"
@@ -626,16 +678,16 @@ module TrashPandaDB::SQL
         QueryResult.new(["foreign_keys"], [[(@foreign_keys ? 1_i64 : 0_i64).as(Value)]])
       when "journal_mode"
         if arg
-          @journal_mode = arg.downcase
-          unless {"delete", "truncate", "persist", "memory", "wal", "off"}.includes?(@journal_mode)
+          v = arg.downcase
+          unless {"delete", "truncate", "persist", "memory", "wal", "off"}.includes?(v)
             raise DB::Error.new("invalid journal_mode: #{arg}")
           end
+          @journal_mode = v
         end
         QueryResult.new(["journal_mode"], [[@journal_mode.as(Value)]])
       when "synchronous"
         if arg
-          v = arg.upcase
-          v = case v
+          v = case arg.upcase
               when "0", "OFF" then "off"
               when "1", "NORMAL" then "normal"
               when "2", "FULL" then "full"
@@ -653,15 +705,22 @@ module TrashPandaDB::SQL
       when "quick_check", "integrity_check"
         raise DB::Error.new("PRAGMA #{name} takes no argument") if arg
         QueryResult.new([name], [["ok".as(Value)]])
-      when "schema_version"
-        raise DB::Error.new("PRAGMA schema_version is read-only") if arg
-        QueryResult.new(["schema_version"], [[@tables.size.to_i64.as(Value)]])
-      when "application_id"
-        raise DB::Error.new("PRAGMA application_id is read-only") if arg
-        QueryResult.new(["application_id"], [[0_i64.as(Value)]])
       when "page_count"
         raise DB::Error.new("PRAGMA page_count is read-only") if arg
         QueryResult.new(["page_count"], [[@pager.page_count.to_i64.as(Value)]])
+      when "page_size"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA page_size: #{arg}")
+          raise DB::Error.new("unsupported page_size: #{arg} (must be #{Storage::PAGE_SIZE})") unless v == Storage::PAGE_SIZE.to_i64
+        end
+        QueryResult.new(["page_size"], [[Storage::PAGE_SIZE.to_i64.as(Value)]])
+      when "freelist_count"
+        raise DB::Error.new("PRAGMA freelist_count is read-only") if arg
+        QueryResult.new(["freelist_count"], [[@pager.freelist_count.as(Value)]])
+      when "database_list"
+        raise DB::Error.new("PRAGMA database_list takes no argument") if arg
+        file = @pager.path || ""
+        QueryResult.new(["seq", "name", "file"], [[0_i64.as(Value), "main".as(Value), file.as(Value)]])
       else
         raise DB::Error.new("unknown pragma: #{name}")
       end
@@ -675,9 +734,11 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def persist_user_version(v : Int64) : Nil
-      @pager.user_version = v
-      save_catalog
+    private def persist_header_versions : Nil
+      @pager.user_version = @user_version
+      @pager.application_id = @application_id
+      @pager.schema_version = @schema_version
+      save_catalog(count_schema_change: false)
       @pager.commit unless in_transaction?
     end
 
