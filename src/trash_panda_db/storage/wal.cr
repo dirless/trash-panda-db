@@ -1,3 +1,4 @@
+require "digest/crc32"
 require "./constants"
 require "./durability"
 
@@ -22,6 +23,7 @@ module TrashPandaDB::Storage
       @dirty     = Hash(UInt32, Bytes).new
       @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
       @file      = nil.as(File?)
+      @checksummed = true
 
       if p = @path
         if File.exists?(p)
@@ -112,6 +114,7 @@ module TrashPandaDB::Storage
       if f = @file
         f.truncate(WAL_HEADER_SIZE.to_i64)
         f.seek(0)
+        @checksummed = true
         write_wal_header(f)
         f.flush
         f.fsync
@@ -196,12 +199,48 @@ module TrashPandaDB::Storage
     end
 
     # Replay committed frames from an existing WAL into @committed.
+    #
+    # Replay stops at the first incomplete or invalid frame and discards it
+    # together with everything after it: frame writes are not atomic, so a
+    # crash can leave a prefix of a frame, a full-sized frame with stale or
+    # zeroed bytes, or garbage that happens to decode as a header.  For
+    # checksummed (v4) frames the CRC32 covers the header and page data, so
+    # any torn frame whose bytes all persisted still fails verification and
+    # is never promoted.  Length is exact: a frame is PAGE_SIZE of data and
+    # nothing else, so a short read is a torn frame, not a smaller page.
+    # Validity rules, applied before a frame is staged: page_no is either
+    # the commit sentinel (0) or within 1..WAL_MAX_PAGE_NO, flags carry only
+    # the commit bit, and a sentinel must not be staged as a data page.  The
+    # sentinel before a torn data frame never promotes that frame, because
+    # promotion only happens on a fully valid sentinel read after it.
     private def replay(f : File) : Nil
+      # The header version selects the frame size: v4+ frames carry a CRC32,
+      # legacy WALs (version <= 3, written before checksumming) do not.
+      # Staying legacy on append keeps one WAL in one frame format until a
+      # checkpoint rewrites the header, so a later replay reads consistently.
+      ver_buf = Bytes.new(4)
+      f.seek(8)
+      f.read_fully?(ver_buf)
+      version = IO::ByteFormat::LittleEndian.decode(UInt32, ver_buf)
+      @checksummed = version >= DB_VERSION_WAL_CRC
+
       f.seek(WAL_HEADER_SIZE.to_i64)
       pending = Hash(UInt32, Bytes).new
+      file_size = f.size
+      # Offset just past the last commit sentinel.  Anything past it at end
+      # of replay (uncommitted frames, a torn/invalid frame, garbage) is
+      # truncated below: leaving it would strand every later frame behind
+      # bytes replay refuses to cross, so a commit fdatasynced onto them
+      # would silently never replay.
+      valid_end = WAL_HEADER_SIZE.to_i64
 
       loop do
-        header = Bytes.new(8)
+        frame_start = f.pos
+        remaining = file_size - frame_start
+        frame_size = @checksummed ? WAL_FRAME_SIZE : WAL_LEGACY_FRAME_SIZE
+        break if remaining < frame_size.to_i64
+
+        header = Bytes.new(WAL_FRAME_HEADER_SIZE.to_i)
         break unless f.read_fully?(header)
 
         page_no = IO::ByteFormat::LittleEndian.decode(UInt32, header[0, 4])
@@ -210,15 +249,49 @@ module TrashPandaDB::Storage
         data = Bytes.new(PAGE_SIZE)
         break unless f.read_fully?(data)
 
-        if page_no == 0 && (flags & WAL_FRAME_COMMIT) != 0
+        if @checksummed
+          crc_buf = Bytes.new(WAL_FRAME_CHECKSUM_SIZE.to_i)
+          break unless f.read_fully?(crc_buf)
+          stored = IO::ByteFormat::LittleEndian.decode(UInt32, crc_buf)
+          break unless stored == frame_checksum(header, data)
+        end
+
+        break unless valid_frame_header?(page_no, flags)
+
+        if page_no == 0
           # Commit sentinel: promote all pending frames
           pending.each { |k, v| @committed[k] = v }
           pending.clear
+          valid_end = f.pos
         else
           pending[page_no] = data
         end
       end
-      # Frames not followed by a commit sentinel are discarded
+      # Frames not followed by a commit sentinel are discarded, as is the
+      # first invalid/torn frame and everything after it.
+      if file_size > valid_end
+        f.truncate(valid_end)
+        f.flush
+        f.fsync
+      end
+    end
+
+    private def valid_frame_header?(page_no : UInt32, flags : UInt32) : Bool
+      return false if (flags & ~WAL_FRAME_COMMIT) != 0
+      if page_no == 0
+        (flags & WAL_FRAME_COMMIT) != 0
+      else
+        page_no <= WAL_MAX_PAGE_NO
+      end
+    end
+
+    private def frame_checksum(header : Bytes, data : Bytes) : UInt32
+      # Digest::CRC32#final is the 4-byte big-endian rendering; decode it
+      # to the numeric CRC and store little-endian like every other field.
+      crc = Digest::CRC32.new
+      crc.update(header)
+      crc.update(data)
+      IO::ByteFormat::BigEndian.decode(UInt32, crc.final)
     end
 
     private def write_wal_header(f : File) : Nil
@@ -234,12 +307,21 @@ module TrashPandaDB::Storage
     end
 
     private def write_frame(f : File, page_no : UInt32, flags : UInt32, data : Bytes) : Nil
-      header = Bytes.new(8)
+      header = Bytes.new(WAL_FRAME_HEADER_SIZE.to_i)
       IO::ByteFormat::LittleEndian.encode(page_no, header[0, 4])
       IO::ByteFormat::LittleEndian.encode(flags,   header[4, 4])
+      page = data[0, PAGE_SIZE]
       f.seek(0, IO::Seek::End)
       f.write(header)
-      f.write(data[0, PAGE_SIZE])
+      f.write(page)
+      if @checksummed
+        # Trailing CRC32 over header + page data: a frame torn by a crash
+        # whose bytes all persisted still fails replay verification, so it
+        # is discarded rather than promoted by a later commit sentinel.
+        crc_buf = Bytes.new(WAL_FRAME_CHECKSUM_SIZE.to_i)
+        IO::ByteFormat::LittleEndian.encode(frame_checksum(header, page), crc_buf)
+        f.write(crc_buf)
+      end
     end
   end
 end
