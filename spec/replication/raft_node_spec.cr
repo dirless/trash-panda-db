@@ -1438,6 +1438,129 @@ class RaftNodeSnapshotMetaPathTest < TPDBTest
   end
 end
 
+# Issue #15: snapshot DB and metadata must commit as one atomic unit. The
+# generation files are staged fully, then the pointer rename commits them;
+# a crash before the pointer rename leaves the previous generation (and its
+# last_included_index) in force, and a crash after it but before the
+# canonical-name export still resolves to the new generation.
+class RaftNodeSnapshotAtomicityTest < TPDBTest
+  @node : RaftNode?
+  @db : TrashPandaDB::SQL::Database?
+  @dir : String = ""
+
+  def setup
+    @dir = File.join(Dir.tempdir, "tpdb_snapatomic_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    system("rm -rf #{@dir}") rescue nil
+    Dir.mkdir_p(@dir)
+  end
+
+  def teardown
+    @node.try &.stop rescue nil
+    @db.try &.pager.close rescue nil
+    system("rm -rf #{@dir}") rescue nil
+  end
+
+  private def new_node : RaftNode
+    @db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: @db.not_nil!, data_dir: @dir)
+  end
+
+  private def row_count : Int64
+    @db.not_nil!.execute("SELECT COUNT(*) FROM snapatomic", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first.as(Int64)
+  end
+
+  private def close_current
+    @node.try &.stop rescue nil
+    @node = nil
+    @db.try &.pager.close rescue nil
+    @db = nil
+  end
+
+  def test_snapshot_generation_pointer_survives_crash_windows_and_legacy_fallback
+    dir = @dir
+    node = new_node
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE snapatomic (n INTEGER)")
+    256.times { |i| node.propose("INSERT INTO snapatomic VALUES (#{i})") }
+    assert wait_until(10000) { node.snapshot_last_index >= 256 }, "first snapshot never taken"
+    close_current
+
+    pointer = JSON.parse(File.read(File.join(dir, "raft_snapshot.pointer.json")))
+    assert_equal 1_i64, pointer["generation"].as_i64
+    assert_equal 256_i64, pointer["last_included_index"].as_i64
+    assert_equal "raft_snapshot.gen1.db", pointer["db_file"].as_s
+    assert File.exists?(File.join(dir, "raft_snapshot.gen1.db")), "generation db missing"
+    assert File.exists?(File.join(dir, "raft_snapshot.gen1.json")), "generation meta missing"
+    gen1_db = File.join(dir, "raft_snapshot.gen1.db")
+    gen1_meta = File.read(File.join(dir, "raft_snapshot.gen1.json"))
+    gen1_canonical_db = File.join(dir, "snap_gen1_canonical.db")
+    File.copy(gen1_db, gen1_canonical_db)
+
+    # Crash window 1 (issue #15): the DB file reached its canonical name but
+    # the metadata rename never happened. Simulate the torn pair by putting a
+    # decoy DB (1 row) at raft_snapshot.db while raft_snapshot.json still
+    # claims index 256. The pointer must win: the decoy is never loaded.
+    decoy_path = File.join(dir, "decoy.db")
+    decoy_pager = TrashPandaDB::Storage::Pager.new(decoy_path)
+    decoy_db = TrashPandaDB::SQL::Database.new(decoy_pager)
+    decoy_db.execute("CREATE TABLE snapatomic (n INTEGER)", [] of TrashPandaDB::SQL::Value)
+    decoy_db.execute("INSERT INTO snapatomic VALUES (999)", [] of TrashPandaDB::SQL::Value)
+    decoy_pager.close
+    File.copy(decoy_path, File.join(dir, "raft_snapshot.db"))
+    File.delete(decoy_path)
+
+    node2 = new_node
+    @node = node2
+    assert_equal 256_i64, node2.snapshot_last_index
+    assert_equal 256_i64, row_count
+    close_current
+
+    # Second generation at index 512.
+    node3 = new_node
+    @node = node3
+    node3.start
+    assert wait_role(node3, Role::Leader, 5000)
+    256.times { |i| node3.propose("INSERT INTO snapatomic VALUES (#{1000 + i})") }
+    assert wait_until(10000) { node3.snapshot_last_index >= 512 }, "second snapshot never taken"
+    close_current
+
+    pointer2 = JSON.parse(File.read(File.join(dir, "raft_snapshot.pointer.json")))
+    assert_equal 2_i64, pointer2["generation"].as_i64
+    assert_equal 512_i64, pointer2["last_included_index"].as_i64
+    assert File.exists?(File.join(dir, "raft_snapshot.gen2.db")), "generation 2 db missing"
+    refute File.exists?(File.join(dir, "raft_snapshot.gen1.db")), "generation 1 db should be cleaned up"
+
+    # Crash window 2: pointer committed generation 2, but the canonical
+    # export crashed midway, leaving gen1's canonical pair behind. Restart
+    # must resolve through the pointer, not the stale canonical names.
+    File.copy(gen1_canonical_db, File.join(dir, "raft_snapshot.db"))
+    File.write(File.join(dir, "raft_snapshot.json"), gen1_meta)
+
+    node4 = new_node
+    @node = node4
+    assert_equal 512_i64, node4.snapshot_last_index
+    assert_equal 512_i64, row_count
+    close_current
+
+    # Legacy fallback: a pre-pointer data dir (canonical pair, index/term-only
+    # metadata as written by old builds) still loads.
+    File.copy(File.join(dir, "raft_snapshot.gen2.db"), File.join(dir, "raft_snapshot.db"))
+    File.write(File.join(dir, "raft_snapshot.json"), %({"last_included_index":512,"last_included_term":1}))
+    File.delete(File.join(dir, "raft_snapshot.pointer.json"))
+    File.delete(File.join(dir, "raft_snapshot.gen2.db"))
+    File.delete(File.join(dir, "raft_snapshot.gen2.json"))
+
+    node5 = new_node
+    @node = node5
+    assert_equal 512_i64, node5.snapshot_last_index
+    assert_equal 512_i64, row_count
+    close_current
+  end
+end
+
 class RaftNodeConnectionErrorLoggingTest < TPDBTest
   @node : RaftNode?
   @log_io : IO::Memory?
