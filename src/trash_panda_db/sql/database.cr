@@ -2973,44 +2973,90 @@ module TrashPandaDB::SQL
       end
     end
 
+    # Magnitude of `a` as UInt64: plain `a.abs` overflows for Int64::MIN,
+    # so compute via `-(a + 1)` which stays in range for every negative.
+    private def int_magnitude(a : Int64) : UInt64
+      a >= 0 ? a.to_u64 : ((-(a + 1)).to_u64 + 1_u64)
+    end
+
+    # Re-apply the truncating sign to a magnitude. For uint == 0 return 0;
+    # otherwise negate via (uint-1) so the Int64::MIN magnitude (2^63)
+    # survives to_i64 without overflow. Callers guarantee the result fits
+    # Int64, except Int64::MIN / -1 whose quotient magnitude 2^63 with a
+    # positive sign overflows to_i64, matching the old `//` behavior.
+    private def signed_magnitude(uint : UInt64, negative : Bool) : Int64
+      return uint.to_i64 unless negative
+      return 0_i64 if uint == 0_u64
+      (0_i64 &- (uint - 1).to_i64) &- 1_i64
+    end
+
+    # Exact integer quotient/remainder truncated toward zero (SQLite
+    # semantics), computed on UInt64 magnitudes so values above 2^53 keep
+    # full precision (the old float-based Mod lost low bits).
+    private def trunc_divmod(li : Int64, ri : Int64) : Tuple(Int64, Int64)
+      au = int_magnitude(li)
+      bu = int_magnitude(ri)
+      q = signed_magnitude(au // bu, (li < 0) != (ri < 0))
+      rem = signed_magnitude(au % bu, li < 0)
+      {q, rem}
+    end
+
+    # SQLite arithmetic operand coercion for + - * / %: NULL is handled by
+    # callers; numbers pass through; Bool casts to 1/0; TEXT/BLOB cast via
+    # the leading numeric token (see sqlite_numeric_value), so 'abc' -> 0,
+    # '12x' -> 12, '1.5' -> 1.5, X'31' ('1') -> 1. This replaces the old
+    # whole-string parse that turned such operands into NULL.
+    private def arithmetic_operand(v : Value) : Value
+      case v
+      when Int64, Float64 then v
+      when Bool           then (v ? 1_i64 : 0_i64).as(Value)
+      when String         then self.class.sqlite_numeric_value(v)
+      when Bytes          then self.class.sqlite_numeric_value(self.class.bytes_to_text(v))
+      else                     0_i64.as(Value)
+      end
+    end
+
     private def eval_arithmetic(op : AST::BinOp::Op, l : Value, r : Value) : Value
       if op.bit_and? || op.bit_or? || op.shl? || op.shr?
         return eval_bitwise(op, l, r)
       end
-      # Prefer integer arithmetic; fall back to float
-      li = case l
-           when Int64 then l
-           else            l.to_s.to_i64?
-           end
-      ri = case r
-           when Int64 then r
-           else            r.to_s.to_i64?
-           end
-
-      if li && ri && !l.is_a?(Float64) && !r.is_a?(Float64)
-        case op
-        when AST::BinOp::Op::Add then (li + ri).as(Value)
-        when AST::BinOp::Op::Sub then (li - ri).as(Value)
-        when AST::BinOp::Op::Mul then (li * ri).as(Value)
-        when AST::BinOp::Op::Div
-          return nil.as(Value) if ri == 0_i64
-          (li // ri).as(Value)  # integer division (truncate toward negative infinity)
-        when AST::BinOp::Op::Mod
-          return nil.as(Value) if ri == 0_i64
-          (li - (li.to_f64 / ri).trunc.to_i64 * ri).as(Value)
-        else nil.as(Value)
+      l = arithmetic_operand(l)
+      r = arithmetic_operand(r)
+      if l.is_a?(Int64) && r.is_a?(Int64)
+        li = l.as(Int64)
+        ri = r.as(Int64)
+        begin
+          case op
+          when AST::BinOp::Op::Add then (li + ri).as(Value)
+          when AST::BinOp::Op::Sub then (li - ri).as(Value)
+          when AST::BinOp::Op::Mul then (li * ri).as(Value)
+          when AST::BinOp::Op::Div
+            return nil.as(Value) if ri == 0_i64
+            trunc_divmod(li, ri)[0].as(Value)
+          when AST::BinOp::Op::Mod
+            return nil.as(Value) if ri == 0_i64
+            trunc_divmod(li, ri)[1].as(Value)
+          else nil.as(Value)
+          end
+        rescue OverflowError
+          lf = li.to_f64
+          rf = ri.to_f64
+          case op
+          when AST::BinOp::Op::Add then (lf + rf).as(Value)
+          when AST::BinOp::Op::Sub then (lf - rf).as(Value)
+          when AST::BinOp::Op::Mul then (lf * rf).as(Value)
+          when AST::BinOp::Op::Div
+            return nil.as(Value) if rf == 0.0
+            (lf / rf).as(Value)
+          when AST::BinOp::Op::Mod
+            return nil.as(Value) if rf == 0.0
+            (lf - (lf / rf).trunc * rf).as(Value)
+          else nil.as(Value)
+          end
         end
       else
-        lf = case l
-             when Int64   then l.to_f64
-             when Float64 then l
-             else              l.to_s.to_f64? || return nil.as(Value)
-             end
-        rf = case r
-             when Int64   then r.to_f64
-             when Float64 then r
-             else              r.to_s.to_f64? || return nil.as(Value)
-             end
+        lf = self.class.sqlite_numeric_to_f64(l)
+        rf = self.class.sqlite_numeric_to_f64(r)
         case op
         when AST::BinOp::Op::Add then (lf + rf).as(Value)
         when AST::BinOp::Op::Sub then (lf - rf).as(Value)
