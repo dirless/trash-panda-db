@@ -51,6 +51,15 @@ module TrashPandaDB::SQL
       def initialize(@expr : Expr); end
     end
 
+    # CASE [operand] WHEN cond THEN result ... [ELSE result] END
+    # operand nil = searched CASE; when non-nil = simple CASE (operand = cond).
+    class CaseExpr < Expr
+      getter operand : Expr?
+      getter whens : Array(Tuple(Expr, Expr))
+      getter else_expr : Expr?
+      def initialize(@operand : Expr?, @whens : Array(Tuple(Expr, Expr)), @else_expr : Expr?); end
+    end
+
     class IsNull < Expr
       getter expr : Expr
       getter negated : Bool  # IS NOT NULL

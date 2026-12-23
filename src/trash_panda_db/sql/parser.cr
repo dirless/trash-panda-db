@@ -1090,6 +1090,8 @@ module TrashPandaDB::SQL
         advance; AST::Lit.new(1_i64.as(Value))
       when TokenKind::KwFalse
         advance; AST::Lit.new(0_i64.as(Value))
+      when TokenKind::KwCase
+        parse_case_expr
       when TokenKind::IntLit
         tok = advance; AST::Lit.new(tok.value.to_i64.as(Value))
       when TokenKind::FloatLit
@@ -1148,6 +1150,27 @@ module TrashPandaDB::SQL
     end
 
     # ── Window function helper ────────────────────────────────────────────────
+
+    private def parse_case_expr : AST::CaseExpr
+      advance # consume CASE
+      operand : AST::Expr? = nil
+      operand = parse_expr unless peek.kind == TokenKind::KwWhen
+      whens = [] of Tuple(AST::Expr, AST::Expr)
+      while peek.kind == TokenKind::KwWhen
+        advance
+        cond = parse_expr
+        consume_kw(TokenKind::KwThen)
+        whens << {cond, parse_expr}
+      end
+      raise "CASE expression requires at least one WHEN" if whens.empty?
+      else_expr : AST::Expr? = nil
+      if peek.kind == TokenKind::KwElse
+        advance
+        else_expr = parse_expr
+      end
+      consume_kw(TokenKind::KwEnd)
+      AST::CaseExpr.new(operand, whens, else_expr)
+    end
 
     private def maybe_window_expr(fn : String, args : Array(AST::Expr)) : AST::Expr
       return AST::FnCall.new(fn, args) unless peek.kind == TokenKind::Ident && peek.value.upcase == "OVER"

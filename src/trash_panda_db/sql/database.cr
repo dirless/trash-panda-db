@@ -2035,6 +2035,12 @@ module TrashPandaDB::SQL
           expr.args.any? { |a| contains_aggregate?(a) }
       when AST::BinOp
         contains_aggregate?(expr.left) || contains_aggregate?(expr.right)
+      when AST::CaseExpr
+        (expr.operand ? contains_aggregate?(expr.operand.not_nil!) : false) ||
+          expr.whens.any? { |c, r| contains_aggregate?(c) || contains_aggregate?(r) } ||
+          (expr.else_expr ? contains_aggregate?(expr.else_expr.not_nil!) : false)
+      when AST::BitNot
+        contains_aggregate?(expr.expr)
       when AST::IsNull
         contains_aggregate?(expr.expr)
       when AST::LikeExpr
@@ -2196,6 +2202,27 @@ module TrashPandaDB::SQL
       when AST::BitNot
         v = eval_with_group(expr.expr, group_rows, schema, binder)
         v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
+      when AST::CaseExpr
+        if op = expr.operand
+          base = eval_with_group(op, group_rows, schema, binder)
+          expr.whens.each do |cond, result|
+            wv = eval_with_group(cond, group_rows, schema, binder)
+            if !base.nil? && !wv.nil? && compare_values(base, wv) == 0
+              return eval_with_group(result, group_rows, schema, binder)
+            end
+          end
+        else
+          expr.whens.each do |cond, result|
+            if truthy?(eval_with_group(cond, group_rows, schema, binder))
+              return eval_with_group(result, group_rows, schema, binder)
+            end
+          end
+        end
+        if e = expr.else_expr
+          eval_with_group(e, group_rows, schema, binder)
+        else
+          nil.as(Value)
+        end
       when AST::IsNull
         val = eval_with_group(expr.expr, group_rows, schema, binder)
         (expr.negated ? !val.nil? : val.nil?).as(Value)
@@ -2541,6 +2568,27 @@ module TrashPandaDB::SQL
       when AST::BitNot
         v = eval_expr(expr.expr, row, schema, binder, excluded_row)
         v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
+      when AST::CaseExpr
+        if op = expr.operand
+          base = eval_expr(op, row, schema, binder, excluded_row)
+          expr.whens.each do |cond, result|
+            wv = eval_expr(cond, row, schema, binder, excluded_row)
+            if !base.nil? && !wv.nil? && compare_values(base, wv) == 0
+              return eval_expr(result, row, schema, binder, excluded_row)
+            end
+          end
+        else
+          expr.whens.each do |cond, result|
+            if truthy?(eval_expr(cond, row, schema, binder, excluded_row))
+              return eval_expr(result, row, schema, binder, excluded_row)
+            end
+          end
+        end
+        if e = expr.else_expr
+          eval_expr(e, row, schema, binder, excluded_row)
+        else
+          nil.as(Value)
+        end
       when AST::IsNull then eval_is_null(expr, row, schema, binder, excluded_row)
       when AST::FnCall then eval_fn_call(expr, row, schema, binder, excluded_row)
       when AST::Star   then nil
