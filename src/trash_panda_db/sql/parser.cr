@@ -368,7 +368,12 @@ module TrashPandaDB::SQL
       if peek.kind == TokenKind::KwLimit
         advance
         limit_expr = parse_expr
-        if peek.kind == TokenKind::KwOffset
+        if peek.kind == TokenKind::Comma
+          # MySQL/SQLite form LIMIT offset, count == LIMIT count OFFSET offset
+          advance
+          offset_expr = limit_expr
+          limit_expr = parse_expr
+        elsif peek.kind == TokenKind::KwOffset
           advance
           offset_expr = parse_expr
         end
@@ -759,6 +764,47 @@ module TrashPandaDB::SQL
 
     # ── Arithmetic (additive / multiplicative / unary) ──────────────────────
 
+    # ── Arithmetic (bitwise / additive / multiplicative / unary) ────────────
+    # SQLite ladder (low->high): OR, AND, comparisons, |, &, << >>, + -, * / %,
+    # ||, unary + - ~. parse_concat sits above parse_comparison so || keeps its
+    # existing (SQLite-correct) place; bitwise levels sit between comparison
+    # and additive so they bind tighter than comparisons, looser than +/-.
+
+    private def parse_bit_or : AST::Expr
+      left = parse_bit_and
+      while peek.kind == TokenKind::Bar
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::BitOr, left, parse_bit_and)
+      end
+      left
+    end
+
+    private def parse_bit_and : AST::Expr
+      left = parse_shift
+      while peek.kind == TokenKind::Amp
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::BitAnd, left, parse_shift)
+      end
+      left
+    end
+
+    private def parse_shift : AST::Expr
+      left = parse_additive
+      loop do
+        case peek.kind
+        when TokenKind::Shl
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Shl, left, parse_additive)
+        when TokenKind::Shr
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Shr, left, parse_additive)
+        else
+          break
+        end
+      end
+      left
+    end
+
     private def parse_additive : AST::Expr
       left = parse_multiplicative
       loop do
@@ -815,26 +861,29 @@ module TrashPandaDB::SQL
       when TokenKind::Plus
         advance
         parse_unary
+      when TokenKind::Tilde
+        advance
+        AST::BitNot.new(parse_unary)
       else
         parse_primary
       end
     end
 
     private def parse_comparison : AST::Expr
-      left = parse_additive
+      left = parse_bit_or
       case peek.kind
       when TokenKind::Eq
-        advance; AST::BinOp.new(AST::BinOp::Op::Eq, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Eq, left, parse_bit_or)
       when TokenKind::Ne
-        advance; AST::BinOp.new(AST::BinOp::Op::Ne, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Ne, left, parse_bit_or)
       when TokenKind::Lt
-        advance; AST::BinOp.new(AST::BinOp::Op::Lt, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Lt, left, parse_bit_or)
       when TokenKind::Gt
-        advance; AST::BinOp.new(AST::BinOp::Op::Gt, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Gt, left, parse_bit_or)
       when TokenKind::Le
-        advance; AST::BinOp.new(AST::BinOp::Op::Le, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Le, left, parse_bit_or)
       when TokenKind::Ge
-        advance; AST::BinOp.new(AST::BinOp::Op::Ge, left, parse_additive)
+        advance; AST::BinOp.new(AST::BinOp::Op::Ge, left, parse_bit_or)
       when TokenKind::KwIs
         advance
         if peek.kind == TokenKind::KwNot
@@ -847,9 +896,9 @@ module TrashPandaDB::SQL
         end
       when TokenKind::KwBetween
         advance
-        lo = parse_additive
+        lo = parse_bit_or
         consume_kw(TokenKind::KwAnd)
-        hi = parse_additive
+        hi = parse_bit_or
         AST::BinOp.new(
           AST::BinOp::Op::And,
           AST::BinOp.new(AST::BinOp::Op::Ge, left, lo),
@@ -860,7 +909,7 @@ module TrashPandaDB::SQL
         parse_in_rhs(left, negated: false)
       when TokenKind::KwLike
         advance
-        AST::LikeExpr.new(left, parse_additive, negated: false)
+        AST::LikeExpr.new(left, parse_bit_or, negated: false)
       when TokenKind::KwNot
         # peek ahead: if next is IN it's a NOT IN predicate
         saved = @pos
@@ -870,13 +919,13 @@ module TrashPandaDB::SQL
           parse_in_rhs(left, negated: true)
         elsif peek.kind == TokenKind::KwLike
           advance  # consume LIKE
-          AST::LikeExpr.new(left, parse_additive, negated: true)
+          AST::LikeExpr.new(left, parse_bit_or, negated: true)
         elsif peek.kind == TokenKind::KwBetween
           # NOT BETWEEN lo AND hi
           advance
-          lo = parse_additive
+          lo = parse_bit_or
           consume_kw(TokenKind::KwAnd)
-          hi = parse_additive
+          hi = parse_bit_or
           AST::BinOp.new(
             AST::BinOp::Op::Or,
             AST::BinOp.new(AST::BinOp::Op::Lt, left, lo),

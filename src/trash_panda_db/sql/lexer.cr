@@ -5,7 +5,7 @@ module TrashPandaDB::SQL
     # Names (quoted or bare identifier)
     Ident; QuotedIdent
     # Symbols
-    Star; LParen; RParen; Comma; Dot; Eq; Ne; Lt; Gt; Le; Ge; Question; Semicolon; Pipe; Plus; Minus; Slash; Percent
+    Star; LParen; RParen; Comma; Dot; Eq; Ne; Lt; Gt; Le; Ge; Question; Semicolon; Pipe; Bar; Amp; Tilde; Shl; Shr; Plus; Minus; Slash; Percent
     # Keywords
     KwAnd; KwAs; KwAsc; KwBegin; KwBetween; KwBy; KwCommit; KwCreate; KwCross
     KwAlter
@@ -154,6 +154,7 @@ module TrashPandaDB::SQL
           case @sql[@pos + 1]
           when '=' then @pos += 2; Token.new(TokenKind::Le, "<=")
           when '>' then @pos += 2; Token.new(TokenKind::Ne, "<>")
+          when '<' then @pos += 2; Token.new(TokenKind::Shl, "<<")
           else          @pos += 1; Token.new(TokenKind::Lt, "<")
           end
         else
@@ -162,12 +163,19 @@ module TrashPandaDB::SQL
       when '>'
         if @pos + 1 < @sql.size && @sql[@pos + 1] == '='
           @pos += 2; Token.new(TokenKind::Ge, ">=")
+        elsif @pos + 1 < @sql.size && @sql[@pos + 1] == '>'
+          @pos += 2; Token.new(TokenKind::Shr, ">>")
         else
           @pos += 1; Token.new(TokenKind::Gt, ">")
         end
       when '|'
-        raise "expected '||' at pos #{@pos}" if @pos + 1 >= @sql.size || @sql[@pos + 1] != '|'
-        @pos += 2; Token.new(TokenKind::Pipe, "||")
+        if @pos + 1 < @sql.size && @sql[@pos + 1] == '|'
+          @pos += 2; Token.new(TokenKind::Pipe, "||")
+        else
+          @pos += 1; Token.new(TokenKind::Bar, "|")
+        end
+      when '&' then @pos += 1; Token.new(TokenKind::Amp, "&")
+      when '~' then @pos += 1; Token.new(TokenKind::Tilde, "~")
       else
         return scan_ident if c.ascii_letter? || c == '_'
         raise "unexpected character '#{c}' (#{c.ord}) at pos #{@pos} in: #{@sql}"

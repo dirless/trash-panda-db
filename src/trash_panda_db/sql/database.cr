@@ -1916,7 +1916,7 @@ module TrashPandaDB::SQL
           r = eval_with_group(expr.right, group_rows, schema, binder)
           return nil.as(Value) if l.nil? || r.nil?
           (l.to_s + r.to_s).as(Value)
-        when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod
+        when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod, AST::BinOp::Op::BitAnd, AST::BinOp::Op::BitOr, AST::BinOp::Op::Shl, AST::BinOp::Op::Shr
           r = eval_with_group(expr.right, group_rows, schema, binder)
           return nil.as(Value) if l.nil? || r.nil?
           eval_arithmetic(expr.op, l, r)
@@ -1924,6 +1924,9 @@ module TrashPandaDB::SQL
           r = eval_with_group(expr.right, group_rows, schema, binder)
           cmp_result(expr.op, l, r)
         end
+      when AST::BitNot
+        v = eval_with_group(expr.expr, group_rows, schema, binder)
+        v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
       when AST::IsNull
         val = eval_with_group(expr.expr, group_rows, schema, binder)
         (expr.negated ? !val.nil? : val.nil?).as(Value)
@@ -2266,6 +2269,9 @@ module TrashPandaDB::SQL
       when AST::Param  then binder.get(expr.idx)
       when AST::ColRef then eval_col_ref(expr, row, schema, excluded_row)
       when AST::BinOp  then eval_binop(expr, row, schema, binder, excluded_row)
+      when AST::BitNot
+        v = eval_expr(expr.expr, row, schema, binder, excluded_row)
+        v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
       when AST::IsNull then eval_is_null(expr, row, schema, binder, excluded_row)
       when AST::FnCall then eval_fn_call(expr, row, schema, binder, excluded_row)
       when AST::Star   then nil
@@ -2369,7 +2375,7 @@ module TrashPandaDB::SQL
         r = eval_expr(expr.right, row, schema, binder, excluded_row)
         return nil.as(Value) if l.nil? || r.nil?
         (l.to_s + r.to_s).as(Value)
-      when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod
+      when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod, AST::BinOp::Op::BitAnd, AST::BinOp::Op::BitOr, AST::BinOp::Op::Shl, AST::BinOp::Op::Shr
         l = eval_expr(expr.left, row, schema, binder, excluded_row)
         r = eval_expr(expr.right, row, schema, binder, excluded_row)
         return nil.as(Value) if l.nil? || r.nil?
@@ -2381,7 +2387,44 @@ module TrashPandaDB::SQL
       end
     end
 
+    # SQLite bitwise coercion: cast to integer (REAL truncated toward zero,
+    # TEXT parsed as integer prefix else 0). NULL handled by callers.
+    private def sqlite_to_i64(v : Value) : Int64
+      case v
+      when Int64   then v
+      when Float64 then v.nan? || v.infinite? ? 0_i64 : v.to_i64
+      when Bool    then v ? 1_i64 : 0_i64
+      when String  then v.to_i64? || v.to_f64?.try { |f| f.nan? || f.infinite? ? 0_i64 : f.to_i64 } || 0_i64
+      else              0_i64
+      end
+    end
+
+    private def eval_bitwise(op : AST::BinOp::Op, l : Value, r : Value) : Value
+      li = sqlite_to_i64(l)
+      ri = sqlite_to_i64(r)
+      case op
+      when AST::BinOp::Op::BitAnd then (li & ri).as(Value)
+      when AST::BinOp::Op::BitOr  then (li | ri).as(Value)
+      when AST::BinOp::Op::Shl
+        # SQLite: shift count <0 or >=64 yields 0
+        (ri < 0 || ri >= 64) ? 0_i64.as(Value) : (li << ri.to_i).as(Value)
+      when AST::BinOp::Op::Shr
+        # SQLite: count <0 treated as 0, >=64 sign-fills (arithmetic shift)
+        if ri < 0
+          li.as(Value)
+        elsif ri >= 64
+          (li < 0 ? -1_i64 : 0_i64).as(Value)
+        else
+          (li >> ri.to_i).as(Value)
+        end
+      else nil.as(Value)
+      end
+    end
+
     private def eval_arithmetic(op : AST::BinOp::Op, l : Value, r : Value) : Value
+      if op.bit_and? || op.bit_or? || op.shl? || op.shr?
+        return eval_bitwise(op, l, r)
+      end
       # Prefer integer arithmetic; fall back to float
       li = case l
            when Int64 then l

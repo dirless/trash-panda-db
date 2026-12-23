@@ -38,11 +38,17 @@ module TrashPandaDB::SQL
     end
 
     class BinOp < Expr
-      enum Op; Eq; Ne; Lt; Gt; Le; Ge; And; Or; Concat; Add; Sub; Mul; Div; Mod; end
+      enum Op; Eq; Ne; Lt; Gt; Le; Ge; And; Or; Concat; Add; Sub; Mul; Div; Mod; BitAnd; BitOr; Shl; Shr; end
       getter op : Op
       getter left : Expr
       getter right : Expr
       def initialize(@op : Op, @left : Expr, @right : Expr); end
+    end
+
+    # ~expr (bitwise NOT)
+    class BitNot < Expr
+      getter expr : Expr
+      def initialize(@expr : Expr); end
     end
 
     class IsNull < Expr
