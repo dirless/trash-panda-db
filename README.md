@@ -526,7 +526,7 @@ crystal run spec/persistence_spec.cr --no-color       # storage / WAL
 crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
 ```
 
-The Podman integration test (`spec/replication/podman_spec.cr`) is skipped automatically when `podman` is not in PATH.
+The Podman integration specs (`spec/replication/podman_spec.cr`) run in a required CI job (`TPDB_REQUIRE_PODMAN=1`, so a missing/broken podman fails loudly instead of silently skipping) and via `just test-podman` locally; the default CI test matrix excludes them with `TPDB_SKIP_PODMAN=1` and every skip is announced on STDERR. See Testing.md, "Podman integration specs".
 
 ### Load Testing
 

@@ -35,9 +35,40 @@ jobs:
         run: shards install
 
       - name: Run test suite
+        env:
+          # Podman specs run in the dedicated `podman` job below (which
+          # fails loudly if podman is missing); excluding them here
+          # keeps every matrix leg fast and avoids 4x duplicate
+          # container builds. See Testing.md, "Podman integration specs".
+          TPDB_SKIP_PODMAN: "1"
         run: |
           crystal run spec/minitest_entry.cr --no-color
           crystal run spec/db_spec.cr --no-color
+
+  podman:
+    name: Podman integration (3-node Raft cluster)
+    runs-on: ubuntu-latest
+    # Podman is preinstalled on GitHub's ubuntu runners; if that ever
+    # changes, TPDB_REQUIRE_PODMAN=1 below turns the specs' skip into
+    # a failure here instead of silently dropping cluster coverage.
+    env:
+      TPDB_REQUIRE_PODMAN: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@36a22e9145188eec527c96e5a789ce4b832af587 # v1.9.5
+        with:
+          crystal: latest
+
+      - name: Install shards
+        run: shards install
+
+      - name: Verify podman is usable
+        run: podman info > /dev/null
+
+      - name: Run Podman integration specs (required, never skipped)
+        run: crystal run spec/replication/podman_spec.cr --no-color
 
   binary:
     needs: test

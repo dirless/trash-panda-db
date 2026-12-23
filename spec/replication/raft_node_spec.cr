@@ -799,6 +799,39 @@ class RaftNode3NodeClusterTest < TPDBTest
     new_node.stop
   end
 
+  # In-process replacement for the Podman leader-kill scenario (the
+  # container version in podman_spec.cr additionally proves the real
+  # binary/image/network path): stop the leader node outright; the two
+  # survivors must elect a new leader and keep accepting writes. A
+  # stopped node cannot be restarted in place (its accept/apply loops
+  # are gone), so this mirrors `podman kill`, not a restart.
+  def test_re_elects_after_the_leader_is_stopped
+    setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
+    setups.each { |s| s.node.start }
+
+    leader_setup = wait_for_leader(setups, 6000)
+    refute_nil leader_setup
+    leader_setup.not_nil!.node.stop
+    survivors = setups.reject { |s| s == leader_setup.not_nil! }
+
+    new_leader = wait_for_leader(survivors, 10000)
+    refute_nil new_leader
+    refute_equal leader_setup.not_nil!.node.node_id, new_leader.not_nil!.node.node_id
+    assert_equal 1, survivors.count { |s| s.node.role == Role::Leader }
+
+    new_leader.not_nil!.node.propose("CREATE TABLE reelect (n INTEGER)")
+    new_leader.not_nil!.node.propose("INSERT INTO reelect VALUES (1)")
+    assert(wait_until(6000) do
+      survivors.all? do |s|
+        r = s.db.execute("SELECT COUNT(*) FROM reelect", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == 1_i64
+      end
+    end)
+
+    survivors.each { |s| s.node.stop rescue nil }
+  end
+
   def test_persists_state_and_recovers_after_restart
     dirs = tmp_dirs
     setups = build_cluster(3, dirs)
