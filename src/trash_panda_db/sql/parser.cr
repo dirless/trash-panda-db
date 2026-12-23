@@ -827,21 +827,11 @@ module TrashPandaDB::SQL
     end
 
     private def parse_and : AST::Expr
-      left = parse_concat
+      left = parse_comparison
       while peek.kind == TokenKind::KwAnd
         advance
-        right = parse_concat
-        left = AST::BinOp.new(AST::BinOp::Op::And, left, right)
-      end
-      left
-    end
-
-    private def parse_concat : AST::Expr
-      left = parse_comparison
-      while peek.kind == TokenKind::Pipe
-        advance
         right = parse_comparison
-        left = AST::BinOp.new(AST::BinOp::Op::Concat, left, right)
+        left = AST::BinOp.new(AST::BinOp::Op::And, left, right)
       end
       left
     end
@@ -850,9 +840,11 @@ module TrashPandaDB::SQL
 
     # ── Arithmetic (bitwise / additive / multiplicative / unary) ────────────
     # SQLite ladder (low->high): OR, AND, comparisons, |, &, << >>, + -, * / %,
-    # ||, unary + - ~. parse_concat sits above parse_comparison so || keeps its
-    # existing (SQLite-correct) place; bitwise levels sit between comparison
-    # and additive so they bind tighter than comparisons, looser than +/-.
+    # ||, unary + - ~. parse_concat sits between parse_multiplicative and
+    # parse_unary so || binds tighter than comparisons and bitwise ops,
+    # e.g. 'a' || 'b' = 'ab' parses as ('a' || 'b') = 'ab' and 1 | 2 || 3
+    # parses as 1 | (2 || 3). Levels below comparison descend into
+    # parse_concat, so LIKE/GLOB/BETWEEN operands accept concat too.
 
     private def parse_bit_or : AST::Expr
       left = parse_bit_and
@@ -907,21 +899,31 @@ module TrashPandaDB::SQL
     end
 
     private def parse_multiplicative : AST::Expr
-      left = parse_unary
+      left = parse_concat
       loop do
         case peek.kind
         when TokenKind::Star
           advance
-          left = AST::BinOp.new(AST::BinOp::Op::Mul, left, parse_unary)
+          left = AST::BinOp.new(AST::BinOp::Op::Mul, left, parse_concat)
         when TokenKind::Slash
           advance
-          left = AST::BinOp.new(AST::BinOp::Op::Div, left, parse_unary)
+          left = AST::BinOp.new(AST::BinOp::Op::Div, left, parse_concat)
         when TokenKind::Percent
           advance
-          left = AST::BinOp.new(AST::BinOp::Op::Mod, left, parse_unary)
+          left = AST::BinOp.new(AST::BinOp::Op::Mod, left, parse_concat)
         else
           break
         end
+      end
+      left
+    end
+
+    private def parse_concat : AST::Expr
+      left = parse_unary
+      while peek.kind == TokenKind::Pipe
+        advance
+        right = parse_unary
+        left = AST::BinOp.new(AST::BinOp::Op::Concat, left, right)
       end
       left
     end

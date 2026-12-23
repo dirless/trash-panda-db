@@ -97,9 +97,28 @@ class SqlBitwiseLimitTest < TPDBTest
   def test_concat_still_works_and_binds_above_bitwise_or
     with_mem_db do |db|
       assert_equal "foobar", db.query_one("SELECT 'foo' || 'bar'", as: String)
-      # (1 | 2) || 3 == "33" proves || result is concatenated after |
-      assert_equal "33", db.query_one("SELECT 1 | 2 || 3", as: String)
+      # SQLite: || binds tighter than |, so 1 | 2 || 3 is 1 | (2 || 3)
+      # = 1 | '23' with text coerced to 23.
+      assert_equal 23_i64, db.query_one("SELECT 1 | 2 || 3", as: Int64)
       assert_equal "ab", db.query_one("SELECT 'a' || 'b'", as: String)
+    end
+  end
+
+  def test_concat_binds_tighter_than_comparison
+    with_mem_db do |db|
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' = 'ab' AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('a' = 'a' || 'b' AS INTEGER)", as: Int64)
+      assert_equal "afalse", db.query_one("SELECT 'a' || ('b' = 'ab')", as: String)
+    end
+  end
+
+  def test_like_glob_between_operands_accept_concat
+    with_mem_db do |db|
+      assert_equal 1_i64, db.query_one("SELECT CAST('abc' LIKE 'a' || '%' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('abc' LIKE 'a' || 'b%' AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('abc' LIKE 'z' || '%' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('abc' GLOB 'a' || '*' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('b' BETWEEN 'a' || '' AND 'c' AS INTEGER)", as: Int64)
     end
   end
 
