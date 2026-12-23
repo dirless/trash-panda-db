@@ -66,12 +66,14 @@ module TrashPandaDB::SQL
       def initialize(@expr : Expr, @negated : Bool); end
     end
 
-    # expr [NOT] LIKE pattern
+    # expr [NOT] LIKE pattern [ESCAPE escape] or expr [NOT] GLOB pattern
     class LikeExpr < Expr
       getter expr : Expr
       getter pattern : Expr
       getter negated : Bool
-      def initialize(@expr : Expr, @pattern : Expr, @negated : Bool); end
+      getter escape : Expr?
+      getter glob : Bool
+      def initialize(@expr : Expr, @pattern : Expr, @negated : Bool, @escape : Expr? = nil, @glob : Bool = false); end
     end
 
     # expr [NOT] IN (val, val, ...) or expr [NOT] IN (SELECT ...)

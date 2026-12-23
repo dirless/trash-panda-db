@@ -392,6 +392,129 @@ class SqlStringAndScalarFunctionsLikeTest < TPDBTest
     end
   end
 
+  def test_glob_star_and_question_wildcards
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foobar'), ('fo'), ('bar'), ('fox'), ('')"
+      assert_equal ["fo", "foobar", "fox"], db.query_all("SELECT s FROM t WHERE s GLOB 'fo*'", as: String).sort
+      assert_equal ["", "bar", "fo", "foobar", "fox"], db.query_all("SELECT s FROM t WHERE s GLOB '*'", as: String).sort
+      assert_equal ["fox"], db.query_all("SELECT s FROM t WHERE s GLOB 'fo?'", as: String)
+      assert_equal ["fox"], db.query_all("SELECT s FROM t WHERE s GLOB '?o?'", as: String).sort
+      # % is literal in GLOB, not a wildcard.
+      db.exec "INSERT INTO t VALUES ('fo%')"
+      assert_equal ["fo%"], db.query_all("SELECT s FROM t WHERE s GLOB 'fo%'", as: String)
+    end
+  end
+
+  def test_glob_is_case_sensitive
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('Alpha'), ('alpha')"
+      assert_equal ["Alpha"], db.query_all("SELECT s FROM t WHERE s GLOB 'A*'", as: String)
+      assert_equal ["alpha"], db.query_all("SELECT s FROM t WHERE s GLOB 'a*'", as: String)
+      assert_equal ["alpha"], db.query_all("SELECT s FROM t WHERE s GLOB 'alpha'", as: String)
+      assert_equal ["Alpha"], db.query_all("SELECT s FROM t WHERE s NOT GLOB 'a*'", as: String)
+    end
+  end
+
+  def test_glob_character_classes_ranges_and_negation
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a'), ('m'), ('z'), ('M'), ('1'), ('-'), (']')"
+      assert_equal ["a", "m", "z"], db.query_all("SELECT s FROM t WHERE s GLOB '[a-z]'", as: String).sort
+      assert_equal ["-", "1", "M", "]"], db.query_all("SELECT s FROM t WHERE s GLOB '[^a-z]'", as: String).sort
+      assert_equal ["a", "m"], db.query_all("SELECT s FROM t WHERE s GLOB '[am]'", as: String).sort
+      assert_equal ["-", "z"], db.query_all("SELECT s FROM t WHERE s GLOB '[z-]'", as: String).sort
+      assert_equal ["]"], db.query_all("SELECT s FROM t WHERE s GLOB '[]]'", as: String)
+      assert_equal ["-", "]"], db.query_all("SELECT s FROM t WHERE s GLOB '[]-]'", as: String).sort
+      assert_equal ["-", "1", "M", "a", "m", "z"], db.query_all("SELECT s FROM t WHERE s GLOB '[^]]'", as: String).sort
+      # Unterminated [ is a literal [.
+      db.exec "INSERT INTO t VALUES ('[')"
+      assert_equal ["["], db.query_all("SELECT s FROM t WHERE s GLOB '['", as: String)
+    end
+  end
+
+  def test_glob_null_propagates
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES (NULL), ('x')"
+      assert_equal ["x"], db.query_all("SELECT s FROM t WHERE s GLOB '*'", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE s GLOB NULL", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE NULL GLOB '*'", as: String)
+    end
+  end
+
+  def test_like_escape_escaped_percent_and_underscore
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a%b'), ('axb'), ('a_b'), ('a\\b'), ('ab')"
+      assert_equal ["a%b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a\\%b' ESCAPE '\\'", as: String)
+      assert_equal ["a_b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a\\_b' ESCAPE '\\'", as: String)
+      assert_equal ["a\\b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a\\\\b' ESCAPE '\\'", as: String)
+      # Unescaped %/_ still wildcards when ESCAPE is present.
+      assert_equal ["a%b", "a\\b", "a_b", "ab", "axb"], db.query_all("SELECT s FROM t WHERE s LIKE 'a%b' ESCAPE '\\'", as: String).sort
+      assert_equal ["a%b", "a\\b", "a_b", "axb"], db.query_all("SELECT s FROM t WHERE s LIKE 'a_b' ESCAPE '\\'", as: String).sort
+    end
+  end
+
+  def test_like_escape_custom_char_and_other_char
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a%b'), ('a!b'), ('a%bx'), ('100%'), ('100x')"
+      assert_equal ["a%b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a!%b' ESCAPE '!'", as: String)
+      assert_equal ["100%"], db.query_all("SELECT s FROM t WHERE s LIKE '100!%' ESCAPE '!'", as: String)
+      # Escape char itself escaped.
+      db.exec "INSERT INTO t VALUES ('a!%b')"
+      assert_equal ["a!%b", "a!b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a!!%b' ESCAPE '!'", as: String).sort
+      # Escape before a non-special char: escape dropped, char literal.
+      db.exec "INSERT INTO t VALUES ('axb'), ('a!xb')"
+      assert_equal ["axb"], db.query_all("SELECT s FROM t WHERE s LIKE 'a!xb' ESCAPE '!'", as: String)
+    end
+  end
+
+  def test_like_escape_not_like_and_where
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a%b'), ('axb')"
+      assert_equal ["axb"], db.query_all("SELECT s FROM t WHERE s NOT LIKE 'a\\%b' ESCAPE '\\'", as: String)
+      db.exec "UPDATE t SET s = 'hit' WHERE s LIKE 'a\\%b' ESCAPE '\\'"
+      assert_equal ["axb", "hit"], db.query_all("SELECT s FROM t ORDER BY s", as: String)
+    end
+  end
+
+  def test_like_escape_invalid_length_errors
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foo')"
+      assert_raises_matching(DB::Error, /ESCAPE expression must be a single character/) do
+        db.query_all("SELECT s FROM t WHERE s LIKE 'f%' ESCAPE 'ab'", as: String)
+      end
+      assert_raises_matching(DB::Error, /ESCAPE expression must be a single character/) do
+        db.query_all("SELECT s FROM t WHERE s LIKE 'f%' ESCAPE ''", as: String)
+      end
+    end
+  end
+
+  def test_like_escape_null_operands_propagate_null_without_error
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES (NULL), ('foo')"
+      assert_equal ["foo"], db.query_all("SELECT s FROM t WHERE s LIKE 'f%' ESCAPE '\\'", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE s LIKE NULL ESCAPE '\\'", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE s LIKE 'f%' ESCAPE NULL", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE NULL LIKE 'f%' ESCAPE 'ab'", as: String)
+    end
+  end
+
+  def test_like_escape_does_not_change_default_behavior
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a\\b'), ('ab')"
+      # No ESCAPE: backslash is literal, as before.
+      assert_equal ["a\\b"], db.query_all("SELECT s FROM t WHERE s LIKE 'a\\b'", as: String)
+    end
+  end
+
   def test_many_distinct_bound_patterns_stay_correct
     with_mem_db do |db|
       db.exec "CREATE TABLE t (s TEXT)"

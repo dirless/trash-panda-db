@@ -979,7 +979,16 @@ module TrashPandaDB::SQL
         parse_in_rhs(left, negated: false)
       when TokenKind::KwLike
         advance
-        AST::LikeExpr.new(left, parse_bit_or, negated: false)
+        pattern = parse_bit_or
+        escape = nil.as(AST::Expr?)
+        if peek.kind == TokenKind::KwEscape
+          advance
+          escape = parse_bit_or
+        end
+        AST::LikeExpr.new(left, pattern, negated: false, escape: escape)
+      when TokenKind::KwGlob
+        advance
+        AST::LikeExpr.new(left, parse_bit_or, negated: false, glob: true)
       when TokenKind::KwNot
         # peek ahead: if next is IN it's a NOT IN predicate
         saved = @pos
@@ -989,7 +998,16 @@ module TrashPandaDB::SQL
           parse_in_rhs(left, negated: true)
         elsif peek.kind == TokenKind::KwLike
           advance  # consume LIKE
-          AST::LikeExpr.new(left, parse_bit_or, negated: true)
+          pattern = parse_bit_or
+          escape = nil.as(AST::Expr?)
+          if peek.kind == TokenKind::KwEscape
+            advance
+            escape = parse_bit_or
+          end
+          AST::LikeExpr.new(left, pattern, negated: true, escape: escape)
+        elsif peek.kind == TokenKind::KwGlob
+          advance  # consume GLOB
+          AST::LikeExpr.new(left, parse_bit_or, negated: true, glob: true)
         elsif peek.kind == TokenKind::KwBetween
           # NOT BETWEEN lo AND hi
           advance
@@ -1305,7 +1323,8 @@ module TrashPandaDB::SQL
            TokenKind::KwVacuum, TokenKind::KwJoin, TokenKind::KwLeft,
            TokenKind::KwInner, TokenKind::KwOuter, TokenKind::KwCross,
            TokenKind::KwBetween, TokenKind::KwGroup, TokenKind::KwHaving,
-           TokenKind::KwIn, TokenKind::KwTrue, TokenKind::KwFalse
+           TokenKind::KwIn, TokenKind::KwTrue, TokenKind::KwFalse,
+           TokenKind::KwLike, TokenKind::KwGlob, TokenKind::KwEscape
         true
       else
         false

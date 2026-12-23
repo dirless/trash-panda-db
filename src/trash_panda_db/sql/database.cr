@@ -206,7 +206,7 @@ module TrashPandaDB::SQL
     @journal_mode : String
     @synchronous : String
     @busy_timeout : Int64
-    @like_pattern_cache : Hash(String, Regex)
+    @like_pattern_cache : Hash({String, Char?}, Regex)
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -233,7 +233,7 @@ module TrashPandaDB::SQL
       @journal_mode = "delete"
       @synchronous = "full"
       @busy_timeout = 0_i64
-      @like_pattern_cache = Hash(String, Regex).new
+      @like_pattern_cache = Hash({String, Char?}, Regex).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
       @user_version = @pager.user_version
@@ -2185,7 +2185,8 @@ module TrashPandaDB::SQL
       when AST::IsNull
         contains_aggregate?(expr.expr)
       when AST::LikeExpr
-        contains_aggregate?(expr.expr) || contains_aggregate?(expr.pattern)
+        contains_aggregate?(expr.expr) || contains_aggregate?(expr.pattern) ||
+          (!expr.escape.nil? && contains_aggregate?(expr.escape.not_nil!))
       else
         false
       end
@@ -2361,9 +2362,8 @@ module TrashPandaDB::SQL
       when AST::LikeExpr
         val = eval_with_group(expr.expr, group_rows, schema, binder)
         pat = eval_with_group(expr.pattern, group_rows, schema, binder)
-        return nil.as(Value) if val.nil? || pat.nil?
-        matched = like_match(val.to_s, pat.to_s)
-        (expr.negated ? !matched : matched).as(Value)
+        esc = expr.escape ? eval_with_group(expr.escape.not_nil!, group_rows, schema, binder) : nil.as(Value)
+        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated)
       else
         row = group_rows.first? || [] of Value
         eval_expr(expr, row, schema, binder)
@@ -2982,9 +2982,8 @@ module TrashPandaDB::SQL
       when AST::LikeExpr
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         pat = eval_expr(expr.pattern, row, schema, binder, excluded_row)
-        return nil.as(Value) if val.nil? || pat.nil?
-        matched = like_match(val.to_s, pat.to_s)
-        (expr.negated ? !matched : matched).as(Value)
+        esc = expr.escape ? eval_expr(expr.escape.not_nil!, row, schema, binder, excluded_row) : nil.as(Value)
+        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated)
       when AST::Subquery
         result = exec_select(expr.stmt, binder)
         if result.is_a?(QueryResult)
@@ -3245,35 +3244,189 @@ module TrashPandaDB::SQL
 
     # SQL LIKE matching. % matches any sequence; _ matches any single character.
     # Case-insensitive for ASCII letters (matches SQLite behaviour).
-    private def like_match(str : String, pattern : String) : Bool
-      like_regex(pattern).matches?(str)
+    private def like_match(str : String, pattern : String, escape : Char? = nil) : Bool
+      like_regex(pattern, escape).matches?(str)
     end
 
-    private def like_regex(pattern : String) : Regex
-      if cached = @like_pattern_cache[pattern]?
+    # Shared NULL/negation handling for LIKE/GLOB. SQLite returns NULL when
+    # value, pattern, or ESCAPE expression is NULL. ESCAPE is only evaluated
+    # for LIKE; GLOB has no ESCAPE syntax in SQLite.
+    private def eval_like_result(val : Value, pat : Value, esc : Value, has_escape : Bool?, glob : Bool, negated : Bool) : Value
+      return nil.as(Value) if val.nil? || pat.nil? || (has_escape && esc.nil?)
+      matched = if glob
+                  glob_match(val.to_s, pat.to_s)
+                else
+                  escape_char = nil.as(Char?)
+                  if has_escape
+                    esc_str = esc.to_s
+                    unless esc_str.size == 1
+                      raise DB::Error.new("ESCAPE expression must be a single character")
+                    end
+                    escape_char = esc_str[0]
+                  end
+                  like_match(val.to_s, pat.to_s, escape_char)
+                end
+      (negated ? !matched : matched).as(Value)
+    end
+
+    private def like_regex(pattern : String, escape : Char? = nil) : Regex
+      key = {pattern, escape}
+      if cached = @like_pattern_cache[key]?
         return cached
       end
       @like_pattern_cache.clear if @like_pattern_cache.size >= LIKE_PATTERN_CACHE_MAX
       begin
-        # Build a regex from the LIKE pattern.
+        # Build a regex from the LIKE pattern. With an ESCAPE char, that char
+        # before %, _, or itself escapes it literally; before any other char
+        # SQLite drops the escape char and treats the next char literally
+        # (which for non-special chars is the same literal, and for the
+        # escape char itself is just that char). A trailing escape char with
+        # no following char matches a literal escape char.
         re_src = String::Builder.new
         re_src << "\\A"
-        pattern.each_char do |c|
+        chars = pattern.chars
+        i = 0
+        while i < chars.size
+          c = chars[i]
+          if !escape.nil? && c == escape
+            nxt = chars[i + 1]?
+            if nxt.nil?
+              re_src << Regex.escape(c.to_s)
+            else
+              re_src << Regex.escape(nxt.to_s)
+            end
+            i += 2
+            next
+          end
           case c
           when '%' then re_src << ".*"
           when '_' then re_src << "."
           else          re_src << Regex.escape(c.to_s)
           end
+          i += 1
         end
         re_src << "\\z"
         re = Regex.new(re_src.to_s, Regex::CompileOptions::IGNORE_CASE)
+      rescue ex : DB::Error
+        raise ex
       rescue ex : Regex::Error
         raise DB::Error.new("invalid LIKE pattern #{pattern.inspect}: #{ex.message}")
       rescue ex : ArgumentError
         raise DB::Error.new("invalid LIKE pattern #{pattern.inspect}: #{ex.message}")
       end
-      @like_pattern_cache[pattern] = re
+      @like_pattern_cache[key] = re
       re
+    end
+
+    # SQLite GLOB matching (Unix glob): case-sensitive, * matches any
+    # sequence, ? matches any single character, [set] matches one character
+    # from the set (ranges a-z, leading ^ negates). A ] immediately after [
+    # or [^ is a literal member. No escaping inside classes except [] sequences
+    # above; an unterminated [ is treated as a literal [. Iterative DP over
+    # (string position, pattern token index) avoids exponential blowup on *.
+    private def glob_match(str : String, pattern : String) : Bool
+      s = str.chars
+      tokens = glob_tokens(pattern)
+      n = s.size
+      m = tokens.size
+      # dp[si][ti] built backwards; prev/cur rows over ti.
+      prev = Array(Bool).new(m + 1, false)
+      cur = Array(Bool).new(m + 1, false)
+      prev[m] = true
+      (m - 1).downto(0) do |ti|
+        prev[ti] = tokens[ti][:asterisk] && prev[ti + 1]
+      end
+      (n - 1).downto(0) do |si|
+        cur[m] = false
+        m.times do |ti|
+          tok = tokens[ti]
+          if tok[:asterisk]
+            cur[ti] = cur[ti + 1] || prev[ti]
+          elsif tok[:any]
+            cur[ti] = prev[ti + 1]
+          elsif !tok[:chars].nil?
+            cur[ti] = glob_class_matches?(tok[:chars].not_nil!, tok[:negated], s[si]) && prev[ti + 1]
+          else
+            cur[ti] = s[si] == tok[:char] && prev[ti + 1]
+          end
+        end
+        prev, cur = cur, prev
+      end
+      prev[0]
+    end
+
+    private def glob_tokens(pattern : String) : Array(NamedTuple(asterisk: Bool, any: Bool, char: Char?, chars: Array(Char)?, negated: Bool))
+      chars = pattern.chars
+      tokens = Array(NamedTuple(asterisk: Bool, any: Bool, char: Char?, chars: Array(Char)?, negated: Bool)).new
+      i = 0
+      while i < chars.size
+        c = chars[i]
+        case c
+        when '*'
+          tokens << {asterisk: true, any: false, char: nil, chars: nil, negated: false}
+          i += 1
+        when '?'
+          tokens << {asterisk: false, any: true, char: nil, chars: nil, negated: false}
+          i += 1
+        when '['
+          parsed = parse_glob_class(chars, i)
+          if parsed
+            members, negated, next_i = parsed
+            tokens << {asterisk: false, any: false, char: nil, chars: members, negated: negated}
+            i = next_i
+          else
+            tokens << {asterisk: false, any: false, char: '[', chars: nil, negated: false}
+            i += 1
+          end
+        else
+          tokens << {asterisk: false, any: false, char: c, chars: nil, negated: false}
+          i += 1
+        end
+      end
+      tokens
+    end
+
+    # Returns {members, negated, index_after_closing_bracket} or nil if the
+    # class is unterminated. Members keep '-' as written; range expansion
+    # happens at match time in glob_class_matches?.
+    private def parse_glob_class(chars : Array(Char), start : Int32) : {Array(Char), Bool, Int32}?
+      i = start + 1
+      negated = false
+      if i < chars.size && chars[i] == '^'
+        negated = true
+        i += 1
+      end
+      members = [] of Char
+      # A ] as the first member (after optional ^) is literal, per SQLite.
+      if i < chars.size && chars[i] == ']'
+        members << ']'
+        i += 1
+      end
+      while i < chars.size && chars[i] != ']'
+        members << chars[i]
+        i += 1
+      end
+      return nil if i >= chars.size
+      {members, negated, i + 1}
+    end
+
+    private def glob_class_matches?(members : Array(Char), negated : Bool, c : Char) : Bool
+      matched = false
+      i = 0
+      while i < members.size
+        if i + 2 < members.size && members[i + 1] == '-'
+          lo = members[i]
+          hi = members[i + 2]
+          if lo <= hi && lo <= c && c <= hi
+            matched = true
+          end
+          i += 3
+        else
+          matched = true if members[i] == c
+          i += 1
+        end
+      end
+      negated ? !matched : matched
     end
 
     private def eval_fn_call(expr : AST::FnCall, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value
