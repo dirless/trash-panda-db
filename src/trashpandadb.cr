@@ -664,7 +664,27 @@ module RaftNodeServer
     value.split(',').map(&.strip).reject(&.empty?)
   end
 
-  def self.run(argv : Array(String))
+  record Config,
+    node_id : String,
+    raft_addr : String,
+    client_addr : String,
+    peers : Array(String),
+    client_peers : Hash(String, String),
+    data_dir : String?,
+    join_addr : String? do
+    def joining? : Bool
+      !join_addr.nil?
+    end
+  end
+
+  def self.parse_config_banner : String
+    "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
+    "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
+    "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
+    "[--join HOST:PORT] [--data-dir DIR]"
+  end
+
+  def self.parse_config(argv : Array(String), resolve_dns : (String, String, Int32, Int32, Int32) -> {Array(String), Hash(String, String), String?} = ->(h : String, rh : String, rp : Int32, cp : Int32, m : Int32) { resolve_dns_peers(h, rh, rp, cp, m) }) : Config
     node_id         = env_or("NODE_ID", "")
     raft_addr       = "0.0.0.0:#{env_int("RAFT_PORT", 9001)}"
     client_addr     = "0.0.0.0:#{env_int("CLIENT_PORT", 9002)}"
@@ -679,10 +699,7 @@ module RaftNodeServer
     join_addr       = nil.as(String?)
 
     OptionParser.parse(argv) do |opts|
-      opts.banner = "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
-                    "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
-                    "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
-                    "[--join HOST:PORT] [--data-dir DIR]"
+      opts.banner = parse_config_banner
       opts.on("--node-id ID",          "Node identifier")                                    { |v| node_id    = v }
       opts.on("--raft ADDR",           "Raft RPC listen address (default 0.0.0.0:9001)")     { |v| raft_addr  = v }
       opts.on("--client ADDR",         "Client API listen address (default 0.0.0.0:9002)")   { |v| client_addr = v }
@@ -702,9 +719,7 @@ module RaftNodeServer
     # DNS peer discovery — resolve once at startup.
     if dns_host = dns_peers_host
       raft_host = raft_addr.split(":").first
-      dns_peers, dns_client_map, own_ip = resolve_dns_peers(
-        dns_host, raft_host, dns_raft_port, dns_client_port, dns_min_cluster_size
-      )
+      dns_peers, dns_client_map, own_ip = resolve_dns.call(dns_host, raft_host, dns_raft_port, dns_client_port, dns_min_cluster_size)
       peers.concat(dns_peers)
       dns_client_map.each { |k, v| client_peers[k] = v }
       # Auto-assign node_id from detected own IP if not explicitly set.
@@ -738,7 +753,19 @@ module RaftNodeServer
       exit 1
     end
 
-    joining = !join_addr.nil?
+    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr)
+  end
+
+  def self.run(argv : Array(String))
+    config = parse_config(argv)
+    node_id = config.node_id
+    raft_addr = config.raft_addr
+    client_addr = config.client_addr
+    peers = config.peers
+    client_peers = config.client_peers
+    data_dir = config.data_dir
+    join_addr = config.join_addr
+    joining = config.joining?
     STDERR.puts "[#{node_id}] raft=#{raft_addr} client=#{client_addr} peers=#{peers} " \
                 "join=#{join_addr || "none"} data=#{data_dir || "memory"}"
 

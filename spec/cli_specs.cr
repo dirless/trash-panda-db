@@ -1,0 +1,360 @@
+ENV["CRYSTAL_SPEC_CONTEXT"] = "1"
+require "./spec_helper"
+require "../src/trashpandadb"
+
+# Covers trashpandadb.cr startup validation that peer_config_spec /
+# client_api_*_spec do not: argument/env parsing (RaftNodeServer.parse_config),
+# env helpers, host:port splitting, join address announcement, bounded line
+# reading, and the replication-key env path. check_snapshot and hammer
+# subprocess coverage lives in cli_e2e_spec.cr. No Podman needed.
+
+module CliSpecsHelpers
+  CLI_ENV_KEYS = %w[
+    NODE_ID RAFT_PORT CLIENT_PORT RAFT_PEERS CLIENT_PEERS DATA_DIR
+    DNS_PEERS DNS_RAFT_PORT DNS_CLIENT_PORT DNS_MINIMUM_CLUSTER_SIZE
+    TPDB_CLIENT_TOKEN TPDB_REPLICATION_KEY
+  ]
+
+  def with_cli_env(saved : Hash(String, String?)) : Nil
+    saved.each do |k, v|
+      if v
+        ENV[k] = v
+      else
+        ENV.delete(k)
+      end
+    end
+  end
+
+  def capture_cli_env : Hash(String, String?)
+    CLI_ENV_KEYS.each_with_object(Hash(String, String?).new) do |k, h|
+      h[k] = ENV[k]?
+    end
+  end
+
+  def run_with_clean_env(argv : Array(String), env : Hash(String, String),
+                         resolver : ((String, String, Int32, Int32, Int32) -> {Array(String), Hash(String, String), String?})? = nil) : RaftNodeServer::Config
+    saved = capture_cli_env
+    CLI_ENV_KEYS.each { |k| ENV.delete(k) }
+    env.each { |k, v| ENV[k] = v }
+    begin
+      if resolver
+        RaftNodeServer.parse_config(argv, resolver)
+      else
+        RaftNodeServer.parse_config(argv)
+      end
+    ensure
+    with_cli_env(saved)
+    end
+  end
+
+  def cli_free_port : Int32
+    s = TCPServer.new("127.0.0.1", 0)
+    p = s.local_address.port
+    s.close
+    p
+  end
+end
+
+class TrashPandaDbParseConfigTest < TPDBTest
+  include CliSpecsHelpers
+
+  def test_defaults_from_env_and_flags
+    cfg = run_with_clean_env(
+      ["--peer", "n2=10.0.0.2:9001", "--peer", "n3=10.0.0.3:9001",
+       "--client-peer", "n2=10.0.0.2:9002", "--client-peer", "n3=10.0.0.3:9002"],
+      {"NODE_ID" => "n1", "RAFT_PORT" => "9101", "CLIENT_PORT" => "9102"})
+    assert_equal "n1", cfg.node_id
+    assert_equal "0.0.0.0:9101", cfg.raft_addr
+    assert_equal "0.0.0.0:9102", cfg.client_addr
+    assert_equal ["n2=10.0.0.2:9001", "n3=10.0.0.3:9001"], cfg.peers
+    assert_equal({"n2" => "10.0.0.2:9002", "n3" => "10.0.0.3:9002"}, cfg.client_peers)
+    assert_nil cfg.data_dir
+    assert_nil cfg.join_addr
+    refute cfg.joining?
+  end
+
+  def test_flags_override_env
+    cfg = run_with_clean_env(
+      ["--node-id", "n9", "--raft", "127.0.0.1:7001", "--client", "127.0.0.1:7002",
+       "--data-dir", "/tmp/tpdb-cli-data", "--join", "127.0.0.1:9002"],
+      {"NODE_ID" => "n1", "DATA_DIR" => "/tmp/from-env"})
+    assert_equal "n9", cfg.node_id
+    assert_equal "127.0.0.1:7001", cfg.raft_addr
+    assert_equal "127.0.0.1:7002", cfg.client_addr
+    assert_equal "/tmp/tpdb-cli-data", cfg.data_dir
+    assert_equal "127.0.0.1:9002", cfg.join_addr
+    assert cfg.joining?
+  end
+
+  def test_env_peer_lists_are_merged_and_validated
+    cfg = run_with_clean_env([] of String,
+      {"NODE_ID" => "n1",
+       "RAFT_PEERS" => "n2=10.0.0.2:9001, n3=10.0.0.3:9001",
+       "CLIENT_PEERS" => "n2=10.0.0.2:9002"})
+    assert_equal ["n2=10.0.0.2:9001", "n3=10.0.0.3:9001"], cfg.peers
+    assert_equal "10.0.0.2:9002", cfg.client_peers["n2"]
+  end
+
+  def test_dns_peers_inject_resolver_peers_and_auto_assign_node_id
+    seen_host = nil.as(String?)
+    seen_min = nil.as(Int32?)
+    resolver = ->(host : String, raft_host : String, rp : Int32, cp : Int32, m : Int32) {
+      seen_host = host
+      seen_min = m
+      {["10.0.0.2=10.0.0.2:#{rp}", "10.0.0.3=10.0.0.3:#{rp}"],
+       {"10.0.0.2" => "10.0.0.2:#{cp}", "10.0.0.3" => "10.0.0.3:#{cp}"},
+       "10.0.0.1".as(String?)}
+    }
+    cfg = run_with_clean_env(
+      ["--dns-peers", "db.example.com", "--dns-minimum-cluster-size", "3"],
+      {"RAFT_PORT" => "9001"}, resolver)
+    assert_equal "10.0.0.1", cfg.node_id
+    assert_equal ["10.0.0.2=10.0.0.2:9001", "10.0.0.3=10.0.0.3:9001"], cfg.peers
+    assert_equal "10.0.0.2:9002", cfg.client_peers["10.0.0.2"]
+    assert_equal "db.example.com", seen_host
+    assert_equal 3, seen_min
+  end
+
+  def test_dns_explicit_node_id_wins_over_auto_detected
+    resolver = ->(host : String, raft_host : String, rp : Int32, cp : Int32, m : Int32) {
+      empty = [] of String
+      map = Hash(String, String).new
+      {empty, map, "10.0.0.9".as(String?)}
+    }
+    cfg = run_with_clean_env(["--node-id", "mine", "--dns-peers", "db.example.com"],
+      {} of String => String, resolver)
+    assert_equal "mine", cfg.node_id
+  end
+
+  def test_unknown_flag_raises_invalid_option
+    assert_raises(OptionParser::InvalidOption) do
+      run_with_clean_env(["--bogus-flag"], {"NODE_ID" => "n1"})
+    end
+  end
+
+  def test_missing_flag_value_raises
+    assert_raises(OptionParser::MissingOption) do
+      run_with_clean_env(["--node-id"], {"NODE_ID" => "n1"})
+    end
+  end
+
+  def test_help_banner_names_every_flag
+    banner = RaftNodeServer.parse_config_banner
+    assert_includes banner, "--node-id"
+    assert_includes banner, "--peer"
+    assert_includes banner, "--client-peer"
+    assert_includes banner, "--dns-peers"
+    assert_includes banner, "--join"
+    assert_includes banner, "--data-dir"
+  end
+end
+
+class TrashPandaDbEnvHelpersTest < TPDBTest
+  include CliSpecsHelpers
+  @saved : Hash(String, String?)?
+
+  def setup
+    @saved = capture_cli_env
+    CLI_ENV_KEYS.each { |k| ENV.delete(k) }
+  end
+
+  def teardown
+    with_cli_env(@saved.not_nil!)
+  end
+
+  def test_env_int_parses_negative_and_clamps_to_fallback_only_when_bad
+    ENV["RAFT_PORT"] = "-5"
+    assert_equal(-5, RaftNodeServer.env_int("RAFT_PORT", 9001))
+    ENV["RAFT_PORT"] = "12x"
+    assert_equal 9001, RaftNodeServer.env_int("RAFT_PORT", 9001)
+  end
+
+  def test_env_list_drops_empty_entries
+    ENV["RAFT_PEERS"] = " a , ,b,, "
+    assert_equal ["a", "b"], RaftNodeServer.env_list("RAFT_PEERS")
+  end
+
+  def test_env_or_and_present_treat_empty_as_unset
+    assert_equal "fb", RaftNodeServer.env_or("NODE_ID", "fb")
+    ENV["NODE_ID"] = ""
+    assert_equal "fb", RaftNodeServer.env_or("NODE_ID", "fb")
+    assert_nil RaftNodeServer.env_present("NODE_ID")
+    ENV["NODE_ID"] = "n1"
+    assert_equal "n1", RaftNodeServer.env_present("NODE_ID")
+  end
+end
+
+class RaftNodeServerSplitHostPortTest < TPDBTest
+  def test_plain_host_port
+    assert_equal({"example.com", 9001}, RaftNodeServer.split_host_port("example.com:9001"))
+    assert_equal({"127.0.0.1", 65535}, RaftNodeServer.split_host_port("127.0.0.1:65535"))
+  end
+
+  def test_bracketed_ipv6
+    assert_equal({"::1", 9001}, RaftNodeServer.split_host_port("[::1]:9001"))
+    assert_equal({"2001:db8::1", 9002}, RaftNodeServer.split_host_port("[2001:db8::1]:9002"))
+  end
+
+  def test_rejects_malformed_addresses
+    ["", "host", "host:", ":9001", "host:0", "host:65536", "host:99999",
+     "host:abc", "host:90x1", "a:b:c", "[::1]", "[::1]x:9001", "[::1]:0",
+     "[]:9001", "host:-1"].each do |bad|
+      assert_nil RaftNodeServer.split_host_port(bad), "expected nil for #{bad.inspect}"
+    end
+  end
+
+  def test_wildcard_host_detection
+    assert RaftNodeServer.wildcard_host?("0.0.0.0")
+    assert RaftNodeServer.wildcard_host?("::")
+    assert RaftNodeServer.wildcard_host?("::0")
+    refute RaftNodeServer.wildcard_host?("127.0.0.1")
+    refute RaftNodeServer.wildcard_host?("::1")
+    refute RaftNodeServer.wildcard_host?("example.com")
+  end
+
+  def test_announce_addr_ipv6_reachable_host_is_bracketed
+    assert_equal "[2001:db8::5]:9001", RaftNodeServer.announce_addr("0.0.0.0:9001", "2001:db8::5")
+  end
+
+  def test_announce_addr_keeps_unparsable_listen_addr
+    assert_equal "garbage", RaftNodeServer.announce_addr("garbage", "10.0.0.9")
+  end
+
+  def test_substituted_join_addrs_substitutes_both_wildcards
+    raft, client = RaftNodeServer.substituted_join_addrs("0.0.0.0:9001", "[::]:9002", "10.0.0.9")
+    assert_equal "10.0.0.9:9001", raft
+    assert_equal "10.0.0.9:9002", client
+  end
+end
+
+class RaftNodeServerReadBoundedLineTest < TPDBTest
+  private def io_with(text : String) : IO::Memory
+    IO::Memory.new(text)
+  end
+
+  def test_reads_normal_line_and_strips_cr
+    assert_equal "hello", RaftNodeServer.read_bounded_line(io_with("hello\n"), 1024)
+    assert_equal "hello", RaftNodeServer.read_bounded_line(io_with("hello\r\n"), 1024)
+  end
+
+  def test_line_at_exact_limit_is_accepted
+    assert_equal "x" * 16, RaftNodeServer.read_bounded_line(io_with(("x" * 16) + "\n"), 16)
+  end
+
+  def test_line_over_limit_with_newline_returns_nil_so_caller_drops_connection
+    assert_nil RaftNodeServer.read_bounded_line(io_with(("x" * 17) + "\n"), 16)
+  end
+
+  def test_line_over_limit_without_newline_raises_line_too_long
+    assert_raises_matching(RaftNodeServer::LineTooLong, /16 byte limit/) do
+      RaftNodeServer.read_bounded_line(io_with("x" * 17), 16)
+    end
+  end
+
+  def test_eof_without_newline_returns_partial_line
+    assert_equal "partial", RaftNodeServer.read_bounded_line(io_with("partial"), 1024)
+  end
+
+  def test_empty_input_returns_nil
+    assert_nil RaftNodeServer.read_bounded_line(io_with(""), 1024)
+  end
+
+  def test_empty_line_returns_empty_string
+    assert_equal "", RaftNodeServer.read_bounded_line(io_with("\n"), 1024)
+  end
+end
+
+class RaftNodeServerValidateJoinParamsTest < TPDBTest
+  def test_accepts_valid_params
+    RaftNodeServer.validate_join_params("n2", "10.0.0.2:9001", "10.0.0.2:9002")
+    RaftNodeServer.validate_join_params("node-1.example_2", "h:9001", "h:9002")
+  end
+
+  def test_rejects_bad_node_ids
+    ["", "-leading", ".leading", "has space", "semi;colon", "a" * 129].each do |bad|
+      assert_raises_matching(ArgumentError, /node_id/) do
+        RaftNodeServer.validate_join_params(bad, "10.0.0.2:9001", "10.0.0.2:9002")
+      end
+    end
+  end
+
+  def test_rejects_bad_raft_and_client_addrs
+    assert_raises_matching(ArgumentError, /raft_addr/) do
+      RaftNodeServer.validate_join_params("n2", "not-an-addr", "10.0.0.2:9002")
+    end
+    assert_raises_matching(ArgumentError, /client_addr/) do
+      RaftNodeServer.validate_join_params("n2", "10.0.0.2:9001", "10.0.0.2:99999")
+    end
+    assert_raises_matching(ArgumentError, /wildcard/) do
+      RaftNodeServer.validate_join_params("n2", "0.0.0.0:9001", "10.0.0.2:9002")
+    end
+  end
+end
+
+class RaftNodeServerValueToJsonEdgeTest < TPDBTest
+  def test_bool_and_empty_blob_and_unicode
+    assert_equal true, RaftNodeServer.value_to_json(true.as(TrashPandaDB::SQL::Value)).as_bool
+    assert_equal false, RaftNodeServer.value_to_json(false.as(TrashPandaDB::SQL::Value)).as_bool
+    assert_equal "", RaftNodeServer.value_to_json(Bytes.empty.as(TrashPandaDB::SQL::Value)).as_s
+    assert_equal "héllo", RaftNodeServer.value_to_json("héllo".as(TrashPandaDB::SQL::Value)).as_s
+  end
+
+  def test_blob_hex_is_lowercase_and_round_trips
+    blob = Bytes[0x00_u8, 0xFF_u8, 0x10_u8]
+    hex = RaftNodeServer.value_to_json(blob.as(TrashPandaDB::SQL::Value)).as_s
+    assert_equal "00ff10", hex
+    assert_equal blob, hex.hexbytes
+  end
+
+  def test_negative_int_and_zero_float
+    assert_equal(-42_i64, RaftNodeServer.value_to_json((-42_i64).as(TrashPandaDB::SQL::Value)).as_i64)
+    assert_in_delta 0.0, RaftNodeServer.value_to_json(0.0.as(TrashPandaDB::SQL::Value)).as_f, 0.0001
+  end
+end
+
+class ReplicationKeyEnvTest < TPDBTest
+  include CliSpecsHelpers
+
+  def test_valid_hex_key_builds_cipher_via_from_hex
+    cipher = TrashPandaDB::Replication::Cipher.from_hex("ab" * 32)
+    refute_nil cipher
+    assert_equal TrashPandaDB::Replication::Cipher::SALT_SIZE, cipher.salt.size
+  end
+
+  def test_from_hex_rejects_non_hex_64_char_key
+    assert_raises(ArgumentError) { TrashPandaDB::Replication::Cipher.from_hex("zz" * 32) }
+  end
+
+  def test_raft_node_constructor_rejects_bad_replication_key_env
+    saved = ENV["TPDB_REPLICATION_KEY"]?
+    ENV["TPDB_REPLICATION_KEY"] = "short"
+    begin
+      assert_raises(ArgumentError) do
+        TrashPandaDB::Replication::RaftNode.new(node_id: "n1", listen_addr: "127.0.0.1:#{cli_free_port}", peers: [] of String)
+      end
+    ensure
+      if saved
+        ENV["TPDB_REPLICATION_KEY"] = saved
+      else
+        ENV.delete("TPDB_REPLICATION_KEY")
+      end
+    end
+  end
+
+  def test_raft_node_constructor_accepts_valid_replication_key_env
+    saved = ENV["TPDB_REPLICATION_KEY"]?
+    ENV["TPDB_REPLICATION_KEY"] = "cd" * 32
+    node = nil.as(TrashPandaDB::Replication::RaftNode?)
+    begin
+      node = TrashPandaDB::Replication::RaftNode.new(node_id: "n1", listen_addr: "127.0.0.1:#{cli_free_port}", peers: [] of String)
+      refute_nil node
+    ensure
+      node.try(&.stop)
+      if saved
+        ENV["TPDB_REPLICATION_KEY"] = saved
+      else
+        ENV.delete("TPDB_REPLICATION_KEY")
+      end
+    end
+  end
+end
