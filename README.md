@@ -516,6 +516,7 @@ crystal build src/trashpandadb.cr -o bin/trashpandadb --release
 ```bash
 crystal run spec/minitest_entry.cr --no-color         # full Minitest suite
 crystal run spec/db_spec.cr --no-color                # crystal-db conformance (stdlib Spec)
+crystal run spec/sql_completeness_spec.cr --no-color  # SQL engine only
 crystal run spec/persistence_spec.cr --no-color       # storage / WAL
 crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
 ```
