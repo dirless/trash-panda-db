@@ -439,11 +439,12 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       first_cont = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
       assert first_cont > 1_u32
       cont = pager.read_page(first_cont)
-      LE.encode(first_cont, cont[0, 4])
+      assert_equal TrashPandaDB::Storage::BTREE_PAGE_CATALOG_CONT, cont[0]
+      LE.encode(first_cont, cont[1, 4])
       pager.write_page(first_cont, cont)
       pager.commit
 
-      assert_raises_matching(DB::Error, /continuation page cycle/) do
+      assert_raises_matching(DB::Error, /corrupt catalog: continuation page cycle/) do
         TrashPandaDB::Storage::Catalog.load(pager)
       end
     end
@@ -457,14 +458,142 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
 
       first_cont = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
       cont = pager.read_page(first_cont)
-      LE.encode(first_cont, cont[0, 4])
+      LE.encode(first_cont, cont[1, 4])
       pager.write_page(first_cont, cont)
       pager.commit
 
       table, root = make_table(pager, "only", 2)
-      assert_raises_matching(DB::Error, /continuation page cycle/) do
+      assert_raises_matching(DB::Error, /corrupt catalog: continuation page cycle/) do
         TrashPandaDB::Storage::Catalog.save(pager, {"only" => table},
           {"only" => TrashPandaDB::Storage::BTree.new(pager, root)})
+      end
+    end
+  end
+
+  def test_load_raises_when_continuation_page_has_wrong_type
+    with_pager do |pager|
+      tables, btrees, _roots = many_tables(pager, 120)
+      TrashPandaDB::Storage::Catalog.save(pager, tables, btrees)
+      pager.commit
+
+      first_cont = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
+      cont = pager.read_page(first_cont)
+      cont[0] = TrashPandaDB::Storage::BTREE_PAGE_LEAF
+      pager.write_page(first_cont, cont)
+      pager.commit
+
+      assert_raises_matching(DB::Error, /corrupt catalog: continuation page #{first_cont} has type byte/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
+      end
+    end
+  end
+
+  def test_save_raises_when_continuation_page_has_wrong_type
+    with_pager do |pager|
+      tables, btrees, _roots = many_tables(pager, 120)
+      TrashPandaDB::Storage::Catalog.save(pager, tables, btrees)
+      pager.commit
+
+      first_cont = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
+      cont = pager.read_page(first_cont)
+      cont[0] = TrashPandaDB::Storage::BTREE_PAGE_FREE
+      pager.write_page(first_cont, cont)
+      pager.commit
+
+      table, root = make_table(pager, "only", 2)
+      assert_raises_matching(DB::Error, /corrupt catalog: continuation page #{first_cont} has type byte/) do
+        TrashPandaDB::Storage::Catalog.save(pager, {"only" => table},
+          {"only" => TrashPandaDB::Storage::BTree.new(pager, root)})
+      end
+    end
+  end
+
+  def test_load_raises_when_continuation_next_page_is_beyond_eof
+    with_pager do |pager|
+      tables, btrees, _roots = many_tables(pager, 120)
+      TrashPandaDB::Storage::Catalog.save(pager, tables, btrees)
+      pager.commit
+
+      first_cont = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
+      cont = pager.read_page(first_cont)
+      LE.encode(999_999_u32, cont[1, 4])
+      pager.write_page(first_cont, cont)
+      pager.commit
+
+      assert_raises_matching(DB::Error, /corrupt catalog: continuation page #{first_cont} points to page 999999 beyond end of file/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
+      end
+    end
+  end
+
+  def test_load_accepts_legacy_untyped_continuation_pages
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      tables, btrees, _roots = many_tables(pager, 120)
+      TrashPandaDB::Storage::Catalog.save(pager, tables, btrees)
+      pager.commit
+
+      # Rewrite every continuation page in the untyped legacy layout:
+      # [0..3] next_page, content from [4..].  The typed layout carries one
+      # byte less content per page, so a real legacy file (which split the
+      # same content with 4-byte headers) needs re-splitting, not a byte-for-
+      # byte copy: concatenating the legacy pages must reproduce the
+      # original content byte order.  Rebuild that content, then re-split it
+      # across the same pages with the legacy 4-byte header.
+      chain = [] of UInt32
+      page_no = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
+      while page_no != 0
+        chain << page_no
+        page_no = LE.decode(UInt32, pager.read_page(page_no)[1, 4])
+      end
+      content = IO::Memory.new
+      chain.each do |pg|
+        cont = pager.read_page(pg)
+        content.write(cont[5, cont.size - 5])
+      end
+      content_bytes = content.to_slice
+      cont_cap = TrashPandaDB::Storage::PAGE_SIZE.to_i - 4
+      chain.each_with_index do |pg, i|
+        legacy = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
+        chunk = content_bytes[i * cont_cap, Math.min(cont_cap, content_bytes.size - i * cont_cap)]
+        chunk.copy_to(legacy[4, chunk.size])
+        next_page = i + 1 < chain.size ? chain[i + 1] : 0_u32
+        LE.encode(next_page, legacy[0, 4])
+        pager.write_page(pg, legacy)
+      end
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      # Simulate a pre-#44 file: stamp the header with the old version, so
+      # load reads the untyped [0..3] next_page layout.
+      buf = Bytes.new(4)
+      LE.encode(TrashPandaDB::Storage::DB_VERSION_INDEXKEY, buf)
+      File.open(path, "r+b") do |f|
+        f.seek(TrashPandaDB::Storage::DB_VER_OFFSET.to_i64)
+        f.write(buf)
+      end
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = TrashPandaDB::Storage::Catalog.load(pager2)
+      assert_equal 120, result[:tables].size
+      pager2.close
+    end
+  end
+
+  def test_load_raises_corrupt_catalog_on_truncated_entry
+    with_pager do |pager|
+      page = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
+      page[0] = TrashPandaDB::Storage::BTREE_PAGE_CATALOG
+      LE.encode(1_u16, page[1, 2])
+      LE.encode(0_u32, page[3, 4])
+      LE.encode(0_u16, page[7, 2])
+      page[16] = 200_u8 # table name length claims 200 bytes, rest is inside page but cols run off
+      pager.write_page(1_u32, page)
+      pager.commit
+
+      assert_raises_matching(DB::Error, /corrupt catalog/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
       end
     end
   end
@@ -479,10 +608,12 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       pager.write_page(1_u32, page)
       pager.commit
 
-      # Zero-filled content decodes a first entry with empty name/cols after
-      # exhausting the page, so malformed counts surface as IndexError
-      # (pk_idx past the decoded cols) rather than a clean EOF.
-      assert_raises(IndexError) { TrashPandaDB::Storage::Catalog.load(pager) }
+      # Zero-filled content decodes a first entry with empty name/cols, then
+      # runs off the end (EOF or pk_idx past the decoded cols); decode
+      # failures surface as a contextual corrupt-catalog DB::Error.
+      assert_raises_matching(DB::Error, /corrupt catalog/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
+      end
     end
   end
 

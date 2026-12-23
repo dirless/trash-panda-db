@@ -32,8 +32,62 @@ module TrashPandaDB::Storage
   #          0/absent means legacy v3 layout. Old catalogs load unchanged;
   #          new saves always write the extended form and set the flag.
   #   [16..] packed table entries, then packed index entries
+  #
+  # Continuation pages (pages after the first, linked by next_catalog_page):
+  #   [0]    type           : UInt8 = BTREE_PAGE_CATALOG_CONT (header DB_VERSION_CATALOG_CONT+)
+  #   [1-4]  next_page      : UInt32 LE (0 = none)
+  #   [5..]  content
+  # Files stamped before DB_VERSION_CATALOG_CONT have no type byte: their
+  # first 4 bytes are next_page and content follows at [4..].  Load picks the
+  # layout from the stamped header version; within the typed layout a
+  # continuation page pointing at a page without the type byte is corrupt
+  # (the chain was aimed at a btree or free page).
   module Catalog
     LE = IO::ByteFormat::LittleEndian
+    CONT_HDR_SIZE = 5
+
+    private def self.corrupt(msg : String) : DB::Error
+      DB::Error.new("corrupt catalog: #{msg}")
+    end
+
+    private def self.wrap_decode(&)
+      yield
+    rescue ex : DB::Error
+      raise ex
+    rescue ex : Exception
+      raise corrupt("failed to decode entry (#{ex.class}: #{ex.message})")
+    end
+
+    private def self.read_byte!(io : IO::Memory) : UInt8
+      io.read_byte || raise corrupt("unexpected end of catalog content while decoding entry")
+    end
+
+    private def self.read_fully!(io : IO::Memory, buf : Bytes) : Nil
+      io.read_fully(buf)
+    rescue IO::EOFError
+      raise corrupt("unexpected end of catalog content while decoding entry")
+    end
+
+    # Read a continuation page header: {next_page, content_offset}.
+    # Typed files (stamped_version >= DB_VERSION_CATALOG_CONT) must carry
+    # BTREE_PAGE_CATALOG_CONT at [0] with next_page at [1..4]; legacy files
+    # keep the untyped [0..3] next_page layout.  A typed page whose marker
+    # is missing, or whose next_page is outside the file, is corrupt: the
+    # chain was aimed at a btree/free page or past the end.
+    private def self.decode_cont_header(page : Bytes, page_no : UInt32, pager : Pager) : Tuple(UInt32, Int32)
+      if pager.stamped_version >= DB_VERSION_CATALOG_CONT
+        unless page[0] == BTREE_PAGE_CATALOG_CONT
+          raise corrupt("continuation page #{page_no} has type byte #{page[0]}, expected #{BTREE_PAGE_CATALOG_CONT} (catalog continuation)")
+        end
+        next_page = LE.decode(UInt32, page[1, 4])
+        if next_page != 0 && next_page > pager.page_count
+          raise corrupt("continuation page #{page_no} points to page #{next_page} beyond end of file (#{pager.page_count} pages)")
+        end
+        {next_page, CONT_HDR_SIZE}
+      else
+        {LE.decode(UInt32, page[0, 4]), 4}
+      end
+    end
 
     # Helper: decode a value of type T from an IO
     def self.decode_io(type : T.class, io : IO) : T forall T
@@ -56,7 +110,7 @@ module TrashPandaDB::Storage
             seen << np
             old_overflow << np
             cont = pager.read_page(np)
-            np = LE.decode(UInt32, cont[0, 4])
+            np = decode_cont_header(cont, np, pager)[0]
           end
         end
       end
@@ -71,9 +125,10 @@ module TrashPandaDB::Storage
       content_bytes = content.to_slice
 
       # Page 1: 16-byte header + up to (PAGE_SIZE-16) bytes of content.
-      # Continuation pages: 4-byte next_page + up to (PAGE_SIZE-4) bytes of content.
+      # Continuation pages: 1-byte type + 4-byte next_page + up to
+      # (PAGE_SIZE-5) bytes of content.
       page1_cap = PAGE_SIZE.to_i - 16
-      cont_cap  = PAGE_SIZE.to_i - 4
+      cont_cap  = PAGE_SIZE.to_i - CONT_HDR_SIZE
 
       # Split into chunks.
       chunks = [] of Bytes
@@ -129,6 +184,7 @@ module TrashPandaDB::Storage
       # Write continuation pages.
       cont_page_nos.each_with_index do |pg_no, i|
         ioc = IO::Memory.new(PAGE_SIZE.to_i)
+        ioc.write_byte(BTREE_PAGE_CATALOG_CONT)
         next_no = i + 1 < cont_page_nos.size ? cont_page_nos[i + 1] : 0_u32
         LE.encode(next_no, ioc)
         ioc.write(chunks[i + 1])
@@ -160,24 +216,27 @@ module TrashPandaDB::Storage
       content.write(page[16, page.size - 16])
       seen_pages = Set(UInt32).new
       while next_np != 0
-        raise DB::Error.new("corrupt catalog: continuation page cycle at page #{next_np}") if seen_pages.includes?(next_np)
+        raise corrupt("continuation page cycle at page #{next_np}") if seen_pages.includes?(next_np)
         seen_pages << next_np
         cont = pager.read_page(next_np)
-        next_np = LE.decode(UInt32, cont[0, 4])
-        content.write(cont[4, cont.size - 4])
+        cont_next, cont_off = decode_cont_header(cont, next_np, pager)
+        content.write(cont[cont_off, cont.size - cont_off])
+        next_np = cont_next
       end
       content.rewind
 
       extended = page[15] == 1_u8
       has_counts = page[14] == 1_u8
-      table_count.times do
-        name, schema, next_rowid, root_page, est_rows = decode_entry(content, extended, has_counts)
-        tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page, est_rows: est_rows}
-      end
+      wrap_decode do
+        table_count.times do
+          name, schema, next_rowid, root_page, est_rows = decode_entry(content, extended, has_counts)
+          tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page, est_rows: est_rows}
+        end
 
-      index_count.times do
-        meta = decode_index_entry(content)
-        indexes[meta.name] = meta
+        index_count.times do
+          meta = decode_index_entry(content)
+          indexes[meta.name] = meta
+        end
       end
 
       {tables: tables, indexes: indexes}
@@ -229,23 +288,23 @@ module TrashPandaDB::Storage
     end
 
     private def self.read_ext_str(io : IO::Memory) : String?
-      if io.read_byte.not_nil! != 0_u8
+      if read_byte!(io) != 0_u8
         len = decode_io(UInt16, io).to_i
-        buf = Bytes.new(len); io.read_fully(buf); String.new(buf)
+        buf = Bytes.new(len); read_fully!(io, buf); String.new(buf)
       else
         nil
       end
     end
 
     private def self.decode_entry(io : IO::Memory, extended : Bool = false, has_counts : Bool = false) : Tuple(String, SQL::TableSchema, Int64, UInt32, Int64?)
-      name_len = io.read_byte.not_nil!.to_i
-      name_buf = Bytes.new(name_len); io.read_fully(name_buf)
+      name_len = read_byte!(io).to_i
+      name_buf = Bytes.new(name_len); read_fully!(io, name_buf)
       name = String.new(name_buf)
 
       root_page = decode_io(UInt32, io)
       col_count = decode_io(UInt16, io).to_i
       pk_idx_raw = decode_io(Int16, io).to_i
-      io.read_byte.not_nil!
+      read_byte!(io)
       next_rowid = decode_io(Int64, io)
       est_rows : Int64? = nil
       if has_counts
@@ -255,19 +314,19 @@ module TrashPandaDB::Storage
 
       cols = Array(SQL::ColSchema).new(col_count)
       col_count.times do
-        cn_len = io.read_byte.not_nil!.to_i
-        cn_buf = Bytes.new(cn_len); io.read_fully(cn_buf)
+        cn_len = read_byte!(io).to_i
+        cn_buf = Bytes.new(cn_len); read_fully!(io, cn_buf)
         col_name = String.new(cn_buf)
 
-        ct_len = io.read_byte.not_nil!.to_i
-        ct_buf = Bytes.new(ct_len); io.read_fully(ct_buf)
+        ct_len = read_byte!(io).to_i
+        ct_buf = Bytes.new(ct_len); read_fully!(io, ct_buf)
         col_type = String.new(ct_buf)
 
-        not_null = io.read_byte.not_nil! != 0_u8
-        has_default = io.read_byte.not_nil! != 0_u8
+        not_null = read_byte!(io) != 0_u8
+        has_default = read_byte!(io) != 0_u8
         default_sql = if has_default
           dl = decode_io(UInt16, io).to_i
-          db2 = Bytes.new(dl); io.read_fully(db2); String.new(db2)
+          db2 = Bytes.new(dl); read_fully!(io, db2); String.new(db2)
         else
           nil
         end
@@ -275,13 +334,16 @@ module TrashPandaDB::Storage
           check_sql = read_ext_str(io)
           ref_table = read_ext_str(io)
           ref_column = read_ext_str(io)
-          autoincrement = io.read_byte.not_nil! != 0_u8
+          autoincrement = read_byte!(io) != 0_u8
           cols << SQL::ColSchema.new(col_name, col_type, not_null, default_sql, check_sql, ref_table, ref_column, autoincrement)
         else
           cols << SQL::ColSchema.new(col_name, col_type, not_null, default_sql)
         end
       end
 
+      if pk_idx_raw >= cols.size
+        raise corrupt("table #{name.inspect} has pk_idx #{pk_idx_raw} with only #{cols.size} column(s)")
+      end
       pk_col_names = pk_idx_raw >= 0 ? [cols[pk_idx_raw].name] : [] of String
       schema = SQL::TableSchema.new(name, cols, pk_col_names)
       {name, schema, next_rowid, root_page, est_rows}
@@ -301,15 +363,15 @@ module TrashPandaDB::Storage
 
     private def self.decode_index_entry(io : IO::Memory) : IndexMeta
       read_str = ->(i : IO::Memory) {
-        len = i.read_byte.not_nil!.to_i
-        buf = Bytes.new(len); i.read_fully(buf); String.new(buf)
+        len = read_byte!(i).to_i
+        buf = Bytes.new(len); read_fully!(i, buf); String.new(buf)
       }
       name  = read_str.call(io)
       table = read_str.call(io)
-      col_count = io.read_byte.not_nil!.to_i
+      col_count = read_byte!(io).to_i
       cols = Array(String).new(col_count) { read_str.call(io) }
       root_page = decode_io(UInt32, io)
-      unique = io.read_byte.not_nil! != 0_u8
+      unique = read_byte!(io) != 0_u8
       IndexMeta.new(name, table, cols, root_page, unique)
     end
   end

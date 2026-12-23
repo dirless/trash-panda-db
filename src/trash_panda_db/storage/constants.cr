@@ -7,7 +7,7 @@ module TrashPandaDB::Storage
   PAGE_CACHE_MAX_PAGES = 1024_u32
   DB_MAGIC             = "TPANDADB"
   WAL_MAGIC    = "TPANDAWL"
-  DB_VERSION   = 6_u32
+  DB_VERSION   = 7_u32
 
   # DB file header layout (64 bytes total):
   #   0..7   magic (8 bytes)
@@ -86,6 +86,7 @@ module TrashPandaDB::Storage
   BTREE_PAGE_LEAF      = 0x02_u8
   BTREE_PAGE_OVERFLOW  = 0x03_u8
   BTREE_PAGE_CATALOG   = 0x04_u8
+  BTREE_PAGE_CATALOG_CONT = 0x05_u8
 
   # ── Format versions ──────────────────────────────────────────────────────────
   # A header stamped DB_VERSION_BTREE is *not* a different payload: it is the
@@ -99,6 +100,7 @@ module TrashPandaDB::Storage
   DB_VERSION_WAL_CRC  = 4_u32   # same pages as v3; WAL frames gain a CRC32
   DB_VERSION_KEY_ORDER = 5_u32  # rowid/index keys flip sign bit (order-preserving)
   DB_VERSION_INDEXKEY  = 6_u32   # tagged index keys (NULL/numeric/text/blob storage classes)
+  DB_VERSION_CATALOG_CONT = 7_u32 # catalog continuation pages carry a type byte (issue #44)
 
   # ── B+ tree page header sizes ────────────────────────────────────────────────
   LEAF_HEADER_SIZE     = 16_u32
