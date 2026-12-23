@@ -151,6 +151,131 @@ class TransactionsSavepointsTest < TPDBTest
   end
 end
 
+class TransactionsSavepointNamesTest < TPDBTest
+  private def values(db)
+    result = [] of String
+    db.query("SELECT v FROM t ORDER BY id") do |rs|
+      rs.each { result << rs.read(String) }
+    end
+    result
+  end
+
+  def test_release_outer_savepoint_removes_inner_and_keeps_outer_tx
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES ('A')"
+        conn.exec "SAVEPOINT sp1"
+        conn.exec "INSERT INTO t (v) VALUES ('B')"
+        conn.exec "SAVEPOINT sp2"
+        conn.exec "INSERT INTO t (v) VALUES ('C')"
+        conn.exec "RELEASE SAVEPOINT sp1"
+        assert_equal %w[A B C], values(conn)
+        assert_raises DB::Error do
+          conn.exec "ROLLBACK TO sp2"
+        end
+        assert_raises DB::Error do
+          conn.exec "ROLLBACK TO sp1"
+        end
+      end
+      assert_equal %w[A B C], values(db)
+    end
+  end
+
+  def test_rollback_to_middle_savepoint_then_continue
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES ('A')"
+        conn.exec "SAVEPOINT sp1"
+        conn.exec "INSERT INTO t (v) VALUES ('B')"
+        conn.exec "SAVEPOINT sp2"
+        conn.exec "INSERT INTO t (v) VALUES ('C')"
+        conn.exec "ROLLBACK TO sp1"
+        assert_equal %w[A], values(conn)
+        conn.exec "INSERT INTO t (v) VALUES ('D')"
+        assert_equal %w[A D], values(conn)
+        assert_raises DB::Error do
+          conn.exec "ROLLBACK TO sp2"
+        end
+        conn.exec "ROLLBACK TO sp1"
+        assert_equal %w[A], values(conn)
+        conn.exec "RELEASE SAVEPOINT sp1"
+      end
+      assert_equal %w[A], values(db)
+    end
+  end
+
+  def test_unknown_savepoint_names_raise_for_release_and_rollback_to
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "SAVEPOINT sp1"
+        assert_raises DB::Error do
+          conn.exec "RELEASE SAVEPOINT nope"
+        end
+        assert_raises DB::Error do
+          conn.exec "ROLLBACK TO nope"
+        end
+        conn.exec "RELEASE SAVEPOINT sp1"
+      end
+    end
+  end
+
+  def test_duplicate_savepoint_names_shadow_older_frame
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES ('A')"
+        conn.exec "SAVEPOINT sp"
+        conn.exec "INSERT INTO t (v) VALUES ('B')"
+        conn.exec "SAVEPOINT sp"
+        conn.exec "INSERT INTO t (v) VALUES ('C')"
+        conn.exec "ROLLBACK TO sp"
+        assert_equal %w[A B], values(conn)
+        conn.exec "RELEASE SAVEPOINT sp"
+        assert_equal %w[A B], values(conn)
+        conn.exec "ROLLBACK TO sp"
+        assert_equal %w[A], values(conn)
+        conn.exec "RELEASE SAVEPOINT sp"
+      end
+      assert_equal %w[A], values(db)
+    end
+  end
+
+  def test_rollback_after_release_of_same_name_raises
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "SAVEPOINT sp1"
+        conn.exec "RELEASE SAVEPOINT sp1"
+        assert_raises DB::Error do
+          conn.exec "ROLLBACK TO sp1"
+        end
+      end
+    end
+  end
+
+  def test_savepoint_without_begin_releases_without_committing_outer_tx
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES ('base')"
+      db.exec "SAVEPOINT sp1"
+      db.exec "INSERT INTO t (v) VALUES ('B')"
+      db.exec "SAVEPOINT sp2"
+      db.exec "INSERT INTO t (v) VALUES ('C')"
+      db.exec "ROLLBACK TO sp1"
+      assert_equal %w[base], values(db)
+      db.exec "RELEASE SAVEPOINT sp1"
+    end
+  end
+end
+
 class TransactionsPersistenceTest < TPDBTest
   def test_committed_transaction_data_survives_reopen
     cleanup_tx

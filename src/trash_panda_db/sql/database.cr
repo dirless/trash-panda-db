@@ -163,7 +163,8 @@ module TrashPandaDB::SQL
     getter last_insert_rowid : Int64
     getter indexes : Hash(String, Storage::IndexMeta)
     getter col_indexes : Hash(String, Array(String))
-    def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes); end
+    getter savepoint_name : String?
+    def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil); end
   end
 
   class ParamBinder
@@ -308,16 +309,12 @@ module TrashPandaDB::SQL
 
     def commit_transaction : Nil
       @mutex.synchronize do
-        @tx_stack.pop?
-        if @tx_stack.empty?
-          @committed_tables = nil
-          @raw_tx_fiber = nil
-        end
-        @tx_depth -= 1
-        if @tx_depth == 0
-          save_catalog
-          @pager.commit unless in_transaction?
-        end
+        @tx_stack.clear
+        @committed_tables = nil
+        @raw_tx_fiber = nil
+        @tx_depth = 0
+        save_catalog
+        @pager.commit unless in_transaction?
       end
     end
 
@@ -381,27 +378,25 @@ module TrashPandaDB::SQL
 
     def rollback_transaction : Nil
       @mutex.synchronize do
-        if snap = @tx_stack.pop?
+        if snap = @tx_stack.first?
           @tables = snap.tables
           @last_insert_rowid = snap.last_insert_rowid
           @indexes = snap.indexes
           @col_indexes = snap.col_indexes
         end
-        if @tx_stack.empty?
-          @committed_tables = nil
-          @raw_tx_fiber = nil
-        end
-        @tx_depth -= 1
-        if @tx_depth == 0
-          @pager.rollback
-          load_catalog
-        end
+        @tx_stack.clear
+        @committed_tables = nil
+        @raw_tx_fiber = nil
+        @tx_depth = 0
+        @pager.rollback
+        load_catalog
       end
     end
 
     def create_savepoint(name : String) : Nil
       @mutex.synchronize do
-        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup))
+        @committed_tables = deep_copy_tables if @tx_stack.empty?
+        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name)
         @tx_depth += 1
         @pager.wal.push_savepoint(name)
       end
@@ -409,21 +404,31 @@ module TrashPandaDB::SQL
 
     def release_savepoint(name : String) : Nil
       @mutex.synchronize do
-        @tx_stack.pop?
-        @tx_depth -= 1
+        idx = @tx_stack.rindex { |snap| snap.savepoint_name == name }
+        raise DB::Error.new("no such savepoint: #{name}") unless idx
+        removed = @tx_stack.size - idx
+        @tx_stack = @tx_stack[0...idx]
+        @tx_depth -= removed
+        if @tx_stack.empty?
+          @committed_tables = nil
+          @raw_tx_fiber = nil
+        end
         @pager.wal.release_savepoint(name)
       end
     end
 
     def rollback_to_savepoint(name : String) : Nil
       @mutex.synchronize do
-        if snap = @tx_stack.pop?
-          @tables = snap.tables.transform_values(&.deep_copy)
-          @last_insert_rowid = snap.last_insert_rowid
-          @indexes = snap.indexes.dup
-          @col_indexes = snap.col_indexes.transform_values(&.dup)
-        end
-        @tx_depth -= 1
+        idx = @tx_stack.rindex { |snap| snap.savepoint_name == name }
+        raise DB::Error.new("no such savepoint: #{name}") unless idx
+        snap = @tx_stack[idx]
+        removed = @tx_stack.size - 1 - idx
+        @tx_stack = @tx_stack[0..idx]
+        @tx_depth -= removed
+        @tables = snap.tables.transform_values(&.deep_copy)
+        @last_insert_rowid = snap.last_insert_rowid
+        @indexes = snap.indexes.dup
+        @col_indexes = snap.col_indexes.transform_values(&.dup)
         @pager.wal.pop_savepoint(name)
         load_catalog if @tx_depth == 0
       end

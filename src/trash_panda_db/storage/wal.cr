@@ -87,12 +87,14 @@ module TrashPandaDB::Storage
       idx = @savepoints.rindex { |n, _| n == name }
       return unless idx
       _, snap = @savepoints[idx]
-      @dirty = snap
-      @savepoints = @savepoints[0...idx]
+      @dirty = snap.transform_values(&.dup)
+      @savepoints = @savepoints[0..idx]
     end
 
     def release_savepoint(name : String) : Nil
-      @savepoints.reject! { |n, _| n == name }
+      idx = @savepoints.rindex { |n, _| n == name }
+      return unless idx
+      @savepoints = @savepoints[0...idx]
     end
 
     # Apply all committed frames to the main DB file and truncate the WAL.
