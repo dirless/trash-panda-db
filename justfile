@@ -24,7 +24,6 @@ lint:
 build-dev:
     mkdir -p bin
     crystal build {{src}} -o {{bin}} --no-debug
-    strip --strip-all {{bin}}
 
 # Optimised release build
 build:
