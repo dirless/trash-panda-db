@@ -378,6 +378,17 @@ module TrashPandaDB::SQL
       Storage::Catalog.save(@pager, @tables, @btrees, @indexes)
     end
 
+    # Catalog length prefixes for names (table, column, index) and column
+    # types are single bytes, so anything over 255 bytes cannot be persisted.
+    # Reject such names at DDL time with a clear error instead of letting
+    # the catalog encoder overflow later at save time.
+    private def validate_name_length!(value : String, kind : String) : Nil
+      size = value.bytesize
+      if size > 255
+        raise DB::Error.new("#{kind} too long (#{size} bytes, maximum is 255 bytes)")
+      end
+    end
+
     private def tx_depth : Int32
       @tx_stack.size
     end
@@ -694,6 +705,20 @@ module TrashPandaDB::SQL
         return ExecResult.new(0_i64, 0_i64) if stmt.if_not_exists
         raise DB::Error.new("table #{name} already exists")
       end
+
+      validate_name_length!(name, "table name")
+      stmt.col_defs.each do |c|
+        unless c.pk || !c.unique
+          validate_name_length!("_uq_#{name}_#{c.name}", "index name")
+        end
+        validate_name_length!(c.name, "column name")
+        validate_name_length!(c.type_str, "column type")
+        if ref = c.references
+          validate_name_length!(ref[0], "referenced table name")
+          ref[1].try { |rc| validate_name_length!(rc, "referenced column name") }
+        end
+      end
+      stmt.table_pk.each { |cn| validate_name_length!(cn, "column name") }
 
       stmt.col_defs.each do |c|
         if c.autoincrement && !(c.pk && c.type_str.upcase.includes?("INT"))
@@ -1038,6 +1063,9 @@ module TrashPandaDB::SQL
     end
 
     private def exec_create_index(stmt : AST::CreateIndex) : ExecResult
+      validate_name_length!(stmt.name, "index name")
+      validate_name_length!(stmt.tbl, "table name")
+      stmt.cols.each { |cn| validate_name_length!(cn, "column name") }
       if @indexes.has_key?(stmt.name)
         return ExecResult.new(0_i64, 0_i64) if stmt.if_not_exists
         raise DB::Error.new("index #{stmt.name} already exists")
@@ -1110,6 +1138,12 @@ module TrashPandaDB::SQL
       case cmd = stmt.cmd
       when AST::AlterAddColumn
         col_def = cmd.col_def
+        validate_name_length!(col_def.name, "column name")
+        validate_name_length!(col_def.type_str, "column type")
+        if ref = col_def.references
+          validate_name_length!(ref[0], "referenced table name")
+          ref[1].try { |rc| validate_name_length!(rc, "referenced column name") }
+        end
         raise DB::Error.new("column #{col_def.name} already exists") if schema.cols.any? { |c| c.name == col_def.name }
         raise DB::Error.new("PRIMARY KEY not allowed in ADD COLUMN") if col_def.pk
         raise DB::Error.new("AUTOINCREMENT not allowed in ADD COLUMN") if col_def.autoincrement
@@ -1185,6 +1219,7 @@ module TrashPandaDB::SQL
       when AST::AlterRenameColumn
         old_name = cmd.old_col
         new_name = cmd.new_col
+        validate_name_length!(new_name, "column name")
         col_idx = schema.cols.index { |c| c.name == old_name } ||
                   raise DB::Error.new("no such column: #{old_name}")
         raise DB::Error.new("column #{new_name} already exists") if schema.cols.any? { |c| c.name == new_name }
@@ -1211,6 +1246,14 @@ module TrashPandaDB::SQL
 
       when AST::AlterRenameTo
         new_tbl_name = cmd.new_name
+        validate_name_length!(new_tbl_name, "table name")
+        # Renaming a table also renames its implicit _uq_ indexes, which are
+        # themselves catalog-encoded names with the same 255-byte limit.
+        @indexes.each_value do |meta|
+          if meta.table == stmt.tbl && meta.name.starts_with?("_uq_")
+            validate_name_length!("_uq_#{new_tbl_name}_#{meta.cols[0]}", "index name")
+          end
+        end
         raise DB::Error.new("table #{new_tbl_name} already exists") if @tables.has_key?(new_tbl_name)
 
         old_tbl = @tables.delete(stmt.tbl).not_nil!

@@ -397,6 +397,34 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
     end
   end
 
+  def test_save_rejects_names_over_255_bytes_with_db_error_not_overflow
+    with_pager do |pager|
+      long_table = "a" * 256
+      table, root = make_table(pager, long_table, 1)
+      assert_raises_matching DB::Error, /table name too long \(256 bytes/ do
+        TrashPandaDB::Storage::Catalog.save(pager, {long_table => table},
+          {long_table => TrashPandaDB::Storage::BTree.new(pager, root)})
+      end
+
+      cols = [TrashPandaDB::SQL::ColSchema.new("b" * 256, "INTEGER", false)]
+      schema = TrashPandaDB::SQL::TableSchema.new("t", cols, [] of String)
+      table2 = TrashPandaDB::SQL::Table.new(schema)
+      root2 = TrashPandaDB::Storage::BTree.create(pager)
+      assert_raises_matching DB::Error, /column name too long \(256 bytes/ do
+        TrashPandaDB::Storage::Catalog.save(pager, {"t" => table2},
+          {"t" => TrashPandaDB::Storage::BTree.new(pager, root2)})
+      end
+
+      ok_table, ok_root = make_table(pager, "t", 1)
+      long_idx = "c" * 256
+      indexes = {"x" => TrashPandaDB::Storage::IndexMeta.new(long_idx, "t", ["c0"], 0_u32)}
+      assert_raises_matching DB::Error, /index name too long \(256 bytes/ do
+        TrashPandaDB::Storage::Catalog.save(pager, {"t" => ok_table},
+          {"t" => TrashPandaDB::Storage::BTree.new(pager, ok_root)}, indexes)
+      end
+    end
+  end
+
   def test_load_returns_empty_for_non_catalog_first_page
     with_pager do |pager|
       page = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
@@ -494,7 +522,7 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       table = TrashPandaDB::SQL::Table.new(schema)
       root = TrashPandaDB::Storage::BTree.create(pager)
 
-      assert_raises(OverflowError) do
+      assert_raises_matching DB::Error, /table name too long \(300 bytes/ do
         TrashPandaDB::Storage::Catalog.save(pager, {long_name => table},
           {long_name => TrashPandaDB::Storage::BTree.new(pager, root)})
       end
