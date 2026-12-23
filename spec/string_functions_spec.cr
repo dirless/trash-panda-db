@@ -533,3 +533,80 @@ class SqlStringAndScalarFunctionsLikeTest < TPDBTest
     end
   end
 end
+
+class SqlStringAndScalarFunctionsRegexpTest < TPDBTest
+  def test_matches_pcre_pattern_substring
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foo123')"
+      db.exec "INSERT INTO t VALUES ('bar')"
+      rows = db.query_all "SELECT s FROM t WHERE s REGEXP '[0-9]+'", as: String
+      assert_equal ["foo123"], rows
+    end
+  end
+
+  def test_anchors_and_case_sensitive
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foobar')"
+      db.exec "INSERT INTO t VALUES ('barfoo')"
+      assert_equal ["foobar"], db.query_all("SELECT s FROM t WHERE s REGEXP '^foo'", as: String)
+      assert_empty db.query_all("SELECT s FROM t WHERE s REGEXP 'OOB'", as: String)
+      assert_equal ["foobar"], db.query_all("SELECT s FROM t WHERE s REGEXP 'oob'", as: String)
+      assert_equal ["barfoo"], db.query_all("SELECT s FROM t WHERE s REGEXP 'foo$'", as: String)
+    end
+  end
+
+  def test_supports_not_regexp
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foo123')"
+      db.exec "INSERT INTO t VALUES ('bar')"
+      rows = db.query_all "SELECT s FROM t WHERE s NOT REGEXP '[0-9]+'", as: String
+      assert_equal ["bar"], rows
+    end
+  end
+
+  def test_returns_null_when_either_operand_null
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES (NULL)"
+      db.exec "INSERT INTO t VALUES ('foo')"
+      assert_empty db.query_all("SELECT s FROM t WHERE s REGEXP '%'", as: String?)
+      assert_empty db.query_all("SELECT s FROM t WHERE s REGEXP NULL", as: String?)
+      assert_nil db.query_one("SELECT 'x' REGEXP NULL", as: Int64?)
+      assert_nil db.query_one("SELECT NULL REGEXP 'x'", as: Int64?)
+    end
+  end
+
+  def test_invalid_pattern_raises
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foo')"
+      assert_raises_matching(DB::Error, /invalid REGEXP pattern/) do
+        db.query_all("SELECT s FROM t WHERE s REGEXP '['", as: String)
+      end
+    end
+  end
+
+  def test_regexp_function_form_and_non_text_operands
+    with_mem_db do |db|
+      assert_equal 1_i64, db.query_one("SELECT REGEXP('^a.c$', 'abc')", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT REGEXP('^a.c$', 'abbc')", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT 12345 REGEXP '234'", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT 'foo' REGEXP ?", "f.o", as: Int64)
+    end
+  end
+
+  def test_in_select_list_and_group_by
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a1')"
+      db.exec "INSERT INTO t VALUES ('a2')"
+      db.exec "INSERT INTO t VALUES ('b1')"
+      assert_equal [1_i64, 1_i64, 0_i64], db.query_all("SELECT s REGEXP '^a' FROM t ORDER BY s", as: Int64)
+      rows = db.query_all "SELECT s REGEXP '^a' AS m, COUNT(*) FROM t GROUP BY s REGEXP '^a' ORDER BY m", as: {Int64, Int64}
+      assert_equal [{0_i64, 1_i64}, {1_i64, 2_i64}], rows
+    end
+  end
+end

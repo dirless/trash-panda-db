@@ -12,7 +12,7 @@ module TrashPandaDB::SQL
     KwDelete; KwDesc; KwDistinct; KwDrop; KwFrom; KwGroup; KwHaving; KwIf; KwIgnore; KwIndex; KwInner
     KwIn; KwInsert; KwInto; KwIs; KwJoin; KwKey; KwLeft; KwRight; KwFull; KwLimit; KwNot
     KwNull; KwOffset; KwOn; KwOr; KwOrder; KwOuter; KwPrimary
-    KwLike; KwGlob; KwEscape; KwTrue; KwFalse; KwCase; KwWhen; KwThen; KwElse; KwEnd
+    KwLike; KwGlob; KwRegexp; KwEscape; KwTrue; KwFalse; KwCase; KwWhen; KwThen; KwElse; KwEnd
     KwRelease; KwReplace; KwRollback; KwSavepoint; KwSelect; KwSet
     KwTable; KwTo; KwUpdate; KwVacuum; KwValues; KwWhere
     Eof
@@ -67,6 +67,7 @@ module TrashPandaDB::SQL
       "ORDER"     => TokenKind::KwOrder,
       "OUTER"     => TokenKind::KwOuter,
       "PRIMARY"   => TokenKind::KwPrimary,
+      "REGEXP"    => TokenKind::KwRegexp,
       "RELEASE"   => TokenKind::KwRelease,
       "REPLACE"   => TokenKind::KwReplace,
       "ROLLBACK"  => TokenKind::KwRollback,
