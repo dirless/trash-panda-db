@@ -748,7 +748,14 @@ module TrashPandaDB::Replication
       return true if needed == 0
 
       acks = Atomic(Int32).new(0)
-      done = Channel(Bool).new(1)
+      # Buffer one slot per peer: a sender can still be in send_rpc (up to
+      # connect+read timeouts — well past the 300ms wait below) when the
+      # wait has already returned, and it must never block on this send.
+      # A capacity-1 channel leaks one fiber per late sender per read,
+      # forever (nothing ever receives again). With == peer_msgs.size
+      # every sender completes its send without a receiver, so its fiber
+      # exits as soon as its RPC returns or times out.
+      done = Channel(Bool).new(peer_msgs.size)
 
       peer_msgs.each do |addr, msg|
         spawn do
@@ -757,10 +764,10 @@ module TrashPandaDB::Replication
           begin
             reply = AppendEntriesReply.from_json(raw)
             if reply.term > term
-              done.send(false) rescue nil
+              done.send(false)
             elsif reply.success
               if acks.add(1) + 1 >= needed
-                done.send(true) rescue nil
+                done.send(true)
               end
             end
           rescue

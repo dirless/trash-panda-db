@@ -179,6 +179,148 @@ class RaftNodeRpcTimeoutsTest < TPDBTest
   end
 end
 
+# Fake peer that accepts AppendEntries and, after `delay_ms`,
+# replies success echoing the request's term (replying at a lower
+# term makes the leader's replicate_to step down its next_index in
+# a binary sweep and stalls commit). `stall` closes the listener:
+# new RPCs get connection refused immediately, while already
+# in-flight RPCs run into the leader's 1s read timeout. `recover`
+# re-listens on the same port (SO_REUSEADDR makes this prompt).
+private class DelayedPeer
+  getter port : Int32
+
+  def initialize(@delay_ms : Int32 = 600)
+    @port = find_free_port
+    @running = Atomic(Bool).new(true)
+    @server = TCPServer.new("127.0.0.1", @port)
+    @server.reuse_address = true
+    spawn_serve
+  end
+
+  private def start_server
+    @server = TCPServer.new("127.0.0.1", @port)
+    @server.reuse_address = true
+    spawn_serve
+  end
+
+  private def spawn_serve
+    spawn do
+      begin
+        while @running.get
+          sock = @server.accept
+          spawn do
+            begin
+              while line = sock.gets
+                msg = AppendEntries.from_json(line)
+                sleep @delay_ms.milliseconds
+                sock.puts AppendEntriesReply.new(msg.term, true, msg.prev_log_index + msg.entries.size.to_i64).to_wire
+              end
+            rescue
+            ensure
+              sock.close rescue nil
+            end
+          end
+        end
+      rescue
+      end
+    end
+  end
+
+  def stall
+    @server.close rescue nil
+    @running.set(false)
+  end
+
+  def recover
+    @running.set(true)
+    start_server
+  end
+
+  def close
+    @server.close rescue nil
+    @running.set(false)
+  end
+end
+
+class RaftNodeReadHeartbeatTimeoutTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
+  # Regression for the send_read_heartbeat fiber leak: the result
+  # channel had capacity 1, so when the 300ms wait timed out before
+  # the peer RPCs finished (a slow peer replies at 600ms, a stalled
+  # one only at the 1s read timeout), every late sender past the
+  # first blocked on done.send forever and each repeated read leaked
+  # more fibers. At least 3 peers are needed so that more than one
+  # sender can pass the majority threshold. Crystal's stdlib has no
+  # fiber-count API, so the pileup itself is not directly assertable;
+  # this pins the observable contract around it — reads time out
+  # while peers are slow/stalled, repeatedly, and succeed again once
+  # peers answer promptly.
+  def test_timed_out_read_heartbeats_do_not_wedge_subsequent_reads
+    peers = Array(DelayedPeer).new(3) { DelayedPeer.new(600) }
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    # Admit peers one at a time (single-server membership changes).
+    # Each add blocks awaiting commit; the fake peers ack
+    # AppendEntries, so each entry commits and clears the
+    # pending-config-change flag before the next add may start.
+    begin
+      peers.each_with_index do |peer, i|
+        done = Channel(Bool).new(1)
+        spawn do
+          begin
+            node.propose_add_node("n#{i + 2}", "127.0.0.1:#{peer.port}", "127.0.0.1:#{find_free_port}")
+            done.send(true)
+          rescue
+            done.send(false)
+          end
+        end
+        assert wait_until(6000) { node.members.size == i + 1 },
+          "peer n#{i + 2} was not admitted"
+        assert done.receive, "add of peer n#{i + 2} failed"
+      end
+
+      # Stall every peer: each read now takes the full 300ms wait and
+      # fails, while the heartbeat senders stay in send_rpc until the
+      # 1s read timeout — then send their (late) result.
+      peers.each &.stall
+      3.times do
+        assert_raises_matching(DB::Error, /could not confirm quorum/) do
+          node.query("SELECT 1")
+        end
+      end
+
+      # Let the late senders of the last timed-out read land (their
+      # RPCs hit the 1s read timeout while stalled), then un-stall.
+      # In-flight heartbeat fibers to still-stalled peers may make the
+      # first post-recovery read time out, so poll until reads succeed
+      # again — that recovery is the assertion (a wedged leader, e.g.
+      # one whose heartbeat fibers pile up, never recovers).
+      sleep 1500.milliseconds
+      peers.each &.recover
+      recovered = wait_until(6000) do
+        begin
+          node.query("SELECT 1").rows.first.first == 1
+        rescue DB::Error
+          false
+        end
+      end
+      assert recovered, "reads did not recover after peers un-stalled"
+    ensure
+      node.stop rescue nil
+      peers.each &.close
+    end
+  end
+end
+
 class RaftNodeErrorHandlingTest < TPDBTest
   def test_propose_raises_db_error_when_not_leader
     db   = TrashPandaDB::SQL::Database.new
