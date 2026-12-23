@@ -1,3 +1,4 @@
+require "db"
 require "../sql/value"
 
 module TrashPandaDB::Storage
