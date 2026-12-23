@@ -347,6 +347,26 @@ class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
     end
   end
 
+  def test_header_free_list_head_lives_at_db_freelist_offset
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      page = pager.allocate_page
+      pager.commit
+      pager.free_page(page)
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      buf = Bytes.new(TrashPandaDB::Storage::DB_HEADER_SIZE)
+      File.open(path, "rb") { |f| f.read_fully?(buf) }
+      stored = IO::ByteFormat::LittleEndian.decode(UInt32, buf[TrashPandaDB::Storage::DB_FREELIST_OFFSET, 4])
+      raw    = IO::ByteFormat::LittleEndian.decode(UInt32, buf[16, 4])
+      assert_equal page, stored
+      assert_equal raw, stored
+      assert_equal 16, TrashPandaDB::Storage::DB_FREELIST_OFFSET
+    end
+  end
+
   def test_checkpoint_keeps_current_version
     with_tmp_path do |path|
       pager = TrashPandaDB::Storage::Pager.new(path)
