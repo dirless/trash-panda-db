@@ -1,6 +1,7 @@
 require "json"
 require "socket"
 require "base64"
+require "digest/sha256"
 require "./log_entry"
 require "./raft_log"
 require "./messages"
@@ -118,8 +119,26 @@ module TrashPandaDB::Replication
 
     getter last_included_index : Int64
     getter last_included_term : Int64
+    getter generation : Int64?
+    getter db_file : String?
+    getter db_bytes : Int64?
+    getter db_sha256 : String?
 
-    def initialize(@last_included_index : Int64, @last_included_term : Int64); end
+    def initialize(@last_included_index : Int64, @last_included_term : Int64, @generation : Int64? = nil, @db_file : String? = nil, @db_bytes : Int64? = nil, @db_sha256 : String? = nil); end
+  end
+
+  # Immutable pointer to one fully written snapshot generation.
+  private struct SnapshotPointer
+    include JSON::Serializable
+
+    getter generation : Int64
+    getter last_included_index : Int64
+    getter last_included_term : Int64
+    getter db_file : String
+    getter db_bytes : Int64
+    getter db_sha256 : String
+
+    def initialize(@generation : Int64, @last_included_index : Int64, @last_included_term : Int64, @db_file : String, @db_bytes : Int64, @db_sha256 : String); end
   end
 
   # One persistent framed connection to a peer, carrying sequential
@@ -190,6 +209,7 @@ module TrashPandaDB::Replication
     @joining : Bool
     @snapshot_last_index : Int64
     @snapshot_path : String?
+    @snapshot_generation : Int64
     # Follower in-progress chunked snapshot transfer state (protected by @mu).
     # @xfer_leader_id is nil when no transfer is active; while one is active
     # it, @xfer_term (the leader's term), @xfer_index and @xfer_inc_term
@@ -302,6 +322,7 @@ module TrashPandaDB::Replication
       @state_path = data_dir ? File.join(data_dir.not_nil!, "raft_state.json") : nil
       @snapshot_path = data_dir ? File.join(data_dir.not_nil!, "raft_snapshot.db") : nil
       @snapshot_last_index = 0_i64
+      @snapshot_generation = 0_i64
       @xfer_index = 0_i64
       @xfer_inc_term = 0_i64
       @xfer_leader_id = nil
@@ -1577,8 +1598,9 @@ module TrashPandaDB::Replication
           #     replay the whole log from the start.
           base      = @log.base_index
           snap_path = @snapshot_path
-          if snap_path && base > 0 && File.exists?(snap_path)
-            @sql_db.replace_pager_from_file(snap_path)
+          resolved  = snap_path ? resolve_snapshot(snap_path) : nil
+          if resolved && base > 0
+            @sql_db.replace_pager_from_file(resolved[0])
             @last_applied = base
           else
             @sql_db.recreate_pager!
@@ -1728,23 +1750,17 @@ module TrashPandaDB::Replication
     # @commit_index, so applying a slightly stale snapshot is always safe.
     private def apply_snapshot_if_present : Bool
       snap_path = @snapshot_path || return false
-      return false unless File.exists?(snap_path)
-
-      meta_path = snapshot_meta_path(snap_path)
-      return false unless File.exists?(meta_path)
-
-      meta = begin
-        SnapshotMetadata.from_json(File.read(meta_path))
-      rescue
-        return false
-      end
+      resolved = resolve_snapshot(snap_path)
+      return false unless resolved
+      db_path, meta, generation = resolved
 
       # Copy the snapshot DB file over the pager's main DB file and reload.
-      @sql_db.replace_pager_from_file(snap_path)
+      @sql_db.replace_pager_from_file(db_path)
 
       @last_applied = meta.last_included_index
       @commit_index = {meta.last_included_index, @commit_index}.max
       @snapshot_last_index = meta.last_included_index
+      @snapshot_generation = generation
       true
     end
 
@@ -1781,19 +1797,21 @@ module TrashPandaDB::Replication
       # 1. Flush all dirty pages to the WAL, then checkpoint into the main file.
       @sql_db.flush_and_checkpoint
 
-      # 2. Copy the main DB file to a temp path, then atomically rename to the
-      #    snapshot path.  Atomic rename prevents send_install_snapshot (which
-      #    runs in a different fiber) from reading a partially-written file.
+      # 2. Stage the DB and its metadata as one new generation. Neither file
+      #    is the canonical snapshot yet, so a crash here leaves the previous
+      #    generation (if any) fully usable.
       db_path = @sql_db.pager.path
       return unless db_path && File.exists?(db_path)
-      tmp_path = snap_path + ".tmp"
-      @sql_db.copy_db_file(tmp_path)
-      File.rename(tmp_path, snap_path)
-      fsync_dir(snap_path)
+      generation = @mu.synchronize { @snapshot_generation + 1 }
+      gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, snapshot_index, term) do |tmp_path|
+        @sql_db.copy_db_file(tmp_path)
+      end
 
-      # 3. Write snapshot metadata using the captured index.
-      meta = SnapshotMetadata.new(snapshot_index, term)
-      write_json_atomic(snapshot_meta_path(snap_path), meta.to_json)
+      # 3. Publish the generation with the pointer rename, the single commit
+      #    point for DB+metadata. Canonical names are only compatibility
+      #    exports after that point; readers resolve through the pointer.
+      pointer = SnapshotPointer.new(generation, snapshot_index, term, File.basename(gen_db_path), db_bytes, db_sha256)
+      publish_snapshot_generation(snap_path, gen_db_path, gen_meta_path, generation, pointer)
 
       # 4. Commit the log compaction, re-checking the boundary captured above.
       #    A connection fiber can have appended, truncated, or replaced the log
@@ -1818,6 +1836,7 @@ module TrashPandaDB::Replication
         #    resets @last_applied, and persisting a half-updated marker would
         #    let a restart resume from the wrong index.
         @snapshot_last_index = snapshot_index
+        @snapshot_generation = generation
         actual_applied = @last_applied
         @last_applied = snapshot_index
         save_persistent_state
@@ -1840,8 +1859,12 @@ module TrashPandaDB::Replication
       term, last_inc_idx, last_inc_term = @mu.synchronize do
         idx = @snapshot_last_index
         return if idx == 0
-        File.copy(snap_path, local_copy) rescue return
-        {@current_term, idx, @log.term_at(idx)}
+        resolved = resolve_snapshot(snap_path)
+        return unless resolved
+        resolved_path, resolved_meta, _resolved_generation = resolved
+        return if resolved_meta.last_included_index != idx
+        File.copy(resolved_path, local_copy) rescue return
+        {@current_term, idx, resolved_meta.last_included_term}
       end
 
       buf = Bytes.new(SNAPSHOT_CHUNK_SIZE)
@@ -2029,15 +2052,18 @@ module TrashPandaDB::Replication
         # Replace the pager's DB file with the snapshot and reload.
         @sql_db.replace_pager_from_file(tmp_path)
 
-        # Persist snapshot to its canonical path BEFORE installing it into the
-        # log, so a crash here leaves base_index unchanged and replay rebuilds
-        # the state from the snapshot file plus the untruncated log.
+        # Persist snapshot BEFORE installing it into the log. The generation
+        # is staged completely, then published by the pointer rename; only
+        # then may Phase 4 advance the log base and persisted last_applied.
         if snap_path = @snapshot_path
-          File.copy(tmp_path, snap_path)
-          File.open(snap_path, "r") { |f| f.fsync }
-          fsync_dir(snap_path)
-          meta = SnapshotMetadata.new(msg.last_included_index, msg.last_included_term)
-          write_json_atomic(snapshot_meta_path(snap_path), meta.to_json)
+          generation = @mu.synchronize { @snapshot_generation + 1 }
+          gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term) do |staged_tmp_path|
+            File.copy(tmp_path, staged_tmp_path)
+            File.open(staged_tmp_path, "r") { |f| f.fsync }
+          end
+          pointer = SnapshotPointer.new(generation, msg.last_included_index, msg.last_included_term, File.basename(gen_db_path), db_bytes, db_sha256)
+          publish_snapshot_generation(snap_path, gen_db_path, gen_meta_path, generation, pointer)
+          @mu.synchronize { @snapshot_generation = generation }
         end
       rescue ex
         @mu.synchronize { reset_xfer_locked }
@@ -2331,6 +2357,162 @@ module TrashPandaDB::Replication
 
     private def snapshot_meta_path(snap_path : String) : String
       snap_path.sub(/\.db\z/, ".json")
+    end
+
+    private def snapshot_pointer_path(snap_path : String) : String
+      snap_path.sub(/\.db\z/, ".pointer.json")
+    end
+
+    private def snapshot_generation_db_path(snap_path : String, generation : Int64) : String
+      snap_path.sub(/\.db\z/, ".gen#{generation}.db")
+    end
+
+    private def snapshot_generation_meta_path(snap_path : String, generation : Int64) : String
+      snap_path.sub(/\.db\z/, ".gen#{generation}.json")
+    end
+
+    # Resolve the committed generation through the pointer. Legacy canonical
+    # pairs (pre-pointer builds and seeded test fixtures) are accepted only
+    # together, preserving the old load contract for existing data dirs.
+    private def resolve_snapshot(snap_path : String) : Tuple(String, SnapshotMetadata, Int64)?
+      pointer_path = snapshot_pointer_path(snap_path)
+      if File.exists?(pointer_path)
+        begin
+          pointer = SnapshotPointer.from_json(File.read(pointer_path))
+        rescue
+          return nil
+        end
+        return nil unless pointer.generation > 0
+        return nil unless File.basename(pointer.db_file) == pointer.db_file
+        return nil unless pointer.db_file == File.basename(snapshot_generation_db_path(snap_path, pointer.generation))
+
+        db_path = File.join(File.dirname(snap_path), pointer.db_file)
+        meta_path = snapshot_generation_meta_path(snap_path, pointer.generation)
+        return nil unless File.exists?(db_path) && File.exists?(meta_path)
+        return nil unless verified_snapshot_file?(db_path, pointer.db_bytes, pointer.db_sha256)
+
+        meta = begin
+          SnapshotMetadata.from_json(File.read(meta_path))
+        rescue
+          return nil
+        end
+        return nil unless meta.last_included_index == pointer.last_included_index
+        return nil unless meta.last_included_term == pointer.last_included_term
+        return nil if meta.generation && meta.generation != pointer.generation
+        return nil if meta.db_file && meta.db_file != pointer.db_file
+        return nil if meta.db_bytes && meta.db_bytes != pointer.db_bytes
+        return nil if meta.db_sha256 && meta.db_sha256 != pointer.db_sha256
+        return {db_path, meta, pointer.generation}
+      end
+
+      meta_path = snapshot_meta_path(snap_path)
+      return nil unless File.exists?(snap_path) && File.exists?(meta_path)
+      meta = begin
+        SnapshotMetadata.from_json(File.read(meta_path))
+      rescue
+        return nil
+      end
+      if meta.db_sha256 || meta.db_bytes || meta.db_file
+        legacy_db_file = meta.db_file
+        return nil unless legacy_db_file && File.basename(legacy_db_file) == legacy_db_file
+        legacy_db_path = File.join(File.dirname(snap_path), legacy_db_file)
+        return nil unless File.exists?(legacy_db_path)
+        return nil unless verified_snapshot_file?(legacy_db_path, meta.db_bytes, meta.db_sha256)
+        return {legacy_db_path, meta, meta.generation || 0_i64}
+      end
+      {snap_path, meta, meta.generation || 0_i64}
+    end
+
+    private def verified_snapshot_file?(path : String, expected_bytes : Int64?, expected_sha256 : String?) : Bool
+      return false unless File.exists?(path)
+      return false if expected_bytes && File.size(path) != expected_bytes
+      return true unless expected_sha256
+      digest = Digest::SHA256.new
+      File.open(path, "rb") do |f|
+        buffer = Bytes.new(64 * 1024)
+        loop do
+          n = f.read(buffer)
+          break if n == 0
+          digest.update(buffer[0, n])
+        end
+      end
+      digest.final.hexstring == expected_sha256.downcase
+    rescue
+      false
+    end
+
+    private def snapshot_digest(path : String) : Tuple(Int64, String)
+      digest = Digest::SHA256.new
+      File.open(path, "rb") do |f|
+        buffer = Bytes.new(64 * 1024)
+        loop do
+          n = f.read(buffer)
+          break if n == 0
+          digest.update(buffer[0, n])
+        end
+      end
+      {File.size(path), digest.final.hexstring}
+    end
+
+    # Stage one immutable generation: DB tmp+fsync+rename, then its metadata
+    # tmp+fsync+rename. Nothing staged here is reachable until the pointer in
+    # publish_snapshot_generation is renamed over the old pointer.
+    private def stage_snapshot_generation(snap_path : String, generation : Int64, last_included_index : Int64, last_included_term : Int64, &)
+      gen_db_path = snapshot_generation_db_path(snap_path, generation)
+      gen_meta_path = snapshot_generation_meta_path(snap_path, generation)
+      tmp_db_path = gen_db_path + ".tmp"
+      yield tmp_db_path
+      File.open(tmp_db_path, "r") { |f| f.fsync }
+      File.rename(tmp_db_path, gen_db_path)
+      fsync_dir(gen_db_path)
+
+      db_bytes, db_sha256 = snapshot_digest(gen_db_path)
+      meta = SnapshotMetadata.new(last_included_index, last_included_term, generation, File.basename(gen_db_path), db_bytes, db_sha256)
+      write_json_atomic(gen_meta_path, meta.to_json)
+      {gen_db_path, gen_meta_path, db_bytes, db_sha256}
+    end
+
+    # Pointer rename is the atomic commit point for DB+metadata. Canonical
+    # raft_snapshot.db/.json are refreshed only afterwards as exports for
+    # tools and backups that read the legacy names directly; if a crash
+    # interrupts that best-effort refresh, resolve_snapshot still finds the
+    # committed generation through the pointer.
+    private def publish_snapshot_generation(snap_path : String, gen_db_path : String, gen_meta_path : String, generation : Int64, pointer : SnapshotPointer) : Nil
+      write_json_atomic(snapshot_pointer_path(snap_path), pointer.to_json)
+      export_canonical_snapshot(snap_path, gen_db_path, gen_meta_path)
+      cleanup_old_snapshot_generations(snap_path, generation)
+    end
+
+    private def export_canonical_snapshot(snap_path : String, gen_db_path : String, gen_meta_path : String) : Nil
+      meta_path = snapshot_meta_path(snap_path)
+      db_tmp = snap_path + ".tmp"
+      File.copy(gen_db_path, db_tmp)
+      File.open(db_tmp, "r") { |f| f.fsync }
+      File.rename(db_tmp, snap_path)
+      fsync_dir(snap_path)
+      # Canonical metadata names the canonical DB, so a pre-pointer reader
+      # (or a backup restored without the pointer) still verifies the pair.
+      gen_meta = SnapshotMetadata.from_json(File.read(gen_meta_path))
+      canonical_meta = SnapshotMetadata.new(gen_meta.last_included_index, gen_meta.last_included_term, gen_meta.generation, File.basename(snap_path), gen_meta.db_bytes, gen_meta.db_sha256)
+      write_json_atomic(meta_path, canonical_meta.to_json)
+    rescue
+      File.delete(snap_path + ".tmp") rescue nil
+      File.delete(snapshot_meta_path(snap_path) + ".tmp") rescue nil
+    end
+
+    private def cleanup_old_snapshot_generations(snap_path : String, current_generation : Int64) : Nil
+      dir = File.dirname(snap_path)
+      prefix = File.basename(snap_path).sub(/\.db\z/, "")
+      Dir.glob(File.join(dir, "#{prefix}.gen*.db")).each do |path|
+        name = File.basename(path)
+        generation = name[/\.gen(\d+)\.db\z/, 1]?
+        next unless generation
+        next if generation.to_i64 == current_generation
+        File.delete(path) rescue nil
+        File.delete(snapshot_generation_meta_path(snap_path, generation.to_i64)) rescue nil
+      end
+      fsync_dir(snap_path)
+    rescue
     end
 
     private def fsync_dir(path : String) : Nil
