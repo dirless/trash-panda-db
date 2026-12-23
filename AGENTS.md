@@ -27,8 +27,10 @@ crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
   `Crystal::Location` into a struct cannot build Ameba 1.7, which reopens it as
   a class).
 
-`spec/replication/podman_spec.cr` self-skips when `podman` is not in PATH —
-a full local suite run does not require container tooling.
+`spec/replication/podman_spec.cr` self-skips (with a printed reason) when
+podman is missing/unusable or `TPDB_SKIP_PODMAN=1` — a full local suite run
+does not require container tooling. `TPDB_REQUIRE_PODMAN=1` (CI `podman` job,
+`just test-podman`) turns that skip into a failure. See Testing.md.
 
 ## Versioning
 

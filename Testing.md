@@ -1,5 +1,19 @@
 # TrashPandaDB — Load Testing
 
+## Podman integration specs
+
+`spec/replication/podman_spec.cr` spins up a real 3-container Raft cluster (image built from `Containerfile`, private Podman network, per-node `--data-dir` volumes) and covers: image build, leader election, leader-write propagation to all nodes, follower write forwarding, leader kill + re-election, writes after re-election, and committed-data survival across a container restart.
+
+**Policy — where they run:**
+
+- **CI (`podman` job in `.github/workflows/rpm.yml`, ubuntu-latest):** they run there and are *required* (`TPDB_REQUIRE_PODMAN=1`): if podman is missing or `podman info` fails, the specs fail loudly instead of skipping, so cluster coverage cannot silently disappear.
+- **Default CI test matrix:** excluded via `TPDB_SKIP_PODMAN=1` (they would otherwise rebuild the image on every leg, including ARM/macOS where podman is unavailable). The skip is announced on STDERR at load (`[podman_spec] SKIP: ...`) and in each skipped example.
+- **Locally:** `just test-podman` (same required semantics), or plain `crystal run spec/replication/podman_spec.cr --no-color` (skips with a printed reason when podman is unusable). The full suite (`just test`) includes them the same way when podman works.
+
+**In-process counterparts:** most cluster semantics are also covered without containers — `spec/replication/raft_node_spec.cr` (election, replication, leader-stop re-election, restart persistence from data dirs) and `spec/client_api_handlers_spec.cr` (follower forwarding over the real client API). The Podman specs uniquely prove the shipped binary + image + networking path; keep both layers.
+
+**Known local failure (root-caused, fixed):** containers stuck in `Created` with `rootlessport listen tcp ... bind: address already in use` — the spec held its probe/reservation socket bound to the published host port while podman tried to bind it. The probe socket is now closed per-container just before `podman run` (with fresh-port retry). If you see that error again, check for a leaked probe socket or another process on the port.
+
 ## Hammer tool
 
 `src/hammer.cr` spins up an N-node Raft cluster via Podman, hammers it with concurrent writers, and verifies that every node ends up with the same row count.

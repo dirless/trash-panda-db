@@ -16,6 +16,10 @@ test:
     crystal run spec/minitest_entry.cr --no-color
     crystal run spec/db_spec.cr --no-color
 
+# Run only the Podman 3-node cluster specs, failing loudly if podman is unusable (never silently skipped)
+test-podman:
+    TPDB_REQUIRE_PODMAN=1 crystal run spec/replication/podman_spec.cr --no-color
+
 # Lint sources and specs with Ameba 1.7.0 (rules in .ameba.yml)
 lint:
     ameba src spec

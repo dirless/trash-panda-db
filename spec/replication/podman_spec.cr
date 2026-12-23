@@ -5,11 +5,18 @@ require "json"
 # Podman integration test for Raft replication.
 #
 # Spins up 3 containers in a private Podman network, verifies writes
-# to the leader propagate to all nodes, and confirms the cluster
-# re-elects after the leader is killed.
+# to the leader propagate to all nodes, that a follower forwards
+# writes to the leader, that the cluster re-elects after the leader
+# is killed, and that data survives a container restart (per-node
+# --data-dir volumes).
 #
-# Skipped automatically when `podman` is not in PATH: `setup` skips
-# every example (Minitest captures Skip from setup as a skip).
+# Policy (documented in Testing.md, "Podman integration specs"): these
+# specs are excluded from the default CI test matrix
+# (TPDB_SKIP_PODMAN=1 there) and run in a dedicated CI job that sets
+# TPDB_REQUIRE_PODMAN=1, which turns a skip here into a failure.
+# Locally, `just test-podman` does the same. A skip is never silent:
+# when the specs cannot run, the reason is printed to STDERR at load
+# and repeated in every skipped example by `setup`.
 
 private RAFT_IMAGE    = "trash-panda-raft-test"
 private RAFT_PORT     = 9001  # inter-node RPC (internal)
@@ -17,9 +24,30 @@ private CLIENT_PORT   = 9002  # JSON client API (published)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-# Checked once at load: `podman version` forks a shell per call, and
-# `Minitest.after_run` cleanup must not shell out when podman is absent.
-private PODMAN_AVAILABLE = system("podman version > /dev/null 2>&1")
+# Checked once at load: probing forks a shell per call, and
+# `Minitest.after_run` cleanup must not shell out when podman is
+# unusable. A bare `podman version` would pass with a broken daemon,
+# so probe `podman info` instead; a per-test failure would look like
+# a cluster bug rather than missing infrastructure.
+PODMAN_SKIP_REASON = begin
+  if ENV["TPDB_SKIP_PODMAN"]? == "1"
+    "TPDB_SKIP_PODMAN=1 is set, so the Podman specs are excluded from this run " \
+      "(they run in the dedicated podman CI job; use `just test-podman` to run them locally)"
+  elsif !Process.find_executable("podman")
+    "podman is not in PATH, so the 3-container Raft cluster specs cannot run; " \
+      "install podman to run them, or set TPDB_REQUIRE_PODMAN=1 to fail loudly instead of skipping"
+  elsif !system("podman info > /dev/null 2>&1")
+    "podman is in PATH but `podman info` fails (daemon unreachable or broken " \
+      "rootless setup), so the Podman specs cannot run; fix podman or set " \
+      "TPDB_REQUIRE_PODMAN=1 to fail loudly instead of skipping"
+  end
+end
+
+if reason = PODMAN_SKIP_REASON
+  STDERR.puts "[podman_spec] SKIP: #{reason}"
+end
+
+PODMAN_AVAILABLE = PODMAN_SKIP_REASON.nil?
 
 private def podman_available? : Bool
   PODMAN_AVAILABLE
@@ -33,12 +61,18 @@ private def find_free_port : Int32
 end
 
 # Host ports published by podman are reserved lazily on first cluster
-# start (a skipped run never binds) and the probe sockets are kept
-# open until podman has bound every port, so no other process can
-# claim a port in between. Checking then closing (find_free_port
-# above) leaves that window wide open. If a container still fails
-# to start, e.g. the port was taken another way, it is retried on a
-# fresh reserved port.
+# start (a skipped run never binds), probing each port with a listening
+# socket held open while the remaining ports are reserved. The probe
+# socket for a container must be closed BEFORE `podman run`: a
+# rootless/rootful podman (rootlessport or the host process) has to
+# bind the published port itself, and holding the probe socket makes
+# that bind fail with `rootlessport listen tcp ...: bind: address
+# already in use`, leaving the container stuck in Created (the
+# pre-existing full-suite failures). Closing the single probe socket
+# just before starting its container shrinks the race to the `podman
+# run` call itself, and a failed start is retried on a fresh reserved
+# port. Probing still guards the batch allocation against ports other
+# runners on a shared machine have already taken.
 private def reserve_free_port : {Int32, TCPServer}
   server = TCPServer.new("127.0.0.1", 0)
   {server.local_address.port, server}
@@ -109,7 +143,16 @@ class Podman3NodeRaftClusterTest < TPDBTest
     # body, so every example in this class is skipped individually here.
     # The pre-Minitest stdlib Spec `pending ... unless` at class level
     # registered only one pending example and let the rest run.
-    skip "podman not available" unless podman_available?
+    #
+    # TPDB_REQUIRE_PODMAN=1 (CI dedicated job, `just test-podman`) makes
+    # a missing podman a hard failure instead of a skip, so coverage
+    # cannot silently disappear from a run that claimed to include it.
+    if reason = PODMAN_SKIP_REASON
+      if ENV["TPDB_REQUIRE_PODMAN"]? == "1"
+        raise "Podman specs are required (TPDB_REQUIRE_PODMAN=1) but cannot run: #{reason}"
+      end
+      skip "Podman specs skipped: #{reason}"
+    end
   end
 
   Minitest.after_run do
@@ -118,6 +161,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
       CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
       system("podman rmi -f #{IMAGE_TAG} > /dev/null 2>&1")
       system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
+      3.times { |i| system("rm -rf #{File.join(Dir.tempdir, "tpdb-podman-#{SUFFIX}-n#{i + 1}")} > /dev/null 2>&1") }
     end
   end
 
@@ -132,14 +176,28 @@ class Podman3NodeRaftClusterTest < TPDBTest
     @@hports
   end
 
+  # Each node's data lives in a per-run host directory bind-mounted at
+  # /data, so `podman restart` (and kill+start) keeps the raft log and
+  # DB file; without it containers run with in-memory state and a
+  # restart silently loses everything (see test_restarts...).
+  private def data_dir_for(i : Int32) : String
+    dir = File.join(Dir.tempdir, "tpdb-podman-#{SUFFIX}-n#{i + 1}")
+    Dir.mkdir_p(dir)
+    dir
+  end
+
   private def release_reserved_ports : Nil
     @@reserved_sockets.each(&.close)
     @@reserved_sockets.clear
   end
 
   private def replace_host_port(i : Int32) : Nil
+    # The closed probe socket must not be "replaced" by reusing its
+    # (now free, but just contended) port: reserve a fresh one, held by
+    # a new probe socket that start_container closes right before the
+    # retry bind. (reserve_free_port returns a live bound socket.)
     if @@reserved_sockets.size > i
-      @@reserved_sockets[i].close
+      @@reserved_sockets[i].close rescue nil
       port, server = reserve_free_port
       @@reserved_sockets[i] = server
       @@hports[i] = port
@@ -163,6 +221,16 @@ class Podman3NodeRaftClusterTest < TPDBTest
     node_id   = "n#{i + 1}"
     my_peers  = peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
     peer_args = my_peers.map { |s| "--peer #{s}" }.join(" ")
+    # Follower->leader write forwarding dials the leader's *client*
+    # port, which raft peer specs do not carry: each container also
+    # needs --client-peer for every other node (same hostnames, client
+    # port). Without these the follower knows the leader id but has
+    # nowhere to forward to ("not the leader (leader=n2)" verbatim).
+    client_peer_args = my_peers.map { |s|
+      id, hostport = s.split("=", 2)
+      host = hostport.split(":").first
+      "--client-peer #{id}=#{host}:#{CLIENT_PORT}"
+    }.join(" ")
 
     cmd = [
       "podman run -d",
@@ -170,11 +238,14 @@ class Podman3NodeRaftClusterTest < TPDBTest
       "--hostname #{cname}",
       "--network #{NET_NAME}",
       "-p #{host_ports[i]}:#{CLIENT_PORT}",
+      "-v #{data_dir_for(i)}:/data:Z",
       IMAGE_TAG,
       "--node-id #{node_id}",
       "--raft 0.0.0.0:#{RAFT_PORT}",
       "--client 0.0.0.0:#{CLIENT_PORT}",
+      "--data-dir /data",
       peer_args,
+      client_peer_args,
     ].join(" ")
 
     system("#{cmd} > /dev/null 2>&1")
@@ -182,6 +253,11 @@ class Podman3NodeRaftClusterTest < TPDBTest
 
   private def start_container(cname : String, i : Int32, peer_specs : Array(String)) : Bool
     3.times do |attempt|
+      # Close only this container's probe socket: podman itself must
+      # bind the published port (see reserve_free_port note).
+      if @@reserved_sockets.size > i
+        @@reserved_sockets[i].close rescue nil
+      end
       return true if start_container_once(cname, i, peer_specs)
       system("podman rm -f #{cname} > /dev/null 2>&1") if attempt < 2
       replace_host_port(i)
@@ -313,5 +389,66 @@ class Podman3NodeRaftClusterTest < TPDBTest
       assert result["ok"].as_bool
       assert_equal "yes", result["rows"].as_a.first.as_a.first.as_s
     end
+  end
+
+  def test_forwards_writes_from_a_follower_to_the_leader
+    assert ensure_cluster
+    leader_port = find_leader_port(host_ports, 8000).not_nil!
+    follower_port = host_ports.find! { |p| p != leader_port }
+
+    r = rpc("127.0.0.1", follower_port, "propose",
+      "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    assert r["ok"].as_bool, "follower must forward propose to the leader: #{r.to_json}"
+
+    r = rpc("127.0.0.1", follower_port, "propose",
+      "INSERT INTO kv VALUES ('via_follower', 'forwarded')")
+    assert r["ok"].as_bool, "follower must forward propose to the leader: #{r.to_json}"
+
+    assert wait_until_fwd(leader_port)
+  end
+
+  private def wait_until_fwd(leader_port : Int32) : Bool
+    deadline = Time.instant + 6000.milliseconds
+    while Time.instant < deadline
+      r = rpc("127.0.0.1", leader_port, "local_query", "SELECT v FROM kv WHERE k = 'via_follower'")
+      return true if r["ok"]?.try(&.as_bool) && r["rows"]?.try(&.as_a.first?.try(&.as_a.first?.try(&.as_s))) == "forwarded"
+      sleep 200.milliseconds
+    end
+    false
+  end
+
+  def test_restarts_a_container_and_keeps_committed_data
+    assert ensure_cluster
+    leader_port = find_leader_port(host_ports, 8000).not_nil!
+    idx = host_ports.index(leader_port).not_nil!
+
+    r = rpc("127.0.0.1", leader_port, "propose",
+      "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+    assert r["ok"].as_bool
+    r = rpc("127.0.0.1", leader_port, "propose",
+      "INSERT INTO kv VALUES ('survives_restart', 'yes')")
+    assert r["ok"].as_bool
+    sleep 400.milliseconds
+
+    # Restart the (former) leader container: /data is a bind-mounted
+    # host dir, so the DB file and raft state must survive.
+    assert system("podman restart #{CNAMES[idx]} > /dev/null 2>&1")
+    refute_nil wait_leader(leader_port, 15000)
+
+    # The restarted node rejoins and can read the committed row back
+    # (possibly as follower via local_query).
+    deadline = Time.instant + 6000.milliseconds
+    seen = false
+    while Time.instant < deadline && !seen
+      begin
+        res = rpc("127.0.0.1", leader_port, "local_query",
+          "SELECT v FROM kv WHERE k = 'survives_restart'")
+        seen = res["ok"]?.try(&.as_bool) == true &&
+          res["rows"]?.try(&.as_a.first?.try(&.as_a.first?.try(&.as_s))) == "yes"
+      rescue
+      end
+      sleep 200.milliseconds unless seen
+    end
+    assert seen, "committed row must survive a container restart"
   end
 end
