@@ -557,5 +557,50 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     end
     assert_equal [0_i64, 1, 2], rows
   end
+
+  # Issue #37: find_child (exercised via search/update/delete/scan_from)
+  # must pick the correct child across deep trees, including keys equal
+  # to internal separators, keys before the first separator, and keys
+  # past the last separator (rightmost-child fallback).
+  def test_find_child_binary_search_across_splits
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # 2000 entries forces several internal levels with many separators.
+    n = 2000
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(10, (i % 251).to_u8)) }
+    refute_equal TrashPandaDB::Storage::BTREE_PAGE_LEAF, pager.read_page(tree.root_page)[0]
+    # Every present key must be found (routes through find_child whichever
+    # separator range it falls in, including keys equal to separators).
+    n.times { |i| assert_equal (i % 251).to_u8, tree.search(codec.encode_key(i.to_i64)).not_nil![0] }
+    # Absent keys below, between, and above all separators route correctly
+    # and report missing (not a wrong leaf's value).
+    assert_nil tree.search(codec.encode_key(-1_i64))
+    assert_nil tree.search(codec.encode_key(n.to_i64))
+    # First key greater than a separator may be a missing key whose
+    # encoded form sorts just after a present key; scan_from must still
+    # resume at the right leaf.
+    keys = [] of Int64
+    tree.scan_from(codec.encode_key(1999_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert_equal [1999_i64], keys
+    # update/delete also descend via find_child.
+    tree.update(codec.encode_key(1234_i64), Bytes[99_u8])
+    assert_equal 99_u8, tree.search(codec.encode_key(1234_i64)).not_nil![0]
+    tree.delete(codec.encode_key(1234_i64))
+    assert_nil tree.search(codec.encode_key(1234_i64))
+  end
+
+  def test_find_child_with_even_spaced_and_boundary_keys
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # Insert in reverse order so new keys land at the left of separators.
+    500.downto(0) { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[(i % 256).to_u8]) }
+    501.times { |i| assert_equal (i % 256).to_u8, tree.search(codec.encode_key(i.to_i64)).not_nil![0] }
+    assert_nil tree.search(codec.encode_key(501_i64))
+    assert_nil tree.search(codec.encode_key(-5_i64))
+  end
 end
 
