@@ -183,50 +183,50 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   end
 
   def test_decode_rejects_empty_input
-    assert_raises(IO::EOFError) { RC.decode(Bytes.empty) }
+    assert_raises(DB::Error) { RC.decode(Bytes.empty) }
   end
 
   def test_decode_rejects_single_byte_input
-    assert_raises(IO::EOFError) { RC.decode(Bytes[1_u8]) }
+    assert_raises(DB::Error) { RC.decode(Bytes[1_u8]) }
   end
 
   def test_decode_rejects_truncated_null_bitmap
-    assert_raises(IO::EOFError) { RC.decode(Bytes[10_u8, 0_u8, 0x01_u8]) }
+    assert_raises(DB::Error) { RC.decode(Bytes[10_u8, 0_u8, 0x01_u8]) }
   end
 
   def test_decode_rejects_truncated_int_payload
     encoded = RC.encode([42_i64.as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, encoded.size - 1]) }
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, 3]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, encoded.size - 1]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, 3]) }
   end
 
   def test_decode_rejects_truncated_float_payload
     encoded = RC.encode([3.14_f64.as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, encoded.size - 4]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, encoded.size - 4]) }
   end
 
   def test_decode_rejects_truncated_text_length_prefix
     encoded = RC.encode(["hello".as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, 5]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, 5]) }
   end
 
   def test_decode_rejects_truncated_text_body
     encoded = RC.encode(["hello".as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, encoded.size - 2]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, encoded.size - 2]) }
   end
 
   def test_decode_rejects_truncated_blob_body
     encoded = RC.encode([Bytes[1_u8, 2_u8, 3_u8, 4_u8].as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, encoded.size - 1]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, encoded.size - 1]) }
   end
 
   def test_decode_rejects_missing_tag_byte
-    assert_raises(IO::EOFError) { RC.decode(Bytes[1_u8, 0_u8, 0_u8]) }
+    assert_raises(DB::Error) { RC.decode(Bytes[1_u8, 0_u8, 0_u8]) }
   end
 
   def test_decode_rejects_missing_bool_payload
     encoded = RC.encode([true.as(TrashPandaDB::SQL::Value)])
-    assert_raises(IO::EOFError) { RC.decode(encoded[0, encoded.size - 1]) }
+    assert_raises(DB::Error) { RC.decode(encoded[0, encoded.size - 1]) }
   end
 
   def test_decode_huge_text_length_raises_instead_of_allocating
@@ -234,7 +234,7 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
     len = Bytes.new(4)
     LE.encode(UInt32::MAX, len)
     data = crafted + len
-    assert_raises(OverflowError) { RC.decode(data) }
+    assert_raises_matching(DB::Error, /corrupt row/) { RC.decode(data) }
   end
 
   def test_decode_huge_blob_length_raises_instead_of_allocating
@@ -242,17 +242,61 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
     len = Bytes.new(4)
     LE.encode(UInt32::MAX, len)
     data = crafted + len
-    assert_raises(OverflowError) { RC.decode(data) }
+    assert_raises_matching(DB::Error, /corrupt row/) { RC.decode(data) }
   end
 
-  def test_decode_unknown_tag_yields_nil_for_that_column
+  def test_decode_unknown_tag_raises_corrupt_row_error
     data = Bytes[2_u8, 0_u8, 0_u8, 99_u8, TrashPandaDB::Storage::RowCodec::TAG_INT64]
     tail = Bytes.new(8)
     LE.encode(7_i64, tail)
-    decoded = RC.decode(data + tail)
-    assert_equal 2, decoded.size
-    assert_nil decoded[0]
-    assert_equal 7_i64, decoded[1]
+    assert_raises_matching(DB::Error, /corrupt row.*unknown tag byte 99/) { RC.decode(data + tail) }
+  end
+
+  def test_decode_rejects_each_unknown_tag_byte
+    [0_u8, 6_u8, 100_u8, 255_u8].each do |tag|
+      data = Bytes[1_u8, 0_u8, 0_u8, tag]
+      assert_raises_matching(DB::Error, /unknown tag byte #{tag}/) { RC.decode(data) }
+      assert_raises(DB::Error) { RC.decode(data) }
+    end
+  end
+
+  def test_decode_length_past_end_of_row_raises_corrupt_row_error
+    [5, 100, 65_535].each do |claimed|
+      [TrashPandaDB::Storage::RowCodec::TAG_TEXT, TrashPandaDB::Storage::RowCodec::TAG_BLOB].each do |tag|
+        len_buf = Bytes.new(4)
+        LE.encode(claimed.to_u32, len_buf)
+        data = Bytes[1_u8, 0_u8, 0_u8, tag] + len_buf + Bytes[1_u8, 2_u8]
+        assert_raises_matching(DB::Error, /length #{claimed} exceeds 2 remaining bytes/) { RC.decode(data) }
+      end
+    end
+  end
+
+  def test_decode_text_with_invalid_utf8_raises_corrupt_row_error
+    io = IO::Memory.new
+    LE.encode(1_u16, io)
+    io.write_byte(0_u8)
+    io.write_byte(TrashPandaDB::Storage::RowCodec::TAG_TEXT)
+    LE.encode(2_u32, io)
+    io.write(Bytes[0xFF_u8, 0xFE_u8])
+    assert_raises_matching(DB::Error, /corrupt row.*invalid UTF-8/) { RC.decode(io.to_slice) }
+  end
+
+  def test_decode_last_column_truncation_is_detected_in_multi_column_row
+    encoded = RC.encode([1_i64.as(TrashPandaDB::SQL::Value), "world".as(TrashPandaDB::SQL::Value)])
+    assert_raises_matching(DB::Error, /corrupt row/) { RC.decode(encoded[0, encoded.size - 2]) }
+  end
+
+  def test_decode_length_exactly_fitting_remaining_bytes_is_accepted
+    io = IO::Memory.new
+    LE.encode(2_u16, io)
+    io.write_byte(0_u8)
+    io.write_byte(TrashPandaDB::Storage::RowCodec::TAG_BLOB)
+    LE.encode(3_u32, io)
+    io.write(Bytes[1_u8, 2_u8, 3_u8])
+    io.write_byte(TrashPandaDB::Storage::RowCodec::TAG_TEXT)
+    LE.encode(2_u32, io)
+    io.write("hi".to_slice)
+    assert_equal [Bytes[1_u8, 2_u8, 3_u8].as(TrashPandaDB::SQL::Value), "hi".as(TrashPandaDB::SQL::Value)], RC.decode(io.to_slice)
   end
 
   def test_decode_ignores_trailing_bytes_after_row
@@ -320,7 +364,7 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   end
 
   def test_decode_key_rejects_short_buffer
-    assert_raises(IndexError) { RC.decode_key(Bytes[1_u8, 2_u8]) }
+    assert_raises_matching(DB::Error, /corrupt rowid key/) { RC.decode_key(Bytes[1_u8, 2_u8]) }
   end
 
   def test_decode_key_ignores_bytes_beyond_eight
@@ -364,6 +408,6 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   end
 
   def test_decode_index_rowid_rejects_short_key
-    assert_raises(IndexError) { RC.decode_index_rowid(Bytes[1_u8, 2_u8]) }
+    assert_raises_matching(DB::Error, /corrupt index key/) { RC.decode_index_rowid(Bytes[1_u8, 2_u8]) }
   end
 end

@@ -65,45 +65,82 @@ module TrashPandaDB::Storage
       io.to_slice
     end
 
+    # Raises DB::Error on any truncated or corrupt row (bad tag, declared
+    # length exceeding the bytes left, or invalid UTF-8 in text). No
+    # allocation is made for a text/blob payload until its declared length
+    # has been checked against the bytes remaining, so a corrupt length
+    # cannot trigger a huge allocation. Unknown tags never occur in rows
+    # written by any released version (tags 1-5 since v0.5.0), so there
+    # is no legacy row to stay compatible with by mapping them to NULL;
+    # silently nulling a corrupt column hid corruption, hence the error.
     def self.decode(data : Bytes) : Array(SQL::Value)
       io = IO::Memory.new(data)
       col_count_buf = Bytes.new(2)
-      io.read_fully(col_count_buf)
+      read_or_corrupt(io, col_count_buf, "column count")
       col_count = LE.decode(UInt16, col_count_buf).to_i
 
       bitmap_bytes = (col_count + 7) // 8
       bitmap = Bytes.new(bitmap_bytes)
-      io.read_fully(bitmap)
+      read_or_corrupt(io, bitmap, "null bitmap")
 
       row = Array(SQL::Value).new(col_count, nil.as(SQL::Value))
 
       col_count.times do |i|
         next if (bitmap[i // 8] & (1_u8 << (i % 8))) != 0  # null
 
-        tag = io.read_byte || raise IO::EOFError.new("End of file reached")
+        tag = io.read_byte || corrupt(i, "missing tag byte")
         row[i] = case tag
         when TAG_INT64
-          buf = Bytes.new(8); io.read_fully(buf); LE.decode(Int64, buf).as(SQL::Value)
+          buf = Bytes.new(8); read_or_corrupt(io, buf, "column #{i} int64 payload"); LE.decode(Int64, buf).as(SQL::Value)
         when TAG_FLOAT64
-          buf = Bytes.new(8); io.read_fully(buf); LE.decode(Float64, buf).as(SQL::Value)
+          buf = Bytes.new(8); read_or_corrupt(io, buf, "column #{i} float64 payload"); LE.decode(Float64, buf).as(SQL::Value)
         when TAG_TEXT
-          lbuf = Bytes.new(4); io.read_fully(lbuf)
-          len = LE.decode(UInt32, lbuf).to_i
+          len = read_length(io, i, "text")
           sbuf = Bytes.new(len); io.read_fully(sbuf)
-          String.new(sbuf).as(SQL::Value)
+          text = String.new(sbuf)
+          unless text.valid_encoding?
+            corrupt(i, "text column contains invalid UTF-8")
+          end
+          text.as(SQL::Value)
         when TAG_BLOB
-          lbuf = Bytes.new(4); io.read_fully(lbuf)
-          len = LE.decode(UInt32, lbuf).to_i
+          len = read_length(io, i, "blob")
           bbuf = Bytes.new(len); io.read_fully(bbuf)
           bbuf.as(SQL::Value)
         when TAG_BOOL
-          b = io.read_byte || raise IO::EOFError.new("End of file reached"); (b != 0_u8).as(SQL::Value)
+          b = io.read_byte || corrupt(i, "missing bool payload"); (b != 0_u8).as(SQL::Value)
         else
-          nil.as(SQL::Value)
+          corrupt(i, "unknown tag byte #{tag}")
         end
       end
 
       row
+    end
+
+    private def self.corrupt(column : Int32, detail : String) : NoReturn
+      raise DB::Error.new("corrupt row: column #{column}: #{detail}")
+    end
+
+    private def self.read_or_corrupt(io : IO::Memory, buf : Bytes, what : String) : Nil
+      io.read_fully(buf)
+    rescue IO::EOFError
+      raise DB::Error.new("corrupt row: truncated #{what} (#{io.bytesize} bytes, #{buf.size} needed at offset #{io.pos})")
+    end
+
+    # Reads a UInt32 text/blob length and bounds-checks it against the
+    # bytes remaining before the caller allocates that much.
+    private def self.read_length(io : IO::Memory, column : Int32, kind : String) : Int32
+      lbuf = Bytes.new(4)
+      begin
+        io.read_fully(lbuf)
+      rescue IO::EOFError
+        corrupt(column, "truncated #{kind} length")
+      end
+      len = LE.decode(UInt32, lbuf)
+      remaining = io.bytesize - io.pos
+      if len.to_i64 > remaining.to_i64
+        corrupt(column, "#{kind} length #{len} exceeds #{remaining} remaining bytes")
+      end
+      len.to_i
     end
 
     # Encode a rowid (Int64) as an 8-byte big-endian key.
@@ -122,6 +159,9 @@ module TrashPandaDB::Storage
     end
 
     def self.decode_key(buf : Bytes) : Int64
+      if buf.size < 8
+        raise DB::Error.new("corrupt rowid key: need 8 bytes, got #{buf.size}")
+      end
       (buf[0].to_i64 << 56) | (buf[1].to_i64 << 48) |
       (buf[2].to_i64 << 40) | (buf[3].to_i64 << 32) |
       (buf[4].to_i64 << 24) | (buf[5].to_i64 << 16) |
@@ -170,6 +210,9 @@ module TrashPandaDB::Storage
 
     # Extract the rowid from the last 8 bytes of an index key.
     def self.decode_index_rowid(key : Bytes) : Int64
+      if key.size < 8
+        raise DB::Error.new("corrupt index key: need at least 8 bytes, got #{key.size}")
+      end
       decode_key(key[key.size - 8, 8])
     end
   end
