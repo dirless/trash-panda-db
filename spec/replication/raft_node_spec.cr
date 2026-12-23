@@ -1048,3 +1048,41 @@ class RaftNodeSnapshotMetaPathTest < TPDBTest
     @node = nil
   end
 end
+
+class RaftNodeConnectionErrorLoggingTest < TPDBTest
+  @node : RaftNode?
+  @log_io : IO::Memory?
+
+  def teardown
+    @node.try &.stop rescue nil
+    if (node = @node) && (io = @log_io)
+      node.log_io = STDERR if node.log_io == io
+    end
+  end
+
+  def test_malformed_raft_wire_is_logged_and_the_connection_is_dropped
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @node = node
+    log_io = IO::Memory.new
+    @log_io = log_io
+    node.log_io = log_io
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.puts "not json at all"
+    assert_nil sock.gets
+    sock.close
+
+    assert wait_until(3000) { log_io.to_s.includes?("connection error") }
+    logged = log_io.to_s
+    assert_includes logged, "[n1] connection error from"
+    assert_includes logged, "127.0.0.1"
+    assert_includes logged, "msg=none"
+    assert_includes logged, "JSON::ParseException"
+    refute_includes logged, "not json at all"
+  end
+end

@@ -593,3 +593,40 @@ class CheckSnapshotTest < TPDBTest
     assert_includes output_text, "No snapshot files found"
   end
 end
+
+class ClientApiConnectionErrorLoggingTest < TPDBTest
+  include ClientApiHandlersHelpers
+
+  @log_io : IO::Memory?
+
+  def teardown
+    if (io = @log_io) && RaftNodeServer.log_io == io
+      RaftNodeServer.log_io = STDERR
+    end
+    super()
+  end
+
+  def test_malformed_client_wire_is_logged_and_the_connection_is_dropped
+    log_io = IO::Memory.new
+    @log_io = log_io
+    RaftNodeServer.log_io = log_io
+    client_api_handlers_with do |node, port|
+      assert client_api_handlers_wait_leader(node)
+
+      sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      sock.read_timeout = 5.seconds
+      sock.puts "not json at all"
+      reply = JSON.parse(sock.gets || "null")
+      assert_equal false, reply["ok"].as_bool
+      refute reply["error"].as_s.includes?("not json at all")
+      assert_nil sock.gets
+      sock.close
+    end
+    logged = log_io.to_s
+    assert_includes logged, "client connection error from"
+    assert_includes logged, "127.0.0.1"
+    assert_includes logged, "action=none"
+    assert_includes logged, "JSON::ParseException"
+    refute_includes logged, "not json at all"
+  end
+end

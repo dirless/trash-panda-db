@@ -367,15 +367,26 @@ module TrashPandaDB::Replication
       end
     end
 
+    # Destination for connection error logs; the raw socket is the supported
+    # seam for specs (and embedders) to capture what a dropped connection
+    # reported. Production code leaves this at STDERR, matching the other
+    # operational logs in this file.
+    getter log_io : IO = STDERR
+
+    def log_io=(@log_io : IO)
+    end
+
     private def handle_connection(sock : TCPSocket)
-      sock.read_timeout = 2.seconds
-      sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
-      line = sock.gets
-      return unless line
+      msg_type : String? = nil
       begin
+        sock.read_timeout = 2.seconds
+        sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
+        line = sock.gets
+        return unless line
         decrypted = decrypt_wire(line.strip)
         return unless decrypted
         msg = Replication.parse_message(decrypted)
+        msg_type = msg.class.to_s
         reply_wire = case msg
                      when RequestVote     then handle_request_vote(msg).to_wire
                      when PreVoteRequest  then handle_pre_vote_request(msg).to_wire
@@ -383,10 +394,24 @@ module TrashPandaDB::Replication
                      when InstallSnapshot then handle_install_snapshot(msg).to_wire
                      end
         sock.puts(encrypt_wire(reply_wire)) if reply_wire
-      rescue
+      rescue ex
+        log_connection_error(sock.remote_address, msg_type, ex)
       ensure
-        sock.close
+        sock.close rescue nil
       end
+    end
+
+    # A dropped peer connection is otherwise invisible: malformed JSON, a
+    # cipher failure, or a handler bug would vanish with only a hangup as a
+    # symptom, which reads like a peer or network fault. Log the peer, the
+    # message type when it was parsed, and the error class/message. Never log
+    # the wire line itself: it may carry SQL payloads or, when encrypted,
+    # ciphertext that must not leak into logs.
+    private def log_connection_error(peer : Socket::Address, msg_type : String?, ex : Exception)
+      message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")
+      @log_io.puts "[#{@node_id}] connection error from #{peer} msg=#{msg_type || "none"}: #{ex.class}: #{message}"
+    rescue
+      nil
     end
 
     # ── Election timeout fiber ────────────────────────────────────────────────

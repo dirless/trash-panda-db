@@ -65,6 +65,31 @@ module RaftNodeServer
 
   CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
 
+  # Destination for client-connection error logs; the supported seam for specs
+  # (and embedders) to capture what a dropped connection reported. Production
+  # code leaves this at STDERR, matching the operational logs elsewhere.
+  @@log_io : IO = STDERR
+
+  def self.log_io : IO
+    @@log_io
+  end
+
+  def self.log_io=(io : IO)
+    @@log_io = io
+  end
+
+  # A dropped client connection is otherwise invisible: malformed JSON, an
+  # auth failure, or a handler bug would vanish with only a hangup as a
+  # symptom. Log the peer, the action when it was parsed, and the error
+  # class/message. Never log the request line: it may carry SQL payloads or
+  # the client token.
+  def self.log_connection_error(peer : Socket::Address, action : String?, ex : Exception)
+    message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")
+    @@log_io.puts "client connection error from #{peer} action=#{action || "none"}: #{ex.class}: #{message}"
+  rescue
+    nil
+  end
+
   # A client that sends a request and then never reads would otherwise pin
   # its handle_client fiber in sock.puts forever once the reply outgrows
   # the socket buffers. The timeout bounds that stall. Crystal's
@@ -318,6 +343,8 @@ module RaftNodeServer
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
                          db : TrashPandaDB::SQL::Database, token : String? = client_token,
                          write_timeout : Time::Span = CLIENT_REPLY_WRITE_TIMEOUT)
+    action : String? = nil
+    begin
     sock.read_timeout = 5.seconds
     sock.write_timeout = write_timeout
     line = sock.gets
@@ -466,13 +493,16 @@ module RaftNodeServer
     rescue ex : DB::Error
       JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "db error" } }
     rescue ex
+      log_connection_error(sock.remote_address, action, ex)
       JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "error" } }
     end
 
     sock.puts(response)
-  rescue
-  ensure
-    sock.close rescue nil
+    rescue ex
+      log_connection_error(sock.remote_address, action, ex)
+    ensure
+      sock.close rescue nil
+    end
   end
 
   def self.env_or(name : String, fallback : String) : String
