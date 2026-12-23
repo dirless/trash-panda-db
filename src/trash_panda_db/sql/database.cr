@@ -2881,18 +2881,8 @@ module TrashPandaDB::SQL
       when "CURRENT_TIME"
         return Time.utc.to_s("%H:%M:%S").as(Value)
       end
-      if expr.quoted
-        if s = schema
-          if idx = s.cols.index { |c| c.name == expr.col }
-            # Use row_val_or_default: pre-migration rows may not have this column yet;
-            # columns with NOT NULL DEFAULT return the default (SQLite semantics).
-            return row_val_or_default(row, idx, s)
-          else
-            return expr.col.as(Value)
-          end
-        else
-          return expr.col.as(Value)
-        end
+      if expr.quoted && schema.nil?
+        return expr.col.as(Value)
       end
       s = schema || raise DB::Error.new("column reference requires a FROM clause")
       # Table-qualified reference (e.g. a.id) — for join schemas where cols are named "a.id"
