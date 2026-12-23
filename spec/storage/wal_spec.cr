@@ -735,3 +735,65 @@ class TrashPandaDBStorageWalFrameValidationTest < TPDBTest
   end
 
 end
+
+class TrashPandaDBStorageWalSentinelBoundsTest < TPDBTest
+  def test_commit_without_effective_version_does_not_record_page_count_as_version
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.write_page(1_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x11_u8))
+      wal.commit(9_u32, 0_u32)
+      wal.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal2.committed_effective_version
+      wal2.close
+    end
+  end
+
+  def test_replay_rejects_sentinel_page_count_out_of_range
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.commit(TrashPandaDB::Storage::WAL_MAX_PAGE_NO + 1, 0_u32)
+      wal.close
+
+      assert_raises_matching(DB::Error, /corrupt WAL commit sentinel.*page_count/) do
+        TrashPandaDB::Storage::WAL.new(wal_path)
+      end
+    end
+  end
+
+  def test_replay_rejects_sentinel_free_list_head_out_of_range
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.commit(4_u32, 100_u32)
+      wal.close
+
+      assert_raises_matching(DB::Error, /corrupt WAL commit sentinel.*free_list_head/) do
+        TrashPandaDB::Storage::WAL.new(wal_path)
+      end
+    end
+  end
+
+  def test_rejects_zero_and_future_wal_header_versions_without_truncating
+    [0_u32, TrashPandaDB::Storage::DB_VERSION + 1].each do |bad_version|
+      with_tmp_path do |path|
+        wal_path = "#{path}-wal"
+        header = Bytes.new(TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i)
+        TrashPandaDB::Storage::WAL_MAGIC.to_slice.copy_to(header[0, 8])
+        IO::ByteFormat::LittleEndian.encode(bad_version, header[8, 4])
+        File.open(wal_path, "wb") do |f|
+          f.write(header)
+          f.write(Bytes.new(100, 0xBB_u8))
+        end
+        before = File.read(wal_path)
+        assert_raises_matching(DB::Error, /unsupported format version/) do
+          TrashPandaDB::Storage::WAL.new(wal_path)
+        end
+        assert_equal before, File.read(wal_path), "WAL with version #{bad_version} must be left untouched"
+      end
+    end
+  end
+end

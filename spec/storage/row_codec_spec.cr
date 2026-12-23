@@ -162,7 +162,7 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
     assert_equal 65_535, roundtrip(row).size
 
     too_many = Array(TrashPandaDB::SQL::Value).new(65_536, nil.as(TrashPandaDB::SQL::Value))
-    assert_raises(OverflowError) { RC.encode(too_many) }
+    assert_raises_matching(DB::Error, /too many columns/) { RC.encode(too_many) }
   end
 
   def test_encoded_layout_for_single_values
@@ -520,4 +520,11 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
       assert_equal v, RC.decode_key(RC.encode_key(v))
     end
   end
+  def test_encode_rejects_more_than_65535_columns_with_db_error
+    row = Array(TrashPandaDB::SQL::Value).new(65_536, nil.as(TrashPandaDB::SQL::Value))
+    assert_raises_matching(DB::Error, /too many columns/) do
+      RC.encode(row)
+    end
+  end
+
 end

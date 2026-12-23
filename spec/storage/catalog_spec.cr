@@ -727,4 +727,110 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       refute_equal root, info[:root_page]
     end
   end
+  def test_load_treats_page_one_with_only_free_list_mirror_as_empty
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      freed = pager.allocate_page
+      pager.free_page(freed)
+      pager.commit
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = TrashPandaDB::Storage::Catalog.load(pager2)
+      assert_equal 0, result[:tables].size
+      assert_equal 0, result[:indexes].size
+      assert_equal freed, pager2.free_list_head
+      pager2.close
+    end
+  end
+
+  def test_load_raises_when_page_one_continuation_pointer_is_beyond_eof
+    with_pager do |pager|
+      page = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
+      page[0] = TrashPandaDB::Storage::BTREE_PAGE_CATALOG
+      LE.encode(0_u16, page[1, 2])
+      LE.encode(9999_u32, page[3, 4])
+      LE.encode(0_u16, page[7, 2])
+      pager.write_page(1_u32, page)
+      pager.commit
+
+      assert_raises_matching(DB::Error, /continuation page 1 points to page 9999 beyond end of file/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
+      end
+    end
+  end
+
+  def test_load_legacy_continuation_pointing_at_page_five_opens
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      tables = {} of String => TrashPandaDB::SQL::Table
+      btrees = {} of String => TrashPandaDB::Storage::BTree
+      2.times do |t|
+        name = "wide#{t}"
+        table, root = make_table(pager, name, 300)
+        tables[name] = table
+        btrees[name] = TrashPandaDB::Storage::BTree.new(pager, root)
+      end
+      TrashPandaDB::Storage::Catalog.save(pager, tables, btrees)
+      pager.commit
+
+      chain = [] of UInt32
+      page_no = LE.decode(UInt32, pager.read_page(1_u32)[3, 4])
+      while page_no != 0
+        chain << page_no
+        page_no = LE.decode(UInt32, pager.read_page(page_no)[1, 4])
+      end
+      assert chain.size >= 2, "expected at least two continuation pages, got #{chain.size}"
+      assert_equal 5_u32, chain[1]
+
+      # Rebuild the chain in the pre-v7 untyped layout: [0..3] next_page,
+      # content from [4..]. The second page (page 5) makes the first page's
+      # next_page low byte 0x05, which must not be mistaken for a typed page.
+      content = IO::Memory.new
+      chain.each do |pg|
+        cont = pager.read_page(pg)
+        content.write(cont[5, cont.size - 5])
+      end
+      content_bytes = content.to_slice
+      cont_cap = TrashPandaDB::Storage::PAGE_SIZE.to_i - 4
+      chain.each_with_index do |pg, i|
+        legacy = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
+        chunk = content_bytes[i * cont_cap, Math.min(cont_cap, content_bytes.size - i * cont_cap)]
+        chunk.copy_to(legacy[4, chunk.size])
+        next_page = i + 1 < chain.size ? chain[i + 1] : 0_u32
+        LE.encode(next_page, legacy[0, 4])
+        pager.write_page(pg, legacy)
+      end
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      buf = Bytes.new(4)
+      LE.encode(TrashPandaDB::Storage::DB_VERSION_INDEXKEY, buf)
+      File.open(path, "r+b") do |f|
+        f.seek(TrashPandaDB::Storage::DB_VER_OFFSET.to_i64)
+        f.write(buf)
+      end
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      result = TrashPandaDB::Storage::Catalog.load(pager2)
+      assert_equal 2, result[:tables].size
+      assert_equal 300, result[:tables]["wide0"][:schema].cols.size
+      assert_equal 300, result[:tables]["wide1"][:schema].cols.size
+      pager2.close
+    end
+  end
+
+  def test_save_rejects_more_than_65535_tables_with_db_error
+    with_pager do |pager|
+      table, root = make_table(pager, "t", 1)
+      tables = Hash(String, TrashPandaDB::SQL::Table).new
+      65_536.times { |i| tables["t#{i}"] = table }
+      assert_raises_matching DB::Error, /too many tables/ do
+        TrashPandaDB::Storage::Catalog.save(pager, tables,
+          {"t" => TrashPandaDB::Storage::BTree.new(pager, root)})
+      end
+    end
+  end
+
 end

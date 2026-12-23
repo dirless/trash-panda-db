@@ -258,9 +258,14 @@ module TrashPandaDB::Storage
           lo = mid + 1
         end
       end
-      return PageLayout.internal_rightmost(page) if lo >= cc
-      left_child, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, lo).to_i)
-      left_child
+      child = if lo >= cc
+        PageLayout.internal_rightmost(page)
+      else
+        left_child, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, lo).to_i)
+        left_child
+      end
+      raise DB::Error.new("corrupt btree: internal page has null child") if child == 0
+      child
     end
 
     # ── Private: Leftmost leaf ──────────────────────────────────────
@@ -306,17 +311,20 @@ module TrashPandaDB::Storage
       end
     end
 
-    private def free_subtree(page_no : UInt32) : Nil
+    private def free_subtree(page_no : UInt32, seen : Set(UInt32) = Set(UInt32).new) : Nil
+      raise DB::Error.new("corrupt btree: subtree page #{page_no} exceeds page_count #{@pager.page_count}") if page_no == 0 || page_no > @pager.page_count
+      raise DB::Error.new("corrupt btree: cycle in subtree links at page #{page_no}") if seen.includes?(page_no)
+      seen << page_no
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_INTERNAL
         cc = PageLayout.internal_cell_count(page).to_i
         cc.times do |i|
           left, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, i).to_i)
-          free_subtree(left)
+          free_subtree(left, seen)
         end
         rightmost = PageLayout.internal_rightmost(page)
-        free_subtree(rightmost) if rightmost != 0
+        free_subtree(rightmost, seen) if rightmost != 0
         @pager.free_page(page_no)
       when BTREE_PAGE_LEAF
         cc = PageLayout.leaf_cell_count(page).to_i
@@ -397,6 +405,7 @@ module TrashPandaDB::Storage
 
       target = find_child(page, key)
       idx = children.index(target) || cc
+      target_is_leaf = read_page(target)[0] == BTREE_PAGE_LEAF
       replacement = delete_recursive(target, key)
       return page_no if replacement == target
 
@@ -404,7 +413,9 @@ module TrashPandaDB::Storage
       # chain must happen while its prev/next header bytes are still
       # readable, i.e. before any free_page on it; and the freed page
       # must not be reachable from any separator or sibling afterwards.
-      unlink_leaf(target) if replacement == 0
+      # An emptied internal child has no sibling links (and already freed
+      # itself), so only a leaf may be spliced out of the leaf chain.
+      unlink_leaf(target) if replacement == 0 && target_is_leaf
       # Dropping an emptied child also drops exactly one separator: the
       # one before the child (its left boundary), or, for the first
       # child, the one after it (its right boundary). Either way the
@@ -527,13 +538,27 @@ module TrashPandaDB::Storage
       # pages recorded so far on failure, so the stranded chain pages are
       # not handed out by a later allocation in the same fatal statement.
       new_is_overflow = PageLayout.needs_overflow?(key, value)
-      new_first_page  = new_is_overflow ? write_overflow_chain(value) : 0_u32
+      cc = PageLayout.leaf_cell_count(page).to_i
+      # Check the rebuilt leaf fits before allocating the new overflow chain:
+      # a layout overflow is handled by the delete+insert fallback, which
+      # would allocate a second chain and leak the first if this one existed.
+      new_cell_size = new_is_overflow ? PageLayout.leaf_cell_overflow_byte_size(key) : PageLayout.leaf_cell_byte_size(key, value)
+      total_content = new_cell_size
+      cc.times do |i|
+        next if i == slot
+        offset = PageLayout.cell_ptr(page, i).to_i
+        k, v = PageLayout.read_leaf_cell(page, offset)
+        total_content += PageLayout.leaf_cell_is_overflow?(page, offset) ? PageLayout.leaf_cell_overflow_byte_size(k) : PageLayout.leaf_cell_byte_size(k, v)
+      end
+      if total_content + PageLayout.ptr_array_bytes(cc) > PAGE_SIZE.to_i
+        raise "Page overflow in leaf: needs #{total_content + PageLayout.ptr_array_bytes(cc)} bytes"
+      end
+      new_first_page = new_is_overflow ? write_overflow_chain(value) : 0_u32
 
       # Rebuild the leaf in memory with the new cell substituted, compacting
       # all cells to the end of the page. Building first (and only then a
       # single write_page) means a layout failure cannot leave the on-disk
       # leaf with the old cell removed but the new one absent.
-      cc = PageLayout.leaf_cell_count(page).to_i
       cells = Array(CellTuple).new(cc)
       new_ptr : Bytes? = nil
       new_ptr = begin
@@ -652,24 +677,11 @@ module TrashPandaDB::Storage
 
       # Split by cumulative byte size, not cell count: a half holding many
       # tiny cells plus one near-max cell can exceed a page even though it
-      # holds half the cells. Walk left cells until their bytes (cell content
-      # + 2-byte pointer each, plus the 16-byte header) first exceed half the
-      # total; that balances both halves by bytes. With inline cells capped
-      # at a third of usable space (PageLayout.needs_overflow?), the half
-      # holding the largest cell stays within a page, as does the other.
-      sizes = cells.map { |(k, v, is_ov, _)| is_ov ? PageLayout.leaf_cell_overflow_byte_size(k) : PageLayout.leaf_cell_byte_size(k, v) }
-      total = sizes.sum
-      mid = cells.size // 2
-      mid = 1 if mid < 1
-      mid = cells.size - 1 if mid > cells.size - 1
-      acc = 0
-      sizes.each_with_index do |sz, idx|
-        acc += sz + 2
-        if acc * 2 >= total + cells.size * 2 && idx + 1 < cells.size
-          mid = idx + 1
-          break
-        end
-      end
+      # holds half the cells. Pick the split that minimizes the larger half
+      # (cell content + 2-byte pointer each); with every cell capped at a
+      # third of usable space, both halves stay within one page.
+      sizes = cells.map { |(k, v, is_ov, _)| (is_ov ? PageLayout.leaf_cell_overflow_byte_size(k) : PageLayout.leaf_cell_byte_size(k, v)) + 2 }
+      mid = balanced_split_index(sizes)
       left_cells  = cells[0...mid]
       right_cells = cells[mid..]
 
@@ -702,12 +714,52 @@ module TrashPandaDB::Storage
       {promoted_key, right_page_no}
     end
 
+    # Split point (1..footprints.size-1) minimizing the larger half, so a
+    # byte-balanced split never leaves either leaf half over a page.
+    private def balanced_split_index(footprints : Array(Int32)) : Int32
+      best = 1
+      best_max = Int32::MAX
+      total = footprints.sum
+      left = 0
+      (footprints.size - 1).times do |i|
+        left += footprints[i]
+        m = {left, total - left}.max
+        if m < best_max
+          best_max = m
+          best = i + 1
+        end
+      end
+      best
+    end
+
+    # Internal split point: cell mid is promoted to the parent, so the sides
+    # are 0...mid and (mid+1).. and both must hold at least one cell.
+    private def internal_split_index(footprints : Array(Int32)) : Int32
+      if footprints.size < 3
+        raise "Page overflow in internal: cannot split #{footprints.size} cell(s) with both halves non-empty"
+      end
+      best = 1
+      best_max = Int32::MAX
+      total = footprints.sum
+      left = 0
+      (1...(footprints.size - 1)).each do |mid|
+        left += footprints[mid - 1]
+        right = total - left - footprints[mid]
+        m = {left, right}.max
+        if m < best_max
+          best_max = m
+          best = mid
+        end
+      end
+      best
+    end
+
     private def write_cells_to_leaf(page : Bytes, cells : Array(CellTuple)) : Nil
       fe = PAGE_SIZE.to_i
       cells.each_with_index do |(k, v, overflow, actual_size), i|
         cell_size = overflow ? PageLayout.leaf_cell_overflow_byte_size(k) : PageLayout.leaf_cell_byte_size(k, v)
         fe -= cell_size
-        raise "Page overflow in leaf: fe=#{fe}, cell_size=#{cell_size}" if fe < 0
+        raise "Page overflow in leaf: fe=#{fe}, cell_size=#{cell_size}" if fe < PageLayout.ptr_array_bytes(cells.size)
         if overflow
           first_page_no = IO::ByteFormat::LittleEndian.decode(UInt32, v)
           PageLayout.write_leaf_cell_overflow(page, fe, k, first_page_no, actual_size)
@@ -794,7 +846,11 @@ module TrashPandaDB::Storage
         rightmost = new_right_child
       end
 
-      mid = cells.size // 2
+      # Balance by byte size too, leaving a promoted separator and at least
+      # one surviving cell on each side (a 0-cell internal child would have
+      # to collapse through delete without leaf sibling links).
+      sizes = cells.map { |(_, k)| PageLayout.internal_cell_byte_size(k) + 2 }
+      mid = internal_split_index(sizes)
       promoted_left, promoted_key = cells[mid]
       left_cells  = cells[0...mid]
       right_cells = cells[(mid + 1)..]
@@ -820,7 +876,7 @@ module TrashPandaDB::Storage
       cells.each_with_index do |(left, k), i|
         cell_size = PageLayout.internal_cell_byte_size(k)
         fe -= cell_size
-        raise "Page overflow in internal: fe=#{fe}" if fe < 0
+        raise "Page overflow in internal: fe=#{fe}" if fe < PageLayout.ptr_array_bytes(cells.size)
         PageLayout.write_internal_cell(page, fe, left, k)
         PageLayout.set_cell_ptr(page, i, fe.to_u16)
       end

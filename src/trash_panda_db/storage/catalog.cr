@@ -50,6 +50,16 @@ module TrashPandaDB::Storage
       DB::Error.new("corrupt catalog: #{msg}")
     end
 
+    # A fresh page 1 may have bytes 9..13 written by the pager's WAL-mirrored
+    # free-list head before any Catalog.save ran; nothing else may be nonzero.
+    private def self.empty_catalog_page?(page : Bytes) : Bool
+      page.each_with_index do |b, i|
+        next if b == 0_u8
+        return false unless i >= FREE_LIST_HEAD_OFFSET && i <= FREE_LIST_FLAG_OFFSET
+      end
+      true
+    end
+
     private def self.wrap_decode(&)
       yield
     rescue ex : DB::Error
@@ -68,30 +78,58 @@ module TrashPandaDB::Storage
       raise corrupt("unexpected end of catalog content while decoding entry")
     end
 
+    private def self.valid_next_page?(next_page : UInt32, pager : Pager) : Bool
+      next_page == 0 || next_page <= pager.page_count
+    end
+
     # Read a continuation page header: {next_page, content_offset}.
-    # Typed files (stamped_version >= DB_VERSION_CATALOG_CONT) must carry
+    # Typed files (stamped_version >= DB_VERSION_CATALOG_CONT) carry
     # BTREE_PAGE_CATALOG_CONT at [0] with next_page at [1..4]; legacy files
-    # keep the untyped [0..3] next_page layout.  A typed page whose marker
-    # is missing, or whose next_page is outside the file, is corrupt: the
-    # chain was aimed at a btree/free page or past the end.
-    private def self.decode_cont_header(page : Bytes, page_no : UInt32, pager : Pager) : Tuple(UInt32, Int32)
-      # Dual-format (H-11): typed pages carry BTREE_PAGE_CATALOG_CONT at [0];
-      # legacy (pre-v7) pages have next_page at [0..3].  Detect per page by
-      # the type byte, not solely by the stamped header: a WAL-only v7 write
-      # over a v6 header and a restamped v7 header over legacy pages both
-      # occur in crash windows.  Ambiguity: a legacy next_page whose low
-      # byte equals the type byte (next_page in 5, 261, ...) is misread
-      # typed; the bounds/next checks then either fail closed or, for
-      # next_page=5 (invalid as a catalog cont in practice here), raise.
-      # On balance per-page sniffing is strictly safer than header-only.
+    # keep the untyped [0..3] next_page layout.  The stamped version picks
+    # the primary layout, but per-page fallback handles the crash windows
+    # where WAL-only typed pages sit over a legacy header or a restamped
+    # header sits over legacy pages.  In a legacy file a next_page whose low
+    # byte is 0x05 (pages 5, 261, ...) looks typed: prefer the legacy
+    # interpretation while it is bounds-valid so such chains stay readable.
+    private def self.decode_cont_header(page : Bytes, page_no : UInt32, pager : Pager, force_layout : Bool? = nil) : Tuple(UInt32, Int32)
+      legacy_next = LE.decode(UInt32, page[0, 4])
       if page[0] == BTREE_PAGE_CATALOG_CONT
-        next_page = LE.decode(UInt32, page[1, 4])
-        if next_page != 0 && next_page > pager.page_count
-          raise corrupt("continuation page #{page_no} points to page #{next_page} beyond end of file (#{pager.page_count} pages)")
+        typed_next = LE.decode(UInt32, page[1, 4])
+        typed_ok = valid_next_page?(typed_next, pager)
+        legacy_ok = legacy_next <= pager.page_count
+        if force_layout == true
+          if typed_ok
+            return {typed_next, CONT_HDR_SIZE}
+          end
+          raise corrupt("continuation page #{page_no} points to page #{typed_next} beyond end of file (#{pager.page_count} pages)")
+        elsif force_layout == false
+          if legacy_ok
+            return {legacy_next, 4}
+          end
+          raise corrupt("continuation page #{page_no} points to page #{legacy_next} beyond end of file (#{pager.page_count} pages)")
         end
-        {next_page, CONT_HDR_SIZE}
+        if pager.stamped_version >= DB_VERSION_CATALOG_CONT
+          if typed_ok
+            {typed_next, CONT_HDR_SIZE}
+          elsif legacy_ok
+            {legacy_next, 4}
+          else
+            raise corrupt("continuation page #{page_no} points to page #{typed_next} beyond end of file (#{pager.page_count} pages)")
+          end
+        else
+          if legacy_ok
+            {legacy_next, 4}
+          elsif typed_ok
+            {typed_next, CONT_HDR_SIZE}
+          else
+            raise corrupt("continuation page #{page_no} points to page #{typed_next} beyond end of file (#{pager.page_count} pages)")
+          end
+        end
       else
-        next_page = LE.decode(UInt32, page[0, 4])
+        if force_layout == true
+          raise corrupt("continuation page #{page_no} has type byte #{page[0]}, expected #{BTREE_PAGE_CATALOG_CONT} (catalog continuation)")
+        end
+        next_page = legacy_next
         if next_page != 0 && next_page > pager.page_count
           raise corrupt("continuation page #{page_no} points to page #{next_page} beyond end of file (#{pager.page_count} pages)")
         end
@@ -109,19 +147,39 @@ module TrashPandaDB::Storage
     # Persist all table schemas + btree root pages + indexes, spanning multiple pages if needed.
     def self.save(pager : Pager, tables : Hash(String, SQL::Table), btrees : Hash(String, BTree), indexes : Hash(String, IndexMeta) = {} of String => IndexMeta) : Nil
       # Collect existing overflow page chain so we can reuse or free pages.
+      if tables.size > UInt16::MAX
+        raise DB::Error.new("too many tables to persist (#{tables.size}, maximum is #{UInt16::MAX})")
+      end
+      if indexes.size > UInt16::MAX
+        raise DB::Error.new("too many indexes to persist (#{indexes.size}, maximum is #{UInt16::MAX})")
+      end
       old_overflow = [] of UInt32
       if pager.page_count >= CATALOG_PAGE
         p1 = pager.read_page(CATALOG_PAGE)
         if p1[0] == BTREE_PAGE_CATALOG
-          np = LE.decode(UInt32, p1[3, 4])
-          seen = Set(UInt32).new
-          while np != 0
-            raise DB::Error.new("corrupt catalog: continuation page cycle at page #{np}") if seen.includes?(np)
-            seen << np
-            old_overflow << np
-            cont = pager.read_page(np)
-            np = decode_cont_header(cont, np, pager)[0]
+          first_np = LE.decode(UInt32, p1[3, 4])
+          first_error : DB::Error? = nil
+          [nil, false, true].each do |force|
+            collected = [] of UInt32
+            np = first_np
+            seen = Set(UInt32).new
+            seen << CATALOG_PAGE
+            while np != 0
+              raise DB::Error.new("corrupt catalog: continuation page cycle at page #{np}") if seen.includes?(np)
+              if np > pager.page_count
+                raise corrupt("continuation page #{CATALOG_PAGE} points to page #{np} beyond end of file (#{pager.page_count} pages)")
+              end
+              seen << np
+              collected << np
+              cont = pager.read_page(np)
+              np = decode_cont_header(cont, np, pager, force)[0]
+            end
+            old_overflow = collected
+            break
+          rescue ex : DB::Error
+            first_error ||= ex
           end
+          raise first_error.not_nil! if first_error && old_overflow.empty? && first_np != 0
         end
       end
 
@@ -216,45 +274,58 @@ module TrashPandaDB::Storage
 
       page = pager.read_page(CATALOG_PAGE)
       if page[0] != BTREE_PAGE_CATALOG
-        # All-zero page 1 is a fresh/unwritten catalog (new DB); any other
-        # type byte is physical corruption (H-18) -- never silently empty.
-        return empty if page.all?(&.zero?)
+        # An unwritten page 1 (new DB, possibly already carrying the WAL-mirrored
+        # free-list head/flag from a page free before the first Catalog.save)
+        # is an empty catalog; any other type byte is corruption (H-18).
+        return empty if page[0] == BTREE_PAGE_FREE && empty_catalog_page?(page)
         raise corrupt("catalog page 1 has type byte #{page[0]}, expected #{BTREE_PAGE_CATALOG} (catalog)")
       end
 
       table_count = LE.decode(UInt16, page[1, 2]).to_i
       next_np     = LE.decode(UInt32, page[3, 4])
       index_count = LE.decode(UInt16, page[7, 2]).to_i
-
-      # Assemble full content from page 1 + continuation chain.
-      content = IO::Memory.new
-      content.write(page[16, page.size - 16])
-      seen_pages = Set(UInt32).new
-      while next_np != 0
-        raise corrupt("continuation page cycle at page #{next_np}") if seen_pages.includes?(next_np)
-        seen_pages << next_np
-        cont = pager.read_page(next_np)
-        cont_next, cont_off = decode_cont_header(cont, next_np, pager)
-        content.write(cont[cont_off, cont.size - cont_off])
-        next_np = cont_next
+      if next_np != 0 && next_np > pager.page_count
+        raise corrupt("continuation page #{CATALOG_PAGE} points to page #{next_np} beyond end of file (#{pager.page_count} pages)")
       end
-      content.rewind
 
       extended = page[15] == 1_u8
       has_counts = page[14] == 1_u8
-      wrap_decode do
-        table_count.times do
-          name, schema, next_rowid, root_page, est_rows = decode_entry(content, extended, has_counts)
-          tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page, est_rows: est_rows}
+      first_error : DB::Error? = nil
+      [nil, false, true].each do |force|
+        # Assemble full content from page 1 + continuation chain.
+        content = IO::Memory.new
+        content.write(page[16, page.size - 16])
+        seen_pages = Set(UInt32).new
+        seen_pages << CATALOG_PAGE
+        np = next_np
+        while np != 0
+          raise corrupt("continuation page cycle at page #{np}") if seen_pages.includes?(np)
+          seen_pages << np
+          cont = pager.read_page(np)
+          cont_next, cont_off = decode_cont_header(cont, np, pager, force)
+          content.write(cont[cont_off, cont.size - cont_off])
+          np = cont_next
         end
+        content.rewind
 
-        index_count.times do
-          meta = decode_index_entry(content)
-          indexes[meta.name] = meta
+        attempt_tables = Hash(String, NamedTuple(schema: SQL::TableSchema, next_rowid: Int64, root_page: UInt32, est_rows: Int64?)).new
+        attempt_indexes = Hash(String, IndexMeta).new
+        wrap_decode do
+          table_count.times do
+            name, schema, next_rowid, root_page, est_rows = decode_entry(content, extended, has_counts)
+            attempt_tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page, est_rows: est_rows}
+          end
+
+          index_count.times do
+            meta = decode_index_entry(content)
+            attempt_indexes[meta.name] = meta
+          end
         end
+        return {tables: attempt_tables, indexes: attempt_indexes}
+      rescue ex : DB::Error
+        first_error ||= ex
       end
-
-      {tables: tables, indexes: indexes}
+      raise first_error.not_nil!
     end
 
     private def self.write_name_byte(io : IO, value : String, kind : String) : Nil
@@ -267,6 +338,9 @@ module TrashPandaDB::Storage
     end
 
     private def self.encode_entry(io : IO, name : String, schema : SQL::TableSchema, next_rowid : Int64, root_page : UInt32, est_rows : Int64? = nil) : Nil
+      if schema.cols.size > UInt16::MAX
+        raise DB::Error.new("too many columns in table #{name.inspect} (#{schema.cols.size}, maximum is #{UInt16::MAX})")
+      end
       write_name_byte(io, name, "table name")
       LE.encode(root_page, io)
       LE.encode(schema.cols.size.to_u16, io)
@@ -276,6 +350,9 @@ module TrashPandaDB::Storage
       LE.encode(next_rowid, io)
       LE.encode(est_rows || -1_i64, io)
       pk_names = schema.pk_col_names
+      if pk_names.size > 255
+        raise DB::Error.new("too many primary key columns (#{pk_names.size}, maximum is 255)")
+      end
       io.write_byte(pk_names.size.to_u8)
       pk_names.each { |n| write_name_byte(io, n, "primary key column") }
       schema.cols.each do |col|
@@ -284,6 +361,9 @@ module TrashPandaDB::Storage
         io.write_byte(col.not_null ? 1_u8 : 0_u8)
         if dsql = col.default_sql
           b = dsql.to_slice
+          if b.size > UInt16::MAX
+            raise DB::Error.new("column #{col.name.inspect} default expression too long (#{b.size} bytes, maximum is #{UInt16::MAX})")
+          end
           io.write_byte(1_u8)
           LE.encode(b.size.to_u16, io)
           io.write(b)
@@ -300,6 +380,9 @@ module TrashPandaDB::Storage
     private def self.write_ext_str(io : IO, s : String?) : Nil
       if s
         b = s.to_slice
+        if b.size > UInt16::MAX
+          raise DB::Error.new("column extension metadata too long (#{b.size} bytes, maximum is #{UInt16::MAX})")
+        end
         io.write_byte(1_u8)
         LE.encode(b.size.to_u16, io)
         io.write(b)

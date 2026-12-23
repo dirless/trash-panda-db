@@ -64,7 +64,12 @@ module TrashPandaDB::Storage
   WAL_COMMIT_STATE2_FLAG_HEADER   = 1_u32
   WAL_COMMIT_STATE2_FLAG_EFFECTIVE = 2_u32
   # Resource bounds for corrupt-size defence (M-12/M-14/M-15).
-  MAX_KEY_SIZE          = PAGE_SIZE - 64
+  # A key must fit three times on an internal page (6-byte cell header +
+  # 2-byte pointer each) so a split can promote one separator and still leave
+  # a cell on both sides, and an overflow leaf cell (6-byte header + 4-byte
+  # pointer) must stay within the same one-third budget PageLayout uses for
+  # inline cells, so either half of a leaf split fits a full-size cell.
+  MAX_KEY_SIZE          = (PAGE_SIZE - 18_u32) // 3 - 12_u32
   MAX_OVERFLOW_VALUE_SIZE = 256 * 1024 * 1024
 
   # WAL file header layout (32 bytes total):

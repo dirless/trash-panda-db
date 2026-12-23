@@ -239,6 +239,102 @@ class V1MigrationTest < TPDBTest
     end
   end
 
+
+  def test_crash_retry_restores_migrate_old_wal_and_cleans_tmp_wal
+    with_tmp_path do |path|
+      empty_json = %({"version":1,"tables":[]})
+      wal_json = %({"version":1,"tables":[{"name":"t","col_names":["a"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":-1,"auto_pk":false,"rows":[[42]]}]})
+      write_v1_file(path, empty_json, wal_json)
+      # Simulate a crash after the old WAL was renamed aside but before the
+      # new main file was installed.
+      File.rename("#{path}-wal", "#{path}.migrate-old-wal")
+      refute File.exists?("#{path}-wal")
+
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      assert_equal 1, result.tables
+      assert_equal 1_i64, result.rows
+      refute File.exists?("#{path}.migrate-old-wal")
+      refute File.exists?("#{path}.migrate-tmp")
+      refute File.exists?("#{path}.migrate-tmp-wal"), "successful migration must not orphan its temp WAL"
+      refute File.exists?("#{path}-wal")
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      begin
+        info = TrashPandaDB::Storage::Catalog.load(pager)[:tables]["t"]
+        rows = scan_rows(pager, info[:root_page])
+        assert_equal [[42_i64]], rows.map { |r| [r[0]] }
+      ensure
+        pager.close
+      end
+    end
+  end
+
+  def test_v1_wal_torn_frame_beyond_resource_limit_is_ignored
+    with_tmp_path do |path|
+      empty_json = %({"version":1,"tables":[]})
+      wal_json = %({"version":1,"tables":[{"name":"t","col_names":["a"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":-1,"auto_pk":false,"rows":[[42]]}]})
+      write_v1_file(path, empty_json, wal_json)
+      File.open("#{path}-wal", "ab") do |f|
+        fh = Bytes.new(8)
+        IO::ByteFormat::LittleEndian.encode(2_000_000_u32, fh[0, 4])
+        IO::ByteFormat::LittleEndian.encode(0_u32, fh[4, 4])
+        f.write(fh)
+        f.write(Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i, 0x11_u8))
+      end
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      assert_equal 1, result.tables
+      assert_equal 1_i64, result.rows
+    end
+  end
+
+  def test_v1_wal_page_zero_commit_frame_commits_pending_frames
+    with_tmp_path do |path|
+      empty_json = %({"version":1,"tables":[]})
+      table_json = %({"version":1,"tables":[{"name":"t","col_names":["a"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":-1,"auto_pk":false,"rows":[[7]]}]})
+      write_v1_file(path, empty_json)
+      File.open("#{path}-wal", "wb") do |f|
+        wh = Bytes.new(32)
+        TrashPandaDB::Storage::WAL_MAGIC.to_slice.copy_to(wh[0, 8])
+        IO::ByteFormat::LittleEndian.encode(1_u32, wh[8, 4])
+        f.write(wh)
+        page = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i)
+        table_json.to_slice.copy_to(page[0, table_json.bytesize])
+        fh = Bytes.new(8)
+        IO::ByteFormat::LittleEndian.encode(1_u32, fh[0, 4])
+        IO::ByteFormat::LittleEndian.encode(0_u32, fh[4, 4])
+        f.write(fh)
+        f.write(page)
+        fh2 = Bytes.new(8)
+        IO::ByteFormat::LittleEndian.encode(0_u32, fh2[0, 4])
+        IO::ByteFormat::LittleEndian.encode(1_u32, fh2[4, 4])
+        f.write(fh2)
+        f.write(Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i))
+      end
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      assert_equal 1, result.tables
+      assert_equal 1_i64, result.rows
+    end
+  end
+
+  def test_int64_max_primary_key_migrates_without_overflow
+    with_tmp_path do |path|
+      json = %({"version":1,"tables":[{"name":"mx","col_names":["id"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":0,"auto_pk":false,"rows":[[9223372036854775807]]}]})
+      write_v1_file(path, json)
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      assert_equal 1, result.tables
+      assert_equal 1_i64, result.rows
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      begin
+        info = TrashPandaDB::Storage::Catalog.load(pager)[:tables]["mx"]
+        assert_equal Int64::MAX, info[:next_rowid]
+        rows = scan_rows(pager, info[:root_page])
+        assert_equal [[Int64::MAX]], rows.map { |r| [r[0]] }
+      ensure
+        pager.close
+      end
+    end
+  end
+
   private def scan_rows(pager : TrashPandaDB::Storage::Pager, root_page : UInt32) : Array(Array(TrashPandaDB::SQL::Value))
     rows = [] of Array(TrashPandaDB::SQL::Value)
     TrashPandaDB::Storage::BTree.new(pager, root_page).scan do |_k, v|

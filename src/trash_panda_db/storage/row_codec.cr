@@ -25,6 +25,9 @@ module TrashPandaDB::Storage
     TAG_BOOL    = 5_u8
 
     def self.encode(row : Array(SQL::Value)) : Bytes
+      if row.size > UInt16::MAX
+        raise DB::Error.new("row has too many columns (#{row.size}, maximum is #{UInt16::MAX})")
+      end
       io = IO::Memory.new
       col_count = row.size.to_u16
       LE.encode(col_count, io)
@@ -97,7 +100,7 @@ module TrashPandaDB::Storage
           buf = Bytes.new(8); read_or_corrupt(io, buf, "column #{i} float64 payload"); LE.decode(Float64, buf).as(SQL::Value)
         when TAG_TEXT
           len = read_length(io, i, "text")
-          sbuf = Bytes.new(len); io.read_fully(sbuf)
+          sbuf = Bytes.new(len); read_or_corrupt(io, sbuf, "column #{i} text payload")
           text = String.new(sbuf)
           unless text.valid_encoding?
             corrupt(i, "text column contains invalid UTF-8")
@@ -105,7 +108,7 @@ module TrashPandaDB::Storage
           text.as(SQL::Value)
         when TAG_BLOB
           len = read_length(io, i, "blob")
-          bbuf = Bytes.new(len); io.read_fully(bbuf)
+          bbuf = Bytes.new(len); read_or_corrupt(io, bbuf, "column #{i} blob payload")
           bbuf.as(SQL::Value)
         when TAG_BOOL
           b = io.read_byte || corrupt(i, "missing bool payload"); (b != 0_u8).as(SQL::Value)

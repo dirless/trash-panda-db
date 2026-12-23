@@ -115,3 +115,26 @@ class TrashPandaDBStoragePageLayoutLeafRemoveAtTest < TPDBTest
     assert PageLayout.leaf_has_room?(page, cs)
   end
 end
+
+
+class TrashPandaDBStoragePageLayoutBoundsTest < TPDBTest
+  def test_corrupt_cell_reads_raise_db_error_not_index_error
+    page = Bytes.new(PAGE_SIZE.to_i)
+    assert_raises_matching(DB::Error, /corrupt btree page/) do
+      PageLayout.read_leaf_cell(page, PAGE_SIZE.to_i - 2)
+    end
+    assert_raises_matching(DB::Error, /corrupt btree page/) do
+      PageLayout.read_internal_cell(page, PAGE_SIZE.to_i - 1)
+    end
+    assert_raises_matching(DB::Error, /corrupt btree page/) do
+      PageLayout.cell_ptr(page, 5000)
+    end
+    # A cell header claiming a huge key that runs off the page is corrupt.
+    off = 100
+    IO::ByteFormat::LittleEndian.encode(UInt16::MAX, page[off, 2])
+    IO::ByteFormat::LittleEndian.encode(4_u32, page[off + 2, 4])
+    assert_raises_matching(DB::Error, /corrupt btree page/) do
+      PageLayout.read_leaf_cell(page, off)
+    end
+  end
+end
