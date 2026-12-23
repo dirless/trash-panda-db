@@ -4,7 +4,12 @@ end
 
 module TrashPandaDB::Storage
   PAGE_SIZE    = 4096_u32
-  DB_MAGIC     = "TPANDADB"
+  # Upper bound on Pager's clean-page cache (file-backed mode): 1024 pages x
+  # 4 KiB = 4 MiB.  Pages still held by the WAL (dirty or committed) are never
+  # evicted, so the bound can be exceeded transiently while a large
+  # transaction is in flight; eviction resumes once the WAL releases them.
+  PAGE_CACHE_MAX_PAGES = 1024_u32
+  DB_MAGIC             = "TPANDADB"
   WAL_MAGIC    = "TPANDAWL"
   DB_VERSION   = 3_u32
 
