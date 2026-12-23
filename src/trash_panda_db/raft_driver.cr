@@ -202,7 +202,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
       when String  then v
       when Bytes   then v
       when Time    then v.to_rfc3339
-      else              nil
+      else              raise ::DB::Error.new("TrashPandaDB: unsupported parameter type #{v.class}")
       end
     end
   end

@@ -55,7 +55,7 @@ class TrashPandaDB::Statement < DB::Statement
     when String  then v
     when Bytes   then v
     when Time    then v.to_s(TrashPandaDB::DATE_FORMAT_SUBSECOND_Z)
-    else              nil
+    else              raise DB::Error.new("TrashPandaDB: unsupported parameter type #{v.class}")
     end
   end
 end

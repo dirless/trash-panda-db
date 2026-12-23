@@ -103,8 +103,13 @@ DB::DriverSpecs(TrashPandaDB::Any).run do |ctx|
     res.rows_affected.should eq(1)
   end
 
-  pending "raises on unsupported param types" do
-    # SQLite3-specific error message format; trashpanda will have its own
+  it "raises on unsupported param types" do |db|
+    expect_raises(DB::Error, /TrashPandaDB: unsupported parameter type NotSupportedType/) do
+      db.query "select ?", NotSupportedType.new
+    end
+    expect_raises(DB::Error, /TrashPandaDB: unsupported parameter type NotSupportedType/) do
+      db.exec "select ?", NotSupportedType.new
+    end
   end
 
   it "ensures statements are closed" do |db|
