@@ -20,6 +20,8 @@ require "socket"
 # internal mutex and writes are forwarded to it automatically.
 
 class TrashPandaDB::RaftDriver < DB::Driver
+  MAX_REPLY_LINE_SIZE = 16 * 1024 * 1024
+
   class Connection < DB::Connection
     def initialize(options : ::DB::Connection::Options, @uri : URI)
       super(options)
@@ -88,7 +90,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
       sock.read_timeout = 45.seconds
       sock.write_timeout = 5.seconds
       sock.puts(payload)
-      raw = sock.gets || %({"ok":false,"error":"no response from Raft node"})
+      raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE) || %({"ok":false,"error":"no response from Raft node"})
       sock.close
       JSON.parse(raw)
     rescue ex
@@ -100,6 +102,18 @@ class TrashPandaDB::RaftDriver < DB::Driver
     private def _propose(sql : String, args : Array(TrashPandaDB::SQL::Value)) : Nil
       resp = send_request("propose", sql, args)
       raise ::DB::Error.new(resp["error"]?.try(&.as_s) || "Raft propose failed") unless resp["ok"]?.try(&.as_bool)
+    end
+
+    private def read_bounded_line(io : IO, limit : Int32) : String?
+      raw = io.gets(limit + 2, chomp: false)
+      return nil if raw.nil?
+      if raw.ends_with?("\n")
+        content = raw[0...-1]
+        raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
+        return content.chomp('\r')
+      end
+      raise "reply line exceeds #{limit} byte limit" if raw.bytesize > limit
+      raw
     end
 
     private def encode_value(j : JSON::Builder, v : TrashPandaDB::SQL::Value) : Nil

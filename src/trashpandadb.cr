@@ -112,6 +112,38 @@ module RaftNodeServer
   CLIENT_REPLY_WRITE_TIMEOUT = 10.seconds
   FORWARD_TIMEOUT = 30.seconds
 
+  # A client request is one JSON line carrying SQL plus params; legitimate
+  # statements and result rows fit comfortably in 1 MiB, and anything larger
+  # is rejected instead of being buffered without bound (issue #90). The
+  # same cap bounds replies read from a leader in forward_to and replies
+  # read by the companion clients, so a hostile peer cannot exhaust memory
+  # on either side of the client plane.
+  MAX_CLIENT_LINE_SIZE = 1 * 1024 * 1024
+  MAX_CLIENT_REPLY_SIZE = 16 * 1024 * 1024
+
+  class LineTooLong < Exception
+    def initialize(limit : Int32)
+      super("line exceeds #{limit} byte limit")
+    end
+  end
+
+  # Reads one line or raises LineTooLong after buffering at most limit+2
+  # bytes: gets(limit+2) returns limit+1 bytes without a newline, or
+  # limit+2 bytes ending in a newline, only when the line is over the cap.
+  # A shorter return without a newline is EOF, matching plain gets.
+  def self.read_bounded_line(io : IO, limit : Int32) : String?
+    raw = io.gets(limit + 2, chomp: false)
+    return nil if raw.nil?
+    if raw.ends_with?("\n")
+      return nil if raw.size == limit + 2 && !raw[0...-1].ends_with?("\n") && raw.bytesize > limit + 1
+      content = raw[0...-1]
+      raise LineTooLong.new(limit) if content.bytesize > limit
+      return content.chomp('\r')
+    end
+    raise LineTooLong.new(limit) if raw.bytesize > limit
+    raw
+  end
+
   # Full server-side handling budget for a forwarded request, from the
   # follower reading its line to writing the reply: the follower's own read
   # (CLIENT_READ_TIMEOUT), the follower->leader wait (FORWARD_TIMEOUT --
@@ -392,7 +424,7 @@ module RaftNodeServer
     fwd.read_timeout  = FORWARD_TIMEOUT
     fwd.write_timeout = 2.seconds
     fwd.puts(wire)
-    reply = fwd.gets || %({"ok":false,"error":"no reply from leader"})
+    reply = read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE) || %({"ok":false,"error":"no reply from leader"})
     fwd.close
     reply
   rescue ex
@@ -422,7 +454,12 @@ module RaftNodeServer
     begin
     sock.read_timeout = CLIENT_READ_TIMEOUT
     sock.write_timeout = write_timeout
-    line = sock.gets
+    line = begin
+      read_bounded_line(sock, MAX_CLIENT_LINE_SIZE)
+    rescue ex : LineTooLong
+      log_connection_error(sock.remote_address, nil, ex)
+      return
+    end
     unless line
       sock.close
       return

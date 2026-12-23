@@ -44,6 +44,23 @@ end
 RAFT_PORT   = 9001
 CLIENT_PORT = 9002
 
+# Mirrors RaftDriver's reply cap: bounds memory a hostile or broken peer
+# can force with an endless line (issue #90). Keep in step with
+# TrashPandaDB::RaftDriver::MAX_REPLY_LINE_SIZE.
+MAX_REPLY_LINE_SIZE = 16 * 1024 * 1024
+
+def read_bounded_line(io : IO, limit : Int32) : String?
+  raw = io.gets(limit + 2, chomp: false)
+  return nil if raw.nil?
+  if raw.ends_with?("\n")
+    content = raw[0...-1]
+    raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
+    return content.chomp('\r')
+  end
+  raise "reply line exceeds #{limit} byte limit" if raw.bytesize > limit
+  raw
+end
+
 # ── RPC ───────────────────────────────────────────────────────────────────────
 
 def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSON::Any
@@ -67,7 +84,7 @@ def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSO
       end
     end
     sock.puts req
-    JSON.parse(sock.gets.not_nil!)
+    JSON.parse(read_bounded_line(sock, MAX_REPLY_LINE_SIZE).not_nil!)
   end
 rescue ex
   JSON.parse(%({"ok":false,"error":#{ex.message.to_json}}))

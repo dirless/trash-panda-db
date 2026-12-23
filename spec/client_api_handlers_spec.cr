@@ -756,4 +756,24 @@ class ClientApiConnectionErrorLoggingTest < TPDBTest
     assert_includes logged, "JSON::ParseException"
     refute_includes logged, "not json at all"
   end
+
+  def test_oversize_client_line_is_rejected_without_a_reply
+    log_io = IO::Memory.new
+    @log_io = log_io
+    RaftNodeServer.log_io = log_io
+    client_api_handlers_with do |node, port|
+      assert client_api_handlers_wait_leader(node)
+      sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      sock.read_timeout = 5.seconds
+      sock.write_timeout = 5.seconds
+      # No newline at all: the server must stop at its cap rather than
+      # buffering until the client gives up.
+      sock.print("x" * (RaftNodeServer::MAX_CLIENT_LINE_SIZE + 4096))
+      assert_nil sock.gets
+      sock.close
+    end
+    logged = log_io.to_s
+    assert_includes logged, "client connection error from"
+    assert_includes logged, "LineTooLong"
+  end
 end

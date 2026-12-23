@@ -37,6 +37,22 @@ module TrashPandaDB::Replication
   # start with, so one accept loop can serve framed persistent clients
   # and legacy one-request-per-connection clients on the same port.
   private MAX_FRAME_SIZE         = 16_777_215
+  # Legacy line protocol cap (issue #90): the largest legitimate line is an
+  # InstallSnapshot request, a 256 KiB chunk base64-encoded to ~350 KiB plus
+  # JSON overhead, or an AppendEntries batch of MAX_ENTRIES_PER_RPC entries
+  # whose SQL payloads are themselves bounded by the client-plane cap; 4 MiB
+  # leaves generous headroom over both while bounding memory a hostile peer
+  # can force before a newline. Encrypted lines are base64 ciphertext, at
+  # most ~4/3 of the framed cap, well under this bound. Replies are small
+  # acks, but use the framed cap (16 MiB) to mirror read_frame_from_socket.
+  private MAX_LINE_SIZE          = 4 * 1024 * 1024
+  private MAX_REPLY_LINE_SIZE    = 16_777_215
+
+  class LineTooLong < Exception
+    def initialize(limit : Int32)
+      super("line exceeds #{limit} byte limit")
+    end
+  end
   private FRAME_PROBE_TIMEOUT_MS =        500
   private FRAME_IDLE_TIMEOUT     = 30.seconds
 
@@ -115,6 +131,21 @@ module TrashPandaDB::Replication
         raise ArgumentError.new("invalid peer spec '#{spec}': expected format id=host:port")
       end
       {id, addr}
+    end
+
+    # Same bounded-read contract as the client plane: buffers at most
+    # limit+2 bytes, raises LineTooLong past the cap, and returns a line
+    # without its trailing newline (and CR) otherwise.
+    private def read_bounded_line(io : IO, limit : Int32) : String?
+      raw = io.gets(limit + 2, chomp: false)
+      return nil if raw.nil?
+      if raw.ends_with?("\n")
+        content = raw[0...-1]
+        raise LineTooLong.new(limit) if content.bytesize > limit
+        return content.chomp('\r')
+      end
+      raise LineTooLong.new(limit) if raw.bytesize > limit
+      raw
     end
 
     getter node_id : String
@@ -477,7 +508,7 @@ module TrashPandaDB::Replication
           sock.read_timeout = 2.seconds
           # Legacy peer: the first byte is already consumed, so restore it
           # in front of the rest of the line.
-          rest = sock.gets
+          rest = read_bounded_line(sock, MAX_LINE_SIZE - 1)
           return unless rest
           handle_line_request(sock, String.new(first) + rest, peer_addr)
         end
@@ -1738,7 +1769,7 @@ module TrashPandaDB::Replication
       sock.read_timeout  = RPC_READ_TIMEOUT_MS.milliseconds
       sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
       sock.puts(encrypt_wire(wire))
-      raw = sock.gets
+      raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE)
       return nil unless raw
       decrypt_wire(raw.chomp)
     rescue

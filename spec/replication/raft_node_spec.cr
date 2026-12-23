@@ -1304,6 +1304,36 @@ class RaftNodeConnectionErrorLoggingTest < TPDBTest
     assert_includes logged, "JSON::ParseException"
     refute_includes logged, "not json at all"
   end
+
+  def test_oversize_raft_line_is_logged_and_the_connection_is_dropped
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @node = node
+    log_io = IO::Memory.new
+    @log_io = log_io
+    node.log_io = log_io
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.write_timeout = 5.seconds
+    # No newline: the legacy path reads its first byte, then the bounded
+    # remainder read must reject at the cap instead of buffering forever.
+    sock.print("x" * (5 * 1024 * 1024))
+    begin
+      assert_nil sock.gets
+    rescue IO::Error
+      # Closing with unread input can surface as a reset instead of EOF.
+    end
+    sock.close
+
+    assert wait_until(3000) { log_io.to_s.includes?("LineTooLong") }
+    logged = log_io.to_s
+    assert_includes logged, "[n1] connection error from"
+    assert_includes logged, "127.0.0.1"
+  end
 end
 
 # Issue #96: AppendEntries ride one persistent length-prefixed connection
