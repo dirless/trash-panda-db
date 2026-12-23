@@ -1,3 +1,9 @@
+{% unless flag?(:win32) %}
+  lib LibC
+    fun fdatasync(fd : Int32) : Int32
+  end
+{% end %}
+
 module TrashPandaDB::Storage
   # Shared helper for the durability rule in AGENTS.md: fsync + atomic rename
   # + parent-dir fsync.
@@ -21,6 +27,21 @@ module TrashPandaDB::Storage
       dir = File.dirname(path)
       return if dir.empty?
       File.open(dir, "r") { |d| d.fsync }
+    end
+
+    # Sync a file's data (and, when the file has grown, the metadata needed
+    # to read it back) without the metadata sync a full fsync pays for size,
+    # mtime, and permission changes the WAL does not care about. The WAL
+    # commits through this on POSIX; on win32, where fdatasync does not
+    # exist, fall back to the full flush File#fsync already gives us, so
+    # callers need no platform branch of their own and nothing that loads
+    # constants.cr declares a libc symbol the platform may not provide.
+    def self.fdatasync(file : File) : Nil
+      {% if flag?(:win32) %}
+        file.fsync
+      {% else %}
+        LibC.fdatasync(file.fd)
+      {% end %}
     end
   end
 end
