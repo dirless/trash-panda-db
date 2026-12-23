@@ -257,6 +257,37 @@ class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
     end
   end
 
+  def test_state_tagged_commit_replays_allocator_state
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal1 = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal1.write_page(2_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x5A_u8))
+      wal1.commit(6_u32, 2_u32)
+      wal1.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal({6_u32, 2_u32}, wal2.committed_state)
+      assert_equal 0x5A_u8, wal2.read_page(2_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_state_only_commit_is_durable_without_frames
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal1 = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal1.commit(4_u32, 0_u32)
+      assert File.size(wal_path) > TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64,
+        "setup: a state-only commit must append its sentinel"
+      wal1.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal({4_u32, 0_u32}, wal2.committed_state)
+      assert wal2.committed.empty?
+      wal2.close
+    end
+  end
+
   def test_checkpoint_clears_committed_frames_and_truncates_wal
     with_tmp_path do |path|
       wal_path = "#{path}-wal"

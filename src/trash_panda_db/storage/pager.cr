@@ -202,7 +202,7 @@ module TrashPandaDB::Storage
     # stay in the WAL and replay on open; explicit checkpoint() callers
     # (flush_and_checkpoint, VACUUM, close) always merge immediately.
     def commit : Nil
-      @wal.commit
+      @wal.commit(@page_count, @free_list_head)
       @committed_page_count = @page_count
       @committed_free_list_head = @free_list_head
       # A commit ends every savepoint scope; stale snapshots would otherwise
@@ -437,20 +437,39 @@ module TrashPandaDB::Storage
         @page_count = k if k > @page_count
       end
 
+      # Applied BEFORE the page-1 reconciliation below but AFTER the frame
+      # scan above: the sentinel state is the page_count/free_list_head its
+      # transaction committed, which may exceed every frame page_no when the
+      # transaction allocated pages it never wrote (no frame records those).
+      # It is authoritative for both values while present -- it is the state
+      # at the last commit, atomically durable with the frames it commits.
+      # Legacy WALs (no tagged sentinel) skip this and keep the frame/header
+      # reconciliation that follows.
+      if st = @wal.committed_state
+        @page_count = st[0] if st[0] > @page_count
+        @free_list_head = st[1]
+      end
+
       # The committed page 1 (from the WAL replay above, or the file) is the
-      # authoritative free-list head: it was committed atomically with the
-      # frees/allocations it describes, unlike the header copy, which is
-      # only rewritten at checkpoint and can lag or lead the WAL by one
-      # transaction.  Legacy catalogs (no flag) keep the header value.
-      if @page_count >= 1
-        begin
-          p1 = read_page(1_u32)
-          if p1[FREE_LIST_FLAG_OFFSET] == FREE_LIST_FLAG
-            @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, p1[FREE_LIST_HEAD_OFFSET, 4])
+      # authoritative free-list head for legacy WALs with no sentinel state:
+      # it was committed atomically with the frees/allocations it describes,
+      # unlike the header copy, which is only rewritten at checkpoint and can
+      # lag or lead the WAL by one transaction.  Legacy catalogs (no flag)
+      # keep the header value.  When sentinel state was applied above it is
+      # already the head of the same commit, so page 1 is not consulted --
+      # consulting it could only resurrect a stale head from a checkpointed
+      # page 1 when this transaction touched no page 1 frame.
+      unless @wal.committed_state
+        if @page_count >= 1
+          begin
+            p1 = read_page(1_u32)
+            if p1[FREE_LIST_FLAG_OFFSET] == FREE_LIST_FLAG
+              @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, p1[FREE_LIST_HEAD_OFFSET, 4])
+            end
+          rescue DB::Error
+            # Truncated/corrupt page 1: keep the header head and defer the
+            # error to the first real read, as before this reconciliation.
           end
-        rescue DB::Error
-          # Truncated/corrupt page 1: keep the header head and defer the
-          # error to the first real read, as before this reconciliation.
         end
       end
       @committed_page_count = @page_count

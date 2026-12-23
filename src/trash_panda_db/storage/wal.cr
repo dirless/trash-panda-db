@@ -12,6 +12,13 @@ module TrashPandaDB::Storage
     # page_no (1-based) → page bytes for committed frames not yet checkpointed
     getter committed : Hash(UInt32, Bytes)
 
+    # Allocator state (page_count, free_list_head) recorded by the last
+    # committed transaction's sentinel during replay, or nil when that
+    # transaction carried no state (legacy WALs, or a WAL that has never
+    # committed).  The pager treats this as authoritative when present:
+    # see Pager#load_header.
+    getter committed_state : Tuple(UInt32, UInt32)?
+
     # page_no → page bytes for the current (not yet committed) transaction
     getter dirty : Hash(UInt32, Bytes)
 
@@ -25,6 +32,7 @@ module TrashPandaDB::Storage
 
     def initialize(@path : String?)
       @committed = Hash(UInt32, Bytes).new
+      @committed_state = nil
       @dirty     = Hash(UInt32, Bytes).new
       @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
       @file      = nil.as(File?)
@@ -58,27 +66,43 @@ module TrashPandaDB::Storage
 
     # Flush dirty frames to disk and promote to committed.
     # If @path is nil (in-memory) there is no disk I/O.
-    def commit : Nil
-      unless @dirty.empty?
-        if f = @file
-          # Write ALL dirty frames with flags=0
-          @dirty.each do |page_no, data|
-            write_frame(f, page_no, 0_u32, data)
-          end
-          # Write a commit sentinel frame with page_no=0
-          sentinel = Bytes.new(PAGE_SIZE)
-          write_frame(f, 0_u32, WAL_FRAME_COMMIT, sentinel)
-          f.flush
-          LibC.fdatasync(f.fd)
+    #
+    # The caller passes its allocator state (page_count, free_list_head) as of
+    # this commit; it is stamped into the commit sentinel.  Without it, a
+    # transaction that only allocates pages (or allocates beyond the highest
+    # page it writes) commits durably but replays with a smaller page_count,
+    # and the forgotten page numbers are handed out again.  A sentinel is
+    # written even for an empty transaction when state is supplied, so an
+    # allocate-only commit is durable too; with no state (legacy callers)
+    # an empty commit remains a no-op.
+    def commit(page_count : UInt32? = nil, free_list_head : UInt32? = nil) : Nil
+      state = page_count && free_list_head ? {page_count.not_nil!, free_list_head.not_nil!} : nil
+      return if @dirty.empty? && state.nil?
+      if f = @file
+        # Write ALL dirty frames with flags=0
+        @dirty.each do |page_no, data|
+          write_frame(f, page_no, 0_u32, data)
         end
-        # Promote ALL dirty pages to committed. Savepoints end with the
-        # transaction: keeping them would resurrect pre-commit pages into a
-        # fresh @dirty on a later pop (mirrors the pager clearing its
-        # allocator snapshots in Pager#commit).
-        @dirty.each { |k, v| @committed[k] = v }
-        @dirty.clear
-        @savepoints.clear
+        # Write a commit sentinel frame with page_no=0, carrying the
+        # allocator state (untagged payload on legacy no-state commits).
+        sentinel = Bytes.new(PAGE_SIZE)
+        if st = state
+          IO::ByteFormat::LittleEndian.encode(st[0], sentinel[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
+          IO::ByteFormat::LittleEndian.encode(st[1], sentinel[WAL_COMMIT_STATE_FREELIST_OFFSET, 4])
+          WAL_COMMIT_STATE_MAGIC.to_slice.copy_to(sentinel[WAL_COMMIT_STATE_MAGIC_OFFSET, 8])
+        end
+        write_frame(f, 0_u32, WAL_FRAME_COMMIT, sentinel)
+        f.flush
+        LibC.fdatasync(f.fd)
       end
+      # Promote ALL dirty pages to committed. Savepoints end with the
+      # transaction: keeping them would resurrect pre-commit pages into a
+      # fresh @dirty on a later pop (mirrors the pager clearing its
+      # allocator snapshots in Pager#commit).
+      @dirty.each { |k, v| @committed[k] = v }
+      @dirty.clear
+      @savepoints.clear
+      @committed_state = state if state
     end
 
     # Discard all dirty (uncommitted) writes.
@@ -269,9 +293,22 @@ module TrashPandaDB::Storage
         break unless valid_frame_header?(page_no, flags)
 
         if page_no == 0
-          # Commit sentinel: promote all pending frames
+          # Commit sentinel: promote all pending frames.  The sentinel
+          # records the allocator state of the LAST committed transaction
+          # only: a state-tagged sentinel sets it, an untagged (legacy)
+          # sentinel clears it, so the pager falls back to frame/page-1
+          # reconciliation for that transaction instead of resurrecting an
+          # earlier transaction's state over its frames.
           pending.each { |k, v| @committed[k] = v }
           pending.clear
+          if String.new(data[WAL_COMMIT_STATE_MAGIC_OFFSET, 8]) == WAL_COMMIT_STATE_MAGIC
+            @committed_state = {
+              IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4]),
+              IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_FREELIST_OFFSET, 4]),
+            }
+          else
+            @committed_state = nil
+          end
           valid_end = f.pos
         else
           pending[page_no] = data

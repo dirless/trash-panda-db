@@ -40,6 +40,19 @@ module TrashPandaDB::Storage
   FREE_LIST_FLAG_OFFSET = 13
   FREE_LIST_FLAG        = 1_u8
 
+  # Commit sentinel payload layout (page 0 frame data): bytes 0..3 hold the
+  # committing transaction's page_count and bytes 4..7 its free_list_head
+  # (both UInt32 LE), followed by an 8-byte magic so a replayed sentinel from
+  # an older WAL (all-zero payload) is recognised as carrying no state.  The
+  # sentinel is the last frame of its transaction, so the state it records is
+  # exactly the allocator state that transaction committed -- including
+  # page_count growth from allocations that never wrote a page, which no data
+  # frame records.
+  WAL_COMMIT_STATE_PAGE_COUNT_OFFSET  = 0
+  WAL_COMMIT_STATE_FREELIST_OFFSET    = 4
+  WAL_COMMIT_STATE_MAGIC_OFFSET       = 8
+  WAL_COMMIT_STATE_MAGIC              = "TPDBST01"
+
   # WAL file header layout (32 bytes total):
   #   0..7   magic (8 bytes)
   #   8..11  version (UInt32 LE)
