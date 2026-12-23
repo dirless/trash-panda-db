@@ -287,6 +287,10 @@ module TrashPandaDB::Storage
 
     # ── Overflow page accessors ───────────────────────────────────────────────
 
+    def self.overflow_type?(page : Bytes) : Bool
+      page[0] == BTREE_PAGE_OVERFLOW
+    end
+
     def self.overflow_next(page : Bytes) : UInt32
       LE.decode(UInt32, page[1, 4])
     end

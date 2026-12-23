@@ -617,34 +617,64 @@ module TrashPandaDB::Storage
       page_nos[0]
     end
 
+    # Walks an overflow chain, verifying each page is within page_count, has
+    # not been visited before, and is a BTREE_PAGE_OVERFLOW page. Yields each
+    # validated (page_no, page_bytes) pair. A corrupt chain (cycle, out of
+    # bounds, or wrong page type) raises DB::Error instead of looping forever
+    # or silently reading a foreign page as overflow data; without the bound
+    # and visited set a cycle would spin indefinitely, and the type check
+    # stops a corrupt next pointer from being dereferenced as data. The walk
+    # also stops after page_count pages, so even a chain of distinct pages
+    # longer than the file cannot be followed.
+    private def walk_overflow_chain(first_page_no : UInt32, &)
+      seen  = Set(UInt32).new
+      bound = @pager.page_count
+      page_no = first_page_no
+      while page_no != 0
+        raise DB::Error.new("corrupt overflow chain: page #{page_no} exceeds page_count #{bound}") if page_no > bound
+        raise DB::Error.new("corrupt overflow chain: cycle at page #{page_no}") if seen.includes?(page_no)
+        raise DB::Error.new("corrupt overflow chain: exceeds page_count #{bound} pages") if seen.size >= bound
+        seen << page_no
+        pg = read_page(page_no)
+        unless PageLayout.overflow_type?(pg)
+          raise DB::Error.new("corrupt overflow chain: page #{page_no} has type #{pg[0]}, expected overflow (#{BTREE_PAGE_OVERFLOW})")
+        end
+        yield page_no, pg
+        page_no = PageLayout.overflow_next(pg)
+      end
+      seen
+    end
+
     # Reassembles a value stored across overflow pages. actual_size must match
     # what was passed to write_overflow_chain.
     private def read_overflow_chain(first_page_no : UInt32, actual_size : Int32) : Bytes
+      raise DB::Error.new("corrupt overflow chain: negative actual size #{actual_size}") if actual_size < 0
       result = Bytes.new(actual_size)
       written = 0
-      page_no = first_page_no
       data_size = OVERFLOW_DATA_SIZE.to_i
 
-      while page_no != 0 && written < actual_size
-        pg = read_page(page_no)
+      walk_overflow_chain(first_page_no) do |_page_no, pg|
+        break if written >= actual_size
         chunk = {data_size, actual_size - written}.min
         pg[OVERFLOW_HDR_SIZE.to_i, chunk].copy_to(result[written, chunk])
         written += chunk
-        page_no = PageLayout.overflow_next(pg)
+      end
+
+      if written < actual_size
+        raise DB::Error.new("corrupt overflow chain: truncated at #{written} of #{actual_size} bytes starting at page #{first_page_no}")
       end
 
       result
     end
 
-    # Returns all pages in an overflow chain to the pager free list.
+    # Returns all pages in an overflow chain to the pager free list. The
+    # whole chain is validated before any page is freed, so a cycle or
+    # corrupt pointer cannot free the same page twice (or strand a prefix
+    # of the chain on the free list while the tail stays live).
     private def free_overflow_chain(first_page_no : UInt32) : Nil
-      page_no = first_page_no
-      while page_no != 0
-        pg = read_page(page_no)
-        next_no = PageLayout.overflow_next(pg)
-        @pager.free_page(page_no)
-        page_no = next_no
-      end
+      pages = [] of UInt32
+      walk_overflow_chain(first_page_no) { |page_no, _pg| pages << page_no }
+      pages.each { |page_no| @pager.free_page(page_no) }
     end
   end
 end
