@@ -541,3 +541,144 @@ class RaftNodeSnapshotCompactionRaceTest < TPDBTest
     assert_equal 257_i64, node.query("SELECT COUNT(*) FROM snap_race").rows.first.first
   end
 end
+
+# Issue #84: an AppendEntries success reply must report only the prefix this
+# RPC verified against the leader (prev_log_index + entries.size), never the
+# follower's raw last_index. A follower holding a longer divergent suffix
+# must not let the leader inflate match_index past the verified prefix and
+# falsely commit entries it does not hold.
+class RaftNodeMatchIndexVerifiedAgreementTest < TPDBTest
+  @leader : RaftNode?
+  @follower : RaftNode?
+  @follower_port : Int32 = 0
+  @fake_port : Int32 = 0
+  @fake_server : TCPServer?
+
+  def setup
+    follower_port = find_free_port
+    fake_port = find_free_port
+    @follower_port = follower_port
+    @fake_port = fake_port
+
+    # n3 is a dead port for now; the leader clamp test binds a fake follower
+    # server there. The leader still needs n2's vote for a majority of 3.
+    leader = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [
+      "n2=127.0.0.1:#{follower_port}",
+      "n3=127.0.0.1:#{fake_port}",
+    ], sql_db: TrashPandaDB::SQL::Database.new)
+    @leader = leader
+
+    # joining suppresses elections, so n2 stays a follower we can drive by
+    # hand over TCP while n1 becomes leader deterministically.
+    follower = RaftNode.new("n2", "127.0.0.1:#{follower_port}",
+      ["n1=127.0.0.1:0"], sql_db: TrashPandaDB::SQL::Database.new, joining: true)
+    @follower = follower
+
+    follower.start
+    leader.start
+    assert wait_role(leader, Role::Leader, 5000)
+  end
+
+  def teardown
+    @fake_server.try &.close rescue nil
+    @leader.try &.stop rescue nil
+    @follower.try &.stop rescue nil
+  end
+
+  private def leader : RaftNode
+    @leader.not_nil!
+  end
+
+  private def follower : RaftNode
+    @follower.not_nil!
+  end
+
+  private def append_to_follower(term : Int64, prev : Int64, prev_term : Int64, entries : Array(LogEntry)) : AppendEntriesReply
+    sock = TCPSocket.new("127.0.0.1", @follower_port, connect_timeout: 1.second)
+    begin
+      sock.puts AppendEntries.new(term, "n1", prev, prev_term, entries, 0_i64).to_wire
+      sock.read_timeout = 2.seconds
+      line = sock.gets
+      raise "no AppendEntries reply from follower" unless line
+      AppendEntriesReply.from_json(line)
+    ensure
+      sock.close rescue nil
+    end
+  end
+
+  # Indices 1..3 at term 10: a suffix the leader's log never contained.
+  private def seed_divergent_suffix
+    entries = (1..3).map { |i| LogEntry.new(10_i64, i.to_i64, "") }
+    reply = append_to_follower(10_i64, 0_i64, 0_i64, entries)
+    assert reply.success
+    assert_equal 3_i64, follower.log_last_index
+  end
+
+  def test_follower_reports_only_verified_index_when_suffix_survives_the_rpc
+    seed_divergent_suffix
+
+    # The leader re-sends its index 1 (same term, so the follower keeps its
+    # divergent suffix beyond it). Only index 1 was verified by this RPC.
+    reply = append_to_follower(10_i64, 0_i64, 0_i64, [LogEntry.new(10_i64, 1_i64, "")])
+
+    assert reply.success
+    assert_equal 1_i64, reply.match_index
+    assert_equal 3_i64, follower.log_last_index
+  end
+
+  def test_heartbeat_reports_only_verified_index_not_longer_divergent_last_index
+    seed_divergent_suffix
+
+    # Empty heartbeat anchored at index 1: the suffix at 2..3 is unverified.
+    reply = append_to_follower(10_i64, 1_i64, 10_i64, [] of LogEntry)
+
+    assert reply.success
+    assert_equal 1_i64, reply.match_index
+    assert_equal 3_i64, follower.log_last_index
+  end
+
+  def test_leader_clamps_inflated_match_index_to_verified_prefix_sent
+    # Fake n3 follower: acks every AppendEntries with match_index 999, far
+    # beyond anything the leader sent it.
+    srv = TCPServer.new("127.0.0.1", @fake_port)
+    @fake_server = srv
+    spawn do
+      loop do
+        sock = srv.accept?
+        break unless sock
+        spawn do
+          begin
+            while line = sock.gets
+              msg = Replication.parse_message(line.strip)
+              if msg.is_a?(AppendEntries)
+                sock.puts AppendEntriesReply.new(msg.term, true, 999_i64).to_wire
+              end
+            end
+          rescue
+          ensure
+            sock.close rescue nil
+          end
+        end
+      end
+    rescue
+    end
+
+    leader.propose("CREATE TABLE fake_test (n INTEGER)")
+    leader.propose("INSERT INTO fake_test VALUES (1)")
+
+    # The real follower n2 lets these commit legitimately; n3's reported
+    # match_index must still never exceed what the leader actually sent it.
+    deadline = Time.instant + 3.seconds
+    loop do
+      state = leader.peer_replication["n3"]
+      break if state[:match] == leader.log_last_index && leader.commit_index == leader.log_last_index
+      raise "leader match_index for n3 never converged: #{state.inspect}" if Time.instant > deadline
+      sleep 25.milliseconds
+    end
+
+    state = leader.peer_replication["n3"]
+    assert state[:match] <= leader.log_last_index
+    assert_equal leader.log_last_index, state[:match]
+    assert state[:next] <= leader.log_last_index + 1
+  end
+end

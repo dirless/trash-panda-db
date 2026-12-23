@@ -579,7 +579,10 @@ module TrashPandaDB::Replication
           notify_apply
         end
 
-        AppendEntriesReply.new(@current_term, true, @log.last_index)
+        # Report only the prefix this RPC verified (prev + sent entries):
+        # @log.last_index may carry a longer divergent suffix beyond it,
+        # which the leader must never count as agreement (issue #84).
+        AppendEntriesReply.new(@current_term, true, msg.prev_log_index + msg.entries.size.to_i64)
       end
     end
 
@@ -646,13 +649,17 @@ module TrashPandaDB::Replication
           return unless @role == Role::Leader && term == @current_term
 
           if reply.success
-            new_match = reply.match_index
+            # Never trust match_index beyond what this RPC sent: a follower
+            # with a longer divergent suffix (or a buggy peer) must not let
+            # us count unverified entries toward a majority (issue #84).
+            verified = next_idx - 1 + entries.size.to_i64
+            new_match = {reply.match_index, verified}.min
             @match_index[peer_id] = new_match if new_match > (@match_index[peer_id]? || 0_i64)
             @next_index[peer_id]  = new_match + 1
             advance_commit_index_locked
           else
-            # reply.match_index is the follower's @log.last_index — a stable
-            # value that doesn't move on rejection (no entries appended).  If we
+            # reply.match_index is not a verified prefix on rejection (no
+            # agreement was established), so it must never raise match_index.
             # set @next_index to it directly we'd loop forever.  Instead, jump
             # back by MAX_ENTRIES_PER_RPC from the current next_index so we
             # binary-sweep backward, finding the first matching term in O(n/200)

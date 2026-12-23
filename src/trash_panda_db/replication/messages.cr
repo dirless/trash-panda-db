@@ -54,7 +54,7 @@ module TrashPandaDB::Replication
 
     getter term : Int64
     getter success : Bool
-    getter match_index : Int64  # last index the follower stored (for leader's nextIndex update)
+    getter match_index : Int64  # highest index verified by this RPC: prev_log_index + entries.size on success
 
     def initialize(@term, @success, @match_index); end
 
