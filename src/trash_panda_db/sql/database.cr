@@ -1245,11 +1245,7 @@ module TrashPandaDB::SQL
           result_rows = apply_limit(stmt, result_rows, binder)
         else
           sub_rows = sort_rows_by_order(stmt, sub_rows, sub_schema, binder) unless stmt.order_by.empty?
-          if limit_expr = stmt.limit_expr
-            lim = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
-            off = stmt.offset_expr ? to_i64(eval_expr(stmt.offset_expr.not_nil!, [] of Value, nil, binder)).to_i : 0
-            sub_rows = sub_rows[off, lim.to_i] || [] of Row
-          end
+          sub_rows = apply_limit(stmt, sub_rows, binder) if stmt.limit_expr
           col_names, result_rows = project_cols(stmt.sel_cols, sub_rows, sub_schema, binder)
         end
         return QueryResult.new(col_names, result_rows)
@@ -1356,15 +1352,7 @@ module TrashPandaDB::SQL
             joined_rows = sort_rows_by_order(stmt, joined_rows, joined_schema, binder) unless stmt.order_by.empty?
 
             # LIMIT / OFFSET
-            if limit_expr = stmt.limit_expr
-              lim = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
-              off = if off_expr = stmt.offset_expr
-                to_i64(eval_expr(off_expr, [] of Value, nil, binder)).to_i
-              else
-                0
-              end
-              joined_rows = joined_rows[off, lim.to_i] || [] of Row
-            end
+            joined_rows = apply_limit(stmt, joined_rows, binder) if stmt.limit_expr
 
             col_names, result_rows = project_cols(stmt.sel_cols, joined_rows, joined_schema, binder)
           end
@@ -1506,15 +1494,7 @@ module TrashPandaDB::SQL
         else
           rows = sort_rows_by_order(stmt, rows, schema, binder) unless stmt.order_by.empty?
 
-          if limit_expr = stmt.limit_expr
-            limit = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
-            offset = if off_expr = stmt.offset_expr
-              to_i64(eval_expr(off_expr, [] of Value, nil, binder)).to_i
-            else
-              0
-            end
-            rows = rows[offset.clamp(0, rows.size), limit.to_i]
-          end
+          rows = apply_limit(stmt, rows, binder) if stmt.limit_expr
 
           col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
         end
@@ -2161,11 +2141,7 @@ module TrashPandaDB::SQL
 
       result_rows = dedup_rows(result_rows) if stmt.distinct
 
-      if limit_expr = stmt.limit_expr
-        lim = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
-        off = stmt.offset_expr ? to_i64(eval_expr(stmt.offset_expr.not_nil!, [] of Value, nil, binder)).to_i : 0
-        result_rows = result_rows[off, lim.to_i] || [] of Row
-      end
+      result_rows = apply_limit(stmt, result_rows, binder) if stmt.limit_expr
 
       QueryResult.new(col_names, result_rows)
     end
@@ -2512,13 +2488,11 @@ module TrashPandaDB::SQL
     end
 
     private def apply_limit(stmt : AST::Select, rows : Array(Row), binder : ParamBinder) : Array(Row)
-      if limit_expr = stmt.limit_expr
-        lim = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
-        off = stmt.offset_expr ? to_i64(eval_expr(stmt.offset_expr.not_nil!, [] of Value, nil, binder)).to_i : 0
-        rows[off.clamp(0, rows.size), lim.to_i]
-      else
-        rows
-      end
+      return rows unless stmt.limit_expr
+      lim, off = limit_offset(stmt, binder)
+      start = off >= rows.size ? rows.size : off.to_i
+      count = lim < 0 ? rows.size - start : Math.min(lim, (rows.size - start).to_i64).to_i
+      rows[start, count]
     end
 
     private def dedup_rows(rows : Array(Row)) : Array(Row)
@@ -3473,6 +3447,58 @@ module TrashPandaDB::SQL
       else
         0
       end
+    end
+
+    # SQLite resolves LIMIT/OFFSET through its integer-affinity conversion
+    # (sqlite3AtoF/Atoi64 in vdbe.c OP_Integer): NULL, BLOB, and non-finite
+    # or out-of-Int64-range REALs are a "datatype mismatch"; a REAL (or a
+    # TEXT value that parses as one) with any fractional part is likewise a
+    # mismatch, while integral REALs like 2.0 are accepted. A negative
+    # LIMIT means "no limit" and a negative OFFSET is treated as zero.
+    # The previous code fed the value to Crystal's String#to_i64 (raising a
+    # raw ArgumentError for non-numeric text) and then to Array#[start,
+    # count], which raised ArgumentError for a negative count.
+    private def limit_offset(stmt : AST::Select, binder : ParamBinder) : Tuple(Int64, Int64)
+      lim = stmt.limit_expr ? limit_value(eval_expr(stmt.limit_expr.not_nil!, [] of Value, nil, binder)) : Int64::MAX
+      off = stmt.offset_expr ? limit_value(eval_expr(stmt.offset_expr.not_nil!, [] of Value, nil, binder)) : 0_i64
+      {lim, off < 0 ? 0_i64 : off}
+    end
+
+    private def limit_value(v : Value) : Int64
+      case v
+      when Int64
+        v
+      when Bool
+        v ? 1_i64 : 0_i64
+      when Float64
+        limit_real(v)
+      when String
+        limit_text(v)
+      else
+        raise DB::Error.new("datatype mismatch")
+      end
+    end
+
+    private def limit_real(f : Float64) : Int64
+      if !f.finite? || f != f.trunc || f >= 9223372036854775808.0 || f < -9223372036854775808.0
+        raise DB::Error.new("datatype mismatch")
+      end
+      f.to_i64
+    end
+
+    private def limit_text(text : String) : Int64
+      stripped = text.strip
+      if stripped.empty?
+        raise DB::Error.new("datatype mismatch")
+      end
+      if i = stripped.to_i64?
+        return i
+      end
+      f = stripped.to_f64?
+      if f.nil?
+        raise DB::Error.new("datatype mismatch")
+      end
+      limit_real(f.as(Float64))
     end
 
     private def to_i64(v : Value) : Int64
