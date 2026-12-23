@@ -1437,9 +1437,12 @@ module TrashPandaDB::SQL
             partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
 
             next_rows = Array(Row).new
+            right_preserved = join.join_type == AST::JoinClause::Type::Right || join.join_type == AST::JoinClause::Type::Full
+            left_preserved = join.join_type == AST::JoinClause::Type::Left || join.join_type == AST::JoinClause::Type::Full
+            matched_right_keys = Set(Bytes).new if right_preserved
             current_rows.each do |cur_row|
               matched = false
-              j_bt2.scan do |_, v2|
+              j_bt2.scan do |j_key, v2|
                 j_row = codec.decode(v2)
                 combined = cur_row + j_row
                 on_ok = if on_expr = join.on_expr
@@ -1449,10 +1452,21 @@ module TrashPandaDB::SQL
                 end
                 next unless on_ok
                 matched = true
+                matched_right_keys.try(&.add(j_key.dup))
                 next_rows << combined
               end
-              if !matched && join.join_type == AST::JoinClause::Type::Left
+              if !matched && left_preserved
                 next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
+              end
+            end
+            if right_preserved
+              # NULL-extend every right row never matched in this step. The
+              # accumulated side is all join parts before this one, so its
+              # width is the partial schema minus this join's columns.
+              left_cols = partial_schema.cols.size - j_cols
+              j_bt2.scan do |j_key, v2|
+                next if matched_right_keys.not_nil!.includes?(j_key)
+                next_rows << Array(Value).new(left_cols, nil.as(Value)) + codec.decode(v2)
               end
             end
             current_rows = next_rows

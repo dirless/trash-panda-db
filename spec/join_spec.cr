@@ -237,3 +237,187 @@ class JoinSupportChainedJOINsTest < TPDBTest
     end
   end
 end
+
+class JoinSupportRightJoinTest < TPDBTest
+  def test_right_join_basic
+    with_mem_db do |db|
+      db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"
+      db.exec "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)"
+      db.exec "INSERT INTO users (id, name) VALUES (1, 'Alice')"
+      db.exec "INSERT INTO users (id, name) VALUES (2, 'Bob')"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (1, 1, 100)"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (2, 1, 200)"
+
+      names = [] of String?
+      db.query("SELECT users.name FROM users RIGHT JOIN orders ON users.id = orders.user_id") do |rs|
+        rs.each { names << rs.read(String?) }
+      end
+      assert_equal ["Alice", "Alice"], names.sort_by(&.to_s)
+    end
+  end
+
+  def test_right_join_unmatched_right_rows_get_null_left
+    with_mem_db do |db|
+      db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"
+      db.exec "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)"
+      db.exec "INSERT INTO users (id, name) VALUES (1, 'Alice')"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (1, 1, 100)"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (2, 99, 7)"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (3, 98, 8)"
+
+      rows = [] of Tuple(String?, Int64?)
+      db.query("SELECT users.name, orders.amount FROM users RIGHT JOIN orders ON users.id = orders.user_id") do |rs|
+        rs.each { rows << {rs.read(String?), rs.read(Int64?)} }
+      end
+      assert_equal 3, rows.size
+      assert_includes rows, {"Alice", 100_i64}
+      assert_includes rows, {nil, 7_i64}
+      assert_includes rows, {nil, 8_i64}
+    end
+  end
+
+  def test_right_outer_join_is_synonym
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER)"
+      db.exec "INSERT INTO a (id) VALUES (1)"
+      db.exec "INSERT INTO b (id, a_id) VALUES (1, 1)"
+      db.exec "INSERT INTO b (id, a_id) VALUES (2, 9)"
+
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM a RIGHT OUTER JOIN b ON a.id = b.a_id").as(Int64)
+    end
+  end
+
+  def test_right_join_no_on_is_cross_like
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY)"
+      db.exec "INSERT INTO a (id) VALUES (1)"
+      db.exec "INSERT INTO a (id) VALUES (2)"
+      db.exec "INSERT INTO b (id) VALUES (10)"
+      db.exec "INSERT INTO b (id) VALUES (20)"
+
+      assert_equal 4_i64, db.scalar("SELECT COUNT(*) FROM a RIGHT JOIN b").as(Int64)
+    end
+  end
+
+  def test_right_join_on_true_matches_all
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY)"
+      db.exec "INSERT INTO a (id) VALUES (1)"
+      db.exec "INSERT INTO b (id) VALUES (10)"
+      db.exec "INSERT INTO b (id) VALUES (20)"
+
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM a RIGHT JOIN b ON TRUE").as(Int64)
+    end
+  end
+
+  def test_right_join_where_applies_to_null_extended_rows
+    with_mem_db do |db|
+      db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"
+      db.exec "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)"
+      db.exec "INSERT INTO users (id, name) VALUES (1, 'Alice')"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (1, 1, 100)"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (2, 99, 7)"
+
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM users RIGHT JOIN orders ON users.id = orders.user_id WHERE users.id IS NULL").as(Int64)
+    end
+  end
+end
+
+class JoinSupportFullJoinTest < TPDBTest
+  def test_full_join_both_sides_unmatched
+    with_mem_db do |db|
+      db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"
+      db.exec "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount INTEGER)"
+      db.exec "INSERT INTO users (id, name) VALUES (1, 'Alice')"
+      db.exec "INSERT INTO users (id, name) VALUES (2, 'Bob')"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (1, 1, 100)"
+      db.exec "INSERT INTO orders (id, user_id, amount) VALUES (2, 99, 7)"
+
+      rows = [] of Tuple(String?, Int64?)
+      db.query("SELECT users.name, orders.amount FROM users FULL JOIN orders ON users.id = orders.user_id") do |rs|
+        rs.each { rows << {rs.read(String?), rs.read(Int64?)} }
+      end
+      assert_equal 3, rows.size
+      assert_includes rows, {"Alice", 100_i64}
+      assert_includes rows, {"Bob", nil}
+      assert_includes rows, {nil, 7_i64}
+    end
+  end
+
+  def test_full_outer_join_is_synonym
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER)"
+      db.exec "INSERT INTO a (id) VALUES (1)"
+      db.exec "INSERT INTO a (id) VALUES (2)"
+      db.exec "INSERT INTO b (id, a_id) VALUES (1, 1)"
+      db.exec "INSERT INTO b (id, a_id) VALUES (2, 9)"
+
+      assert_equal 3_i64, db.scalar("SELECT COUNT(*) FROM a FULL OUTER JOIN b ON a.id = b.a_id").as(Int64)
+    end
+  end
+
+  def test_full_join_chained
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y TEXT)"
+      db.exec "CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER, z TEXT)"
+      db.exec "INSERT INTO a (id, x) VALUES (1, 'a1')"
+      db.exec "INSERT INTO a (id, x) VALUES (2, 'a2')"
+      db.exec "INSERT INTO b (id, a_id, y) VALUES (10, 1, 'b10')"
+      db.exec "INSERT INTO b (id, a_id, y) VALUES (20, 99, 'b20')"
+      db.exec "INSERT INTO c (id, b_id, z) VALUES (100, 10, 'c100')"
+      db.exec "INSERT INTO c (id, b_id, z) VALUES (200, 999, 'c200')"
+
+      rows = [] of Tuple(String?, String?, String?)
+      db.query("SELECT a.x, b.y, c.z FROM a FULL JOIN b ON a.id = b.a_id FULL JOIN c ON b.id = c.b_id") do |rs|
+        rs.each { rows << {rs.read(String?), rs.read(String?), rs.read(String?)} }
+      end
+      assert_includes rows, {"a1", "b10", "c100"}
+      assert_includes rows, {"a2", nil, nil}
+      assert_includes rows, {nil, "b20", nil}
+      assert_includes rows, {nil, nil, "c200"}
+      assert_equal 4, rows.size
+    end
+  end
+
+  def test_right_join_chained_null_extension_width
+    with_mem_db do |db|
+      db.exec "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT)"
+      db.exec "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y TEXT)"
+      db.exec "CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER, z TEXT)"
+      db.exec "INSERT INTO a (id, x) VALUES (1, 'a1')"
+      db.exec "INSERT INTO b (id, a_id, y) VALUES (10, 1, 'b10')"
+      db.exec "INSERT INTO c (id, b_id, z) VALUES (200, 999, 'c200')"
+
+      rows = [] of Tuple(String?, String?, String?)
+      db.query("SELECT a.x, b.y, c.z FROM a JOIN b ON a.id = b.a_id RIGHT JOIN c ON b.id = c.b_id") do |rs|
+        rs.each { rows << {rs.read(String?), rs.read(String?), rs.read(String?)} }
+      end
+      assert_equal [{nil, nil, "c200"}], rows
+    end
+  end
+end
+
+class AmbiguousRightFullJoinColumnTest < TPDBTest
+  def test_ambiguous_still_raises_with_right_join
+    with_mem_db do |db|
+      db.exec "CREATE TABLE j1 (c INTEGER, a TEXT)"
+      db.exec "CREATE TABLE j2 (c INTEGER, b TEXT)"
+      db.exec "INSERT INTO j1 (c, a) VALUES (1, 'one')"
+      db.exec "INSERT INTO j2 (c, b) VALUES (1, 'uno')"
+      db.exec "INSERT INTO j2 (c, b) VALUES (9, 'nine')"
+      assert_raises_matching(DB::Error, /ambiguous column name: c/) do
+        db.query_all("SELECT c FROM j1 RIGHT JOIN j2 ON j1.c = j2.c", as: Int64)
+      end
+      assert_raises_matching(DB::Error, /ambiguous column name: c/) do
+        db.query_all("SELECT a FROM j1 FULL JOIN j2 ON j1.c = j2.c WHERE c = 1", as: String)
+      end
+      assert_equal "one", db.query_one("SELECT j1.a FROM j1 RIGHT JOIN j2 ON j1.c = j2.c WHERE j2.c = 1", as: String)
+      assert_equal "nine", db.query_one("SELECT j2.b FROM j1 FULL JOIN j2 ON j1.c = j2.c WHERE j2.c = 9", as: String)
+    end
+  end
+end

@@ -380,6 +380,16 @@ module TrashPandaDB::SQL
               advance if peek.kind == TokenKind::KwOuter
               consume_kw(TokenKind::KwJoin)
               AST::JoinClause::Type::Left
+            when TokenKind::KwRight
+              advance
+              advance if peek.kind == TokenKind::KwOuter
+              consume_kw(TokenKind::KwJoin)
+              AST::JoinClause::Type::Right
+            when TokenKind::KwFull
+              advance
+              advance if peek.kind == TokenKind::KwOuter
+              consume_kw(TokenKind::KwJoin)
+              AST::JoinClause::Type::Full
             when TokenKind::KwCross
               advance
               consume_kw(TokenKind::KwJoin)
@@ -602,6 +612,8 @@ module TrashPandaDB::SQL
           when TokenKind::KwJoin   then advance; AST::JoinClause::Type::Inner
           when TokenKind::KwInner  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Inner
           when TokenKind::KwLeft   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Left
+          when TokenKind::KwRight  then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Right
+          when TokenKind::KwFull   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Full
           when TokenKind::KwCross  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Cross
           else; break
           end
@@ -644,6 +656,8 @@ module TrashPandaDB::SQL
           when TokenKind::KwJoin   then advance; AST::JoinClause::Type::Inner
           when TokenKind::KwInner  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Inner
           when TokenKind::KwLeft   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Left
+          when TokenKind::KwRight  then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Right
+          when TokenKind::KwFull   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Full
           when TokenKind::KwCross  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Cross
           else; break
           end
@@ -1321,6 +1335,7 @@ module TrashPandaDB::SQL
            TokenKind::KwCommit, TokenKind::KwBegin, TokenKind::KwTo,
            TokenKind::KwIf, TokenKind::KwOn, TokenKind::KwIndex,
            TokenKind::KwVacuum, TokenKind::KwJoin, TokenKind::KwLeft,
+           TokenKind::KwRight, TokenKind::KwFull,
            TokenKind::KwInner, TokenKind::KwOuter, TokenKind::KwCross,
            TokenKind::KwBetween, TokenKind::KwGroup, TokenKind::KwHaving,
            TokenKind::KwIn, TokenKind::KwTrue, TokenKind::KwFalse,

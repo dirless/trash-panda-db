@@ -179,7 +179,7 @@ module TrashPandaDB::SQL
     record SelCol, expr : Expr, alias_name : String?
 
     struct JoinClause
-      enum Type; Inner; Left; Cross; end
+      enum Type; Inner; Left; Right; Full; Cross; end
       getter join_type : Type
       getter tbl : String
       getter alias_name : String?
