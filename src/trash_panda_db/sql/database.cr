@@ -1732,6 +1732,22 @@ module TrashPandaDB::SQL
       end
     end
 
+    private def finish_select(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder, windows : Bool = false) : QueryResult
+      col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
+      if stmt.distinct
+        result_rows = order_distinct_projected(stmt, col_names, result_rows, rows, schema, binder)
+        result_rows = apply_limit(stmt, result_rows, binder)
+      elsif windows
+        result_rows = order_projected(stmt, col_names, result_rows, binder, rows, schema) unless stmt.order_by.empty?
+        result_rows = apply_limit(stmt, result_rows, binder)
+      else
+        rows = sort_rows_by_order(stmt, rows, schema, binder) unless stmt.order_by.empty?
+        rows = apply_limit(stmt, rows, binder) if stmt.limit_expr
+        col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
+      end
+      QueryResult.new(col_names, result_rows)
+    end
+
     private def exec_select(stmt : AST::Select, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
       validate_aggregate_placement(stmt)
       from_tbl = stmt.from_tbl
@@ -1753,16 +1769,7 @@ module TrashPandaDB::SQL
         if aggregate_query?(stmt)
           return exec_implicit_aggregate(stmt, sub_rows, sub_schema, binder)
         end
-        col_names, result_rows = project_cols(stmt.sel_cols, sub_rows, sub_schema, binder)
-        if stmt.distinct
-          result_rows = order_distinct_projected(stmt, col_names, result_rows, sub_rows, sub_schema, binder)
-          result_rows = apply_limit(stmt, result_rows, binder)
-        else
-          sub_rows = sort_rows_by_order(stmt, sub_rows, sub_schema, binder) unless stmt.order_by.empty?
-          sub_rows = apply_limit(stmt, sub_rows, binder) if stmt.limit_expr
-          col_names, result_rows = project_cols(stmt.sel_cols, sub_rows, sub_schema, binder)
-        end
-        return QueryResult.new(col_names, result_rows)
+        return finish_select(stmt, sub_rows, sub_schema, binder)
       end
       # ── end sub-select ──────────────────────────────────────────────────────
 
@@ -1846,19 +1853,7 @@ module TrashPandaDB::SQL
             return exec_implicit_aggregate(stmt, joined_rows, joined_schema, binder)
           end
 
-          col_names, result_rows = project_cols(stmt.sel_cols, joined_rows, joined_schema, binder)
-          if stmt.distinct
-            result_rows = order_distinct_projected(stmt, col_names, result_rows, joined_rows, joined_schema, binder)
-            result_rows = apply_limit(stmt, result_rows, binder)
-          else
-            joined_rows = sort_rows_by_order(stmt, joined_rows, joined_schema, binder) unless stmt.order_by.empty?
-
-            # LIMIT / OFFSET
-            joined_rows = apply_limit(stmt, joined_rows, binder) if stmt.limit_expr
-
-            col_names, result_rows = project_cols(stmt.sel_cols, joined_rows, joined_schema, binder)
-          end
-          return QueryResult.new(col_names, result_rows)
+          return finish_select(stmt, joined_rows, joined_schema, binder)
         end
         # ── end JOIN path ──────────────────────────────────────────────────────
 
@@ -1978,22 +1973,7 @@ module TrashPandaDB::SQL
         return exec_group_by(stmt, rows, schema, binder) if stmt.group_by.present?
 
         has_windows = stmt.sel_cols.any? { |sc| sc.expr.is_a?(AST::WindowExpr) }
-        col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
-        if stmt.distinct
-          result_rows = order_distinct_projected(stmt, col_names, result_rows, rows, schema, binder)
-          result_rows = apply_limit(stmt, result_rows, binder)
-        elsif has_windows
-          # Window functions are already computed; sort and limit projected rows
-          result_rows = order_projected(stmt, col_names, result_rows, binder, rows, schema) unless stmt.order_by.empty?
-          result_rows = apply_limit(stmt, result_rows, binder)
-        else
-          rows = sort_rows_by_order(stmt, rows, schema, binder) unless stmt.order_by.empty?
-
-          rows = apply_limit(stmt, rows, binder) if stmt.limit_expr
-
-          col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
-        end
-        return QueryResult.new(col_names, result_rows)
+        return finish_select(stmt, rows, schema, binder, windows: has_windows)
       end
 
       raise DB::Error.new("no btree for table: #{from_tbl}")
@@ -3069,39 +3049,13 @@ module TrashPandaDB::SQL
           eval_expr(expr, group_rows[0], schema, binder)
         end
       when AST::BinOp
-        l = eval_with_group(expr.left, group_rows, schema, binder)
-        case expr.op
-        when AST::BinOp::Op::And
-          if l.nil?
-            r = eval_with_group(expr.right, group_rows, schema, binder)
-            return 0_i64.as(Value) if !r.nil? && !truthy?(r)
-            return nil.as(Value)
-          end
-          return 0_i64.as(Value) unless truthy?(l)
-          r = eval_with_group(expr.right, group_rows, schema, binder)
-          return nil.as(Value) if r.nil?
-          (truthy?(r) ? 1_i64 : 0_i64).as(Value)
-        when AST::BinOp::Op::Or
-          if l.nil?
-            r = eval_with_group(expr.right, group_rows, schema, binder)
-            return (truthy?(r) ? 1_i64 : 0_i64).as(Value) if !r.nil? && truthy?(r)
-            return nil.as(Value)
-          end
-          return 1_i64.as(Value) if truthy?(l)
-          r = eval_with_group(expr.right, group_rows, schema, binder)
-          return nil.as(Value) if r.nil?
-          (truthy?(r) ? 1_i64 : 0_i64).as(Value)
-        when AST::BinOp::Op::Concat
-          r = eval_with_group(expr.right, group_rows, schema, binder)
-          return nil.as(Value) if l.nil? || r.nil?
-          (l.to_s + r.to_s).as(Value)
-        when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod, AST::BinOp::Op::BitAnd, AST::BinOp::Op::BitOr, AST::BinOp::Op::Shl, AST::BinOp::Op::Shr
-          r = eval_with_group(expr.right, group_rows, schema, binder)
-          return nil.as(Value) if l.nil? || r.nil?
-          eval_arithmetic(expr.op, l, r)
+        if contains_aggregate?(expr.left) || contains_aggregate?(expr.right)
+          lit_binop = AST::BinOp.new(expr.op,
+            AST::Lit.new(eval_with_group(expr.left, group_rows, schema, binder)),
+            AST::Lit.new(eval_with_group(expr.right, group_rows, schema, binder)))
+          eval_binop(lit_binop, [] of Value, schema, binder)
         else
-          r = eval_with_group(expr.right, group_rows, schema, binder)
-          cmp_result(expr.op, l, r)
+          eval_binop(expr, group_rows.first? || [] of Value, schema, binder)
         end
       when AST::BitNot
         v = eval_with_group(expr.expr, group_rows, schema, binder)
@@ -3128,25 +3082,21 @@ module TrashPandaDB::SQL
           nil.as(Value)
         end
       when AST::IsNull
-        val = eval_with_group(expr.expr, group_rows, schema, binder)
-        (expr.negated ? !val.nil? : val.nil?).as(Value)
+        eval_is_null(AST::IsNull.new(AST::Lit.new(eval_with_group(expr.expr, group_rows, schema, binder)), expr.negated), [] of Value, schema, binder)
       when AST::LikeExpr
-        val = eval_with_group(expr.expr, group_rows, schema, binder)
-        pat = eval_with_group(expr.pattern, group_rows, schema, binder)
-        esc = expr.escape ? eval_with_group(expr.escape.not_nil!, group_rows, schema, binder) : nil.as(Value)
-        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated, expr.regexp)
+        lit_like = AST::LikeExpr.new(
+          AST::Lit.new(eval_with_group(expr.expr, group_rows, schema, binder)),
+          AST::Lit.new(eval_with_group(expr.pattern, group_rows, schema, binder)),
+          expr.negated,
+          expr.escape ? AST::Lit.new(eval_with_group(expr.escape.not_nil!, group_rows, schema, binder)).as(AST::Expr) : nil,
+          expr.glob, expr.regexp)
+        eval_expr(lit_like, [] of Value, schema, binder)
       when AST::InExpr
-        val = eval_with_group(expr.expr, group_rows, schema, binder)
-        members = if sq = expr.subquery
-          result = exec_subquery(sq, binder)
-          result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
-        else
-          expr.values.map { |e| eval_with_group(e, group_rows, schema, binder) }
-        end
-        found = !val.nil? && members.any? { |m| !m.nil? && compare_values(val, m) == 0 }
-        has_null = val.nil? || members.any? { |m| m.nil? }
-        return nil.as(Value) if !found && has_null
-        (expr.negated ? !found : found).as(Value)
+        lit_in = AST::InExpr.new(
+          AST::Lit.new(eval_with_group(expr.expr, group_rows, schema, binder)),
+          expr.values.map { |e| AST::Lit.new(eval_with_group(e, group_rows, schema, binder)).as(AST::Expr) },
+          expr.subquery, expr.negated)
+        eval_expr(lit_in, [] of Value, schema, binder)
       else
         row = group_rows.first? || [] of Value
         eval_expr(expr, row, schema, binder)
@@ -3593,44 +3543,14 @@ module TrashPandaDB::SQL
           end
 
         when "SUM", "AVG", "COUNT", "MIN", "MAX"
-          is_count_star = w.fn == "COUNT" &&
-            (w.fn_args.empty? || w.fn_args[0].is_a?(AST::Star))
           sorted.each_with_index do |idx, pos|
             fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
             if fr.nil?
               result[idx] = w.fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value)
               next
             end
-            acc_sum   = SumAccumulator.new
-            acc_avg   = AvgAccumulator.new
-            acc_count = 0_i64
-            acc_min : Value = nil
-            acc_max : Value = nil
-            (fr[0]..fr[1]).each do |k|
-              fidx = sorted[k]
-              val = if is_count_star
-                1_i64.as(Value)
-              else
-                w.fn_args.first?.try { |arg| eval_expr(arg, rows[fidx], schema, binder) }
-              end
-              unless val.nil?
-                unless is_count_star
-                  acc_sum.add(val)
-                  acc_avg.add(val)
-                end
-                acc_count += 1
-                acc_min = val if acc_min.nil? || compare_values(val, acc_min) < 0
-                acc_max = val if acc_max.nil? || compare_values(val, acc_max) > 0
-              end
-            end
-            result[idx] = case w.fn
-            when "SUM"   then acc_sum.result
-            when "AVG"   then acc_avg.result
-            when "COUNT" then acc_count.as(Value)
-            when "MIN"   then acc_min
-            when "MAX"   then acc_max
-            else              nil.as(Value)
-            end
+            frame_rows = (fr[0]..fr[1]).map { |k| rows[sorted[k]] }
+            result[idx] = compute_aggregate(AST::FnCall.new(w.fn, w.fn_args), frame_rows, schema, binder)
           end
 
         when "NTILE"
