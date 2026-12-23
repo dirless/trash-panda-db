@@ -193,6 +193,78 @@ class TrashPandaDBStorageWalFileDurabilityTest < TPDBTest
     end
   end
 
+  def test_truncated_header_is_reset_and_new_frames_replay
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal1 = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal1.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x77_u8))
+      wal1.commit
+      wal1.close
+
+      # Crash mid-create left only part of the header; nothing after it can
+      # have been committed, so it is discarded.
+      File.open(wal_path, "r+b") { |f| f.truncate(10_i64) }
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal2.read_page(1_u32)
+      assert_equal TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64, File.size(wal_path)
+      assert_equal TrashPandaDB::Storage::WAL_MAGIC, File.read(wal_path)[0, 8]
+      wal2.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x88_u8))
+      wal2.commit
+      wal2.close
+
+      wal3 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x88_u8, wal3.read_page(1_u32).not_nil![0]
+      wal3.close
+    end
+  end
+
+  def test_empty_wal_file_is_initialized
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      File.write(wal_path, "")
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64, File.size(wal_path)
+      assert_equal TrashPandaDB::Storage::WAL_MAGIC, File.read(wal_path)[0, 8]
+      wal.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x55_u8))
+      wal.commit
+      wal.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x55_u8, wal2.read_page(1_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_partial_header_with_wrong_magic_raises_and_is_left_unchanged
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      File.write(wal_path, "GARBAGE")
+
+      assert_raises_matching(DB::Error, /invalid WAL file.*bad magic/) do
+        TrashPandaDB::Storage::WAL.new(wal_path)
+      end
+      assert_equal "GARBAGE", File.read(wal_path)
+      # The failed open must not leave the file locked or truncated.
+      File.open(wal_path, "r+b") { |f| f.write("X".to_slice) }
+      assert_equal "XARBAGE", File.read(wal_path)
+    end
+  end
+
+  def test_full_header_with_bad_magic_raises_and_is_left_unchanged
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      garbage = Bytes.new(TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i, 0xFF_u8)
+      File.write(wal_path, garbage)
+
+      assert_raises_matching(DB::Error, /invalid WAL file.*bad magic/) do
+        TrashPandaDB::Storage::WAL.new(wal_path)
+      end
+      assert_equal garbage, File.read(wal_path).to_slice
+    end
+  end
+
   # Reopening must take the open_existing path: header and size are left alone
   # (no re-create, no truncate) and committed frames still replay.
   def test_reopening_existing_wal_does_not_recreate_or_truncate
