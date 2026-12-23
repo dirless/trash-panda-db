@@ -174,11 +174,23 @@ module TrashPandaDB::Storage
 
     private def find_child(page : Bytes, key : Bytes) : UInt32
       cc = PageLayout.internal_cell_count(page).to_i
-      cc.times do |i|
-        left_child, k = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, i).to_i)
-        return left_child if (key <=> k) < 0
+      # Internal keys are sorted, so the child is the left child of the
+      # first separator key strictly greater than `key` (equal keys go
+      # right, preserving the linear scan's semantics). Binary search
+      # for the leftmost index with separator > key over [lo, hi).
+      lo, hi = 0, cc
+      while lo < hi
+        mid = (lo + hi) // 2
+        _, k = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, mid).to_i)
+        if (key <=> k) < 0
+          hi = mid
+        else
+          lo = mid + 1
+        end
       end
-      PageLayout.internal_rightmost(page)
+      return PageLayout.internal_rightmost(page) if lo >= cc
+      left_child, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, lo).to_i)
+      left_child
     end
 
     # ── Private: Leftmost leaf ──────────────────────────────────────
