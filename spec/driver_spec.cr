@@ -2,14 +2,14 @@ ENV["CRYSTAL_SPEC_CONTEXT"] = "1"
 require "./spec_helper"
 require "../src/trashpandadb"
 
-private def driver_raft_free_port : Int32
+def driver_raft_free_port : Int32
   server = TCPServer.new("127.0.0.1", 0)
   port = server.local_address.port
   server.close
   port
 end
 
-private def driver_raft_wait_leader(node : TrashPandaDB::Replication::RaftNode, timeout_ms : Int32 = 6000) : Bool
+def driver_raft_wait_leader(node : TrashPandaDB::Replication::RaftNode, timeout_ms : Int32 = 6000) : Bool
   deadline = Time.instant + timeout_ms.milliseconds
   while Time.instant < deadline
     return true if node.role == TrashPandaDB::Replication::Role::Leader
@@ -18,7 +18,7 @@ private def driver_raft_wait_leader(node : TrashPandaDB::Replication::RaftNode, 
   false
 end
 
-private def with_driver_raft(& : TrashPandaDB::Replication::RaftNode, Int32 ->)
+def with_driver_raft(& : TrashPandaDB::Replication::RaftNode, Int32 ->)
   previous = ENV["TPDB_CLIENT_TOKEN"]?
   ENV.delete("TPDB_CLIENT_TOKEN")
   data_dir = File.join(Dir.tempdir, "tpdb_driver_raft_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
