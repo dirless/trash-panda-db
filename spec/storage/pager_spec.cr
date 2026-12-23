@@ -403,6 +403,104 @@ class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
       pager3.close
     end
   end
+
+  # Empty-WAL checkpoint must still restamp a legacy header: migrations
+  # (#24/#27/#28) call checkpoint after their rebuild commit, and some
+  # paths (a legacy-labelled file with no rows to rebuild) commit nothing
+  # at all, leaving @wal.committed empty.  The restamp is the side effect
+  # those callers rely on, so it must not be skipped -- but the empty WAL
+  # itself must not be truncated/rewritten for it beyond the header.
+  def test_empty_checkpoint_restamps_legacy_version_without_touching_wal
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      stamp_version(path, TrashPandaDB::Storage::DB_VERSION_BTREE)
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert pager.wal.committed.empty?, "setup: nothing committed yet"
+      wal_size_before = File.size("#{path}-wal")
+      wal_bytes_before = File.read("#{path}-wal")
+      pager.checkpoint
+      assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
+      assert_equal TrashPandaDB::Storage::DB_VERSION, pager.stamped_version
+      assert_equal wal_size_before, File.size("#{path}-wal")
+      assert_equal wal_bytes_before, File.read("#{path}-wal")
+      pager.close
+    end
+  end
+
+  # A redundant checkpoint (flush_and_checkpoint right after commit, or a
+  # second explicit checkpoint) with an empty WAL and a current header is
+  # a no-op: it must not rewrite the header or truncate/rewrite the WAL.
+  # Observable pin: WAL bytes and main-file bytes are byte-identical
+  # across the redundant calls.
+  def test_redundant_empty_checkpoint_does_not_rewrite_header_or_wal
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xAB_u8))
+      pager.commit
+      pager.checkpoint
+      assert pager.wal.committed.empty?, "setup: first checkpoint merged the WAL"
+
+      wal_bytes = File.read("#{path}-wal")
+      header_bytes = File.read(path)
+      pager.checkpoint
+      pager.checkpoint
+      assert_equal wal_bytes, File.read("#{path}-wal")
+      assert_equal header_bytes, File.read(path)
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xAB_u8, pager2.read_page(1_u32)[0]
+      pager2.close
+      pager.close
+    end
+  end
+
+  # Header-only fields set with no page writes (PRAGMA user_version etc.
+  # goes through persist_header_versions -> commit of unrelated catalog
+  # pages, but a bare pager setter + empty checkpoint must also persist):
+  # the empty checkpoint owes a header write for the changed fields.
+  def test_empty_checkpoint_persists_header_only_field_changes
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.user_version = -42_i64
+      pager.application_id = 1234_i32
+      pager.schema_version = 77_i32
+      assert pager.wal.committed.empty?, "setup: no page writes"
+      pager.checkpoint
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal(-42_i64, pager2.user_version)
+      assert_equal 1234_i32, pager2.application_id
+      assert_equal 77_i32, pager2.schema_version
+      pager2.close
+    end
+  end
+
+  # Pager#close tail checkpoint (#21): closing with committed-but-
+  # uncheckpointed data must merge it into the main file; closing a
+  # second time / after an explicit checkpoint must then be a no-op
+  # that leaves a self-contained main file (the VACUUM pattern: close,
+  # delete WAL, rename/copy main file).
+  def test_close_checkpoints_tail_and_empty_close_leaves_self_contained_file
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xCD_u8))
+      pager.commit
+      refute pager.wal.committed.empty?, "setup: committed frames only in WAL"
+      pager.close # tail checkpoint merges them
+      File.delete("#{path}-wal")
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xCD_u8, pager2.read_page(1_u32)[0]
+      pager2.close # empty checkpoint via close: no-op, file still valid
+      File.delete("#{path}-wal") rescue nil
+
+      pager3 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xCD_u8, pager3.read_page(1_u32)[0]
+      pager3.close
+    end
+  end
 end
 
 # Durability of the directory entries that name the DB and its WAL.  Nothing in
