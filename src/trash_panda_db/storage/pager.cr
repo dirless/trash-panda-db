@@ -404,6 +404,10 @@ module TrashPandaDB::Storage
           "upgrade TrashPandaDB to open it")
       end
 
+      # v3 pages are identical to v4's (v4 only adds a CRC32 to WAL frames,
+      # see constants.cr), so a v3-labelled file opens as-is and is relabelled
+      # by the next header write, exactly like the stale v2 label below.
+      #
       # A stored version of 2 is the legacy DB_VERSION_BTREE label, not a v2
       # payload: write_header kept stamping 2 after the overflow format landed,
       # so every file created before that fix holds v3 pages under a v2 label.
@@ -415,7 +419,7 @@ module TrashPandaDB::Storage
       # the next header write: create, checkpoint, or VACUUM's rebuild.  v1
       # JSON is the only older format with a materially different payload, and
       # it is rejected above.
-      unless version == DB_VERSION || version == DB_VERSION_BTREE
+      unless version == DB_VERSION || version == DB_VERSION_OVERFLOW || version == DB_VERSION_BTREE
         raise DB::Error.new("unsupported database format version #{version}")
       end
 

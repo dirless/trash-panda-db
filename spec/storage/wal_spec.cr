@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "digest/crc32"
 
 class TrashPandaDBStorageWalInMemoryNilPathTest < TPDBTest
   def test_starts_empty
@@ -403,6 +404,246 @@ class TrashPandaDBStorageWalFileDurabilityTest < TPDBTest
       assert_equal TrashPandaDB::Storage::WAL_MAGIC, File.read(wal_path)[0, 8]
       assert_equal 0x11_u8, wal2.read_page(1_u32).not_nil![0]
       wal2.close
+    end
+  end
+end
+
+# A crash can tear a frame write at any byte: the file may end mid-frame, or
+# every byte may persist with stale/zeroed contents.  Replay must stop at the
+# first such frame (discarding it and everything after) rather than promoting
+# it, and the torn tail must be truncated so the next commit is not stranded
+# behind bytes replay will never cross.
+class TrashPandaDBStorageWalFrameValidationTest < TPDBTest
+  PS = TrashPandaDB::Storage::PAGE_SIZE
+
+  private def frame_bytes(page_no : UInt32, flags : UInt32, fill : UInt8, checksummed : Bool) : Bytes
+    header = Bytes.new(8)
+    IO::ByteFormat::LittleEndian.encode(page_no, header[0, 4])
+    IO::ByteFormat::LittleEndian.encode(flags, header[4, 4])
+    data = Bytes.new(PS.to_i, fill)
+    bytes = IO::Memory.new
+    bytes.write(header)
+    bytes.write(data)
+    if checksummed
+      crc = Digest::CRC32.new
+      crc.update(header)
+      crc.update(data)
+      c = IO::ByteFormat::BigEndian.decode(UInt32, crc.final)
+      cbuf = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(c, cbuf)
+      bytes.write(cbuf)
+    end
+    bytes.to_slice
+  end
+
+  private def wal_header(version : UInt32) : Bytes
+    h = Bytes.new(TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i)
+    TrashPandaDB::Storage::WAL_MAGIC.to_slice.copy_to(h[0, 8])
+    IO::ByteFormat::LittleEndian.encode(version, h[8, 4])
+    h
+  end
+
+  private def write_wal(path : String, version : UInt32, frames : Array(Bytes)) : Nil
+    File.open(path, "w+b") do |f|
+      f.write(wal_header(version))
+      frames.each { |fr| f.write(fr) }
+    end
+  end
+
+  private def v4_frame(page_no : UInt32, flags : UInt32, fill : UInt8) : Bytes
+    frame_bytes(page_no, flags, fill, true)
+  end
+
+  def test_frame_size_includes_crc_and_replay_matches
+    assert_equal 8 + PS.to_i + 4, TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.write_page(1_u32, Bytes.new(PS.to_i, 0xAB_u8))
+      wal.commit
+      wal.close
+      assert_equal TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64 + 2 * TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64,
+                   File.size(wal_path)
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0xAB_u8, wal2.read_page(1_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_truncated_frame_mid_data_is_discarded_and_replay_stops
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x11)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      torn = v4_frame(2_u32, 0_u32, 0x22)[0, 100]
+      write_wal(wal_path, 4_u32, [good, sentinel, torn])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x11_u8, wal.read_page(1_u32).not_nil![0]
+      assert_nil wal.read_page(2_u32)
+      wal.close
+    end
+  end
+
+  def test_truncated_commit_sentinel_does_not_promote_pending_frames
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x33)
+      torn_sentinel = v4_frame(0_u32, 1_u32, 0)[0, 20]
+      write_wal(wal_path, 4_u32, [good, torn_sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal.read_page(1_u32)
+      wal.close
+    end
+  end
+
+  def test_trailing_partial_header_is_discarded
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x44)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [good, sentinel, Bytes.new(5, 0xFF_u8)])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x44_u8, wal.read_page(1_u32).not_nil![0]
+      wal.close
+    end
+  end
+
+  def test_full_sized_torn_frame_with_bad_crc_is_not_promoted
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x11)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      torn = v4_frame(2_u32, 0_u32, 0x22)
+      torn[8] = torn[8] ^ 0xFF_u8 # one flipped payload byte, full length persisted
+      later = v4_frame(3_u32, 0_u32, 0x55)
+      write_wal(wal_path, 4_u32, [good, sentinel, torn, later, sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x11_u8, wal.read_page(1_u32).not_nil![0]
+      assert_nil wal.read_page(2_u32)
+      assert_nil wal.read_page(3_u32)
+      wal.close
+    end
+  end
+
+  def test_bad_crc_on_commit_sentinel_does_not_promote
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x66)
+      bad_sentinel = v4_frame(0_u32, 1_u32, 0)
+      bad_sentinel[bad_sentinel.size - 1] = bad_sentinel[bad_sentinel.size - 1] ^ 0xFF_u8
+      write_wal(wal_path, 4_u32, [good, bad_sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal.read_page(1_u32)
+      wal.close
+    end
+  end
+
+  def test_absurd_page_no_is_rejected_despite_valid_crc
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      absurd = v4_frame(TrashPandaDB::Storage::WAL_MAX_PAGE_NO + 1, 0_u32, 0x77)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [absurd, sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert wal.committed.empty?
+      wal.close
+    end
+  end
+
+  def test_unknown_flag_bits_are_rejected_despite_valid_crc
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      bad_flags = v4_frame(1_u32, 0x8000_0000_u32, 0x88)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [bad_flags, sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal.read_page(1_u32)
+      wal.close
+    end
+  end
+
+  def test_page_zero_without_commit_bit_is_rejected
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      fake = v4_frame(0_u32, 0_u32, 0x99)
+      write_wal(wal_path, 4_u32, [fake])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert wal.committed.empty?
+      wal.close
+    end
+  end
+
+  def test_new_commit_after_torn_tail_survives_reopen
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x11)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [good, sentinel, Bytes.new(200, 0xEE_u8)])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.write_page(2_u32, Bytes.new(PS.to_i, 0xAA_u8))
+      wal.commit
+      wal.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0x11_u8, wal2.read_page(1_u32).not_nil![0]
+      assert_equal 0xAA_u8, wal2.read_page(2_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_legacy_v3_frames_without_crc_still_replay
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = frame_bytes(1_u32, 0_u32, 0xBB, false)
+      sentinel = frame_bytes(0_u32, 1_u32, 0, false)
+      write_wal(wal_path, 3_u32, [good, sentinel])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0xBB_u8, wal.read_page(1_u32).not_nil![0]
+      wal.write_page(2_u32, Bytes.new(PS.to_i, 0xCC_u8))
+      wal.commit
+      wal.close
+
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal 0xBB_u8, wal2.read_page(1_u32).not_nil![0]
+      assert_equal 0xCC_u8, wal2.read_page(2_u32).not_nil![0]
+      wal2.close
+    end
+  end
+
+  def test_legacy_v3_truncated_frame_is_discarded
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      torn = frame_bytes(1_u32, 0_u32, 0xDD, false)[0, 500]
+      write_wal(wal_path, 3_u32, [torn])
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal.read_page(1_u32)
+      wal.close
+    end
+  end
+
+  def test_garbage_after_valid_commit_is_truncated_on_reopen
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      good = v4_frame(1_u32, 0_u32, 0x12)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [good, sentinel, Bytes.new(TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i, 0xFF_u8)])
+      valid_size = TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64 + 2 * TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64
+
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal valid_size, File.size(wal_path)
+      wal.close
     end
   end
 end

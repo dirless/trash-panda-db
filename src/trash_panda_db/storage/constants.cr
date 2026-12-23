@@ -11,7 +11,7 @@ module TrashPandaDB::Storage
   PAGE_CACHE_MAX_PAGES = 1024_u32
   DB_MAGIC             = "TPANDADB"
   WAL_MAGIC    = "TPANDAWL"
-  DB_VERSION   = 3_u32
+  DB_VERSION   = 4_u32
 
   # DB file header layout (64 bytes total):
   #   0..7   magic (8 bytes)
@@ -46,12 +46,23 @@ module TrashPandaDB::Storage
   #   12..31 reserved (zero-filled)
   WAL_HEADER_SIZE = 32_u32
 
-  # WAL frame layout (8 + PAGE_SIZE bytes):
-  #   0..3   page_no (UInt32 LE, 1-based)
-  #   4..7   flags   (UInt32 LE; bit 0 = commit)
+  # WAL frame layout (v4, 12 + PAGE_SIZE bytes):
+  #   0..3   page_no (UInt32 LE, 1-based; 0 = commit sentinel)
+  #   4..7   flags   (UInt32 LE; bit 0 = commit, no other bits defined)
   #   8..    page data (PAGE_SIZE bytes)
-  WAL_FRAME_COMMIT = 1_u32
-  WAL_FRAME_SIZE   = 8_u32 + PAGE_SIZE
+  #   last 4 CRC32 (IEEE, UInt32 LE) over header + page data
+  # Legacy v3 frames (WAL header version <= 3) are 8 + PAGE_SIZE bytes with
+  # no checksum, so pre-v4 WALs still replay (see WAL#replay); frames written
+  # to a legacy WAL stay legacy until a checkpoint rewrites the header.
+  WAL_FRAME_COMMIT        = 1_u32
+  WAL_FRAME_HEADER_SIZE   = 8_u32
+  WAL_FRAME_CHECKSUM_SIZE = 4_u32
+  WAL_FRAME_SIZE          = WAL_FRAME_HEADER_SIZE + PAGE_SIZE + WAL_FRAME_CHECKSUM_SIZE
+  WAL_LEGACY_FRAME_SIZE   = WAL_FRAME_HEADER_SIZE + PAGE_SIZE
+  # A frame header claiming a page beyond this is torn/corrupt, not real:
+  # 2^24 pages is a 64 GiB database, far past any plausible file here, and
+  # replay stops at the first such frame instead of trusting it.
+  WAL_MAX_PAGE_NO = 0x00FF_FFFF_u32
 
   # Auto-checkpoint threshold: once the WAL file grows past this many bytes
   # (1 MiB ~= 250 frames), Pager#commit merges it into the main DB file and
@@ -76,6 +87,7 @@ module TrashPandaDB::Storage
   DB_VERSION_BTREE    = 2_u32   # inline-only B+ tree; also the stale label on
                                 # pre-fix v3 files (see Pager#load_header)
   DB_VERSION_OVERFLOW = 3_u32   # B+ tree format with overflow page support
+  DB_VERSION_WAL_CRC  = 4_u32   # same pages as v3; WAL frames gain a CRC32
 
   # ── B+ tree page header sizes ────────────────────────────────────────────────
   LEAF_HEADER_SIZE     = 16_u32
