@@ -33,6 +33,7 @@ module TrashPandaDB::Storage
     def application_id=(v : Int32); @application_id = v; end
     getter schema_version : Int32
     def schema_version=(v : Int32); @schema_version = v; end
+    getter stamped_version : UInt32
 
     # Number of pages on the free list; walks the chain written by free_page
     # (next pointer at bytes 1..4 of each free page). Stops at page_count so
@@ -64,6 +65,7 @@ module TrashPandaDB::Storage
       @user_version   = 0_i64
       @application_id = 0_i32
       @schema_version = 0_i32
+      @stamped_version = DB_VERSION
       @cache          = Hash(UInt32, Bytes).new
       @cache_order    = Array(UInt32).new # LRU -> MRU, mirrors @cache keys
       @closed         = false
@@ -389,6 +391,7 @@ module TrashPandaDB::Storage
       raise "not a TrashPandaDB file (bad magic)" unless magic == DB_MAGIC
 
       version = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_VER_OFFSET, 4])
+      @stamped_version = version
       if version == DB_VERSION_JSON
         raise "TrashPandaDB file was created with the JSON storage format (v1). " \
               "Delete the file and start fresh, or run: trashpandadb migrate <path>"
@@ -419,7 +422,8 @@ module TrashPandaDB::Storage
       # the next header write: create, checkpoint, or VACUUM's rebuild.  v1
       # JSON is the only older format with a materially different payload, and
       # it is rejected above.
-      unless version == DB_VERSION || version == DB_VERSION_OVERFLOW || version == DB_VERSION_BTREE
+      unless version == DB_VERSION || version == DB_VERSION_WAL_CRC ||
+             version == DB_VERSION_OVERFLOW || version == DB_VERSION_BTREE
         raise DB::Error.new("unsupported database format version #{version}")
       end
 

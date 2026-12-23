@@ -303,20 +303,20 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
     negatives.each_cons(2) do |pair|
       assert (pair[0] <=> pair[1]) < 0
     end
-    # Raw big-endian two's-complement inverts order across the sign
-    # boundary: every negative key sorts after every non-negative key
-    # under unsigned byte comparison, and Int64::MIN (0x80..) sorts
-    # before -100 (0xFF..). Documented here so a future sign-flip fix
-    # updates this test deliberately.
-    assert (RC.encode_key(-1_i64) <=> RC.encode_key(0_i64)) > 0
-    assert (RC.encode_key(Int64::MIN) <=> RC.encode_key(0_i64)) > 0
+    assert (RC.encode_key(-1_i64) <=> RC.encode_key(0_i64)) < 0
+    assert (RC.encode_key(Int64::MIN) <=> RC.encode_key(Int64::MAX)) < 0
     assert_equal 8, RC.encode_key(0_i64).size
   end
 
-  def test_encode_key_byte_layout_is_big_endian
+  def test_encode_key_byte_layout_is_big_endian_with_sign_flip
     key = RC.encode_key(0x0102030405060708_i64)
-    assert_equal [1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8], key.to_a
-    assert_equal [0xFF_u8] * 8, RC.encode_key(-1_i64).to_a
+    assert_equal [0x81_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8], key.to_a
+    assert_equal [0x7F_u8] + [0xFF_u8] * 7, RC.encode_key(-1_i64).to_a
+    assert_equal 0x80_u8, RC.encode_key(0_i64)[0]
+    assert_equal 0x00_u8, RC.encode_key(Int64::MIN)[0]
+    # Legacy (pre-v5 raw) encoding still decodes for migration.
+    assert_equal(-1_i64, RC.decode_key_legacy(RC.encode_key_legacy(-1_i64)))
+    assert_equal [0xFF_u8] * 8, RC.encode_key_legacy(-1_i64).to_a
   end
 
   def test_decode_key_rejects_short_buffer

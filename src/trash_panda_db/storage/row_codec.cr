@@ -106,9 +106,24 @@ module TrashPandaDB::Storage
       row
     end
 
-    # Encode a rowid (Int64) as an 8-byte big-endian key.
-    # Big-endian preserves integer sort order for binary key comparison.
+    # Encode a rowid (Int64) as an 8-byte big-endian order-preserving key.
+    # Flipping the sign bit makes unsigned byte comparison match signed
+    # integer order: negatives (first byte < 0x80) sort before non-negatives.
     def self.encode_key(rowid : Int64) : Bytes
+      buf = Bytes.new(8)
+      buf[0] = (((rowid >> 56) & 0xFF) ^ 0x80).to_u8
+      buf[1] = ((rowid >> 48) & 0xFF).to_u8
+      buf[2] = ((rowid >> 40) & 0xFF).to_u8
+      buf[3] = ((rowid >> 32) & 0xFF).to_u8
+      buf[4] = ((rowid >> 24) & 0xFF).to_u8
+      buf[5] = ((rowid >> 16) & 0xFF).to_u8
+      buf[6] = ((rowid >>  8) & 0xFF).to_u8
+      buf[7] = ((rowid      ) & 0xFF).to_u8
+      buf
+    end
+
+    # Pre-v5 encoding: raw two's-complement big-endian (negatives sort last).
+    def self.encode_key_legacy(rowid : Int64) : Bytes
       buf = Bytes.new(8)
       buf[0] = ((rowid >> 56) & 0xFF).to_u8
       buf[1] = ((rowid >> 48) & 0xFF).to_u8
@@ -122,24 +137,28 @@ module TrashPandaDB::Storage
     end
 
     def self.decode_key(buf : Bytes) : Int64
+      decode_key_legacy(buf[0, 8]) ^ Int64::MIN
+    end
+
+    def self.decode_key_legacy(buf : Bytes) : Int64
       (buf[0].to_i64 << 56) | (buf[1].to_i64 << 48) |
       (buf[2].to_i64 << 40) | (buf[3].to_i64 << 32) |
       (buf[4].to_i64 << 24) | (buf[5].to_i64 << 16) |
       (buf[6].to_i64 <<  8) |  buf[7].to_i64
     end
 
-    # Encode an index entry key: prefix(col_vals...) + rowid_bigendian(8).
+    # Encode an index entry key: prefix(col_vals...) + order-preserving rowid(8).
     def self.encode_index_key(col_val : SQL::Value, rowid : Int64) : Bytes
       io = IO::Memory.new
       encode_index_val(io, col_val)
-      io.write_bytes(rowid, IO::ByteFormat::BigEndian)
+      io.write(encode_key(rowid))
       io.to_slice
     end
 
     def self.encode_index_key(col_vals : Array(SQL::Value), rowid : Int64) : Bytes
       io = IO::Memory.new
       col_vals.each { |v| encode_index_val(io, v) }
-      io.write_bytes(rowid, IO::ByteFormat::BigEndian)
+      io.write(encode_key(rowid))
       io.to_slice
     end
 
