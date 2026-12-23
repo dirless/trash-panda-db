@@ -14,7 +14,12 @@ module TrashPandaDB::Storage
     # page_no → page bytes for the current (not yet committed) transaction
     getter dirty : Hash(UInt32, Bytes)
 
-    # Stack of (savepoint_name, snapshot_of_dirty) pairs.
+    # Stack of (savepoint_name, snapshot_of_dirty) pairs. Snapshots hold page
+    # references, not copies: pages are immutable once staged (write_page
+    # copies its input and replaces the entry wholesale), so a later write
+    # to a savepointed page allocates a fresh buffer instead of mutating the
+    # snapshot's. That is the copy-on-write boundary — pushing a savepoint
+    # costs one hash dup, however many pages are dirty.
     @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
 
     def initialize(@path : String?)
@@ -64,30 +69,35 @@ module TrashPandaDB::Storage
           f.flush
           LibC.fdatasync(f.fd)
         end
-        # Promote ALL dirty pages to committed
+        # Promote ALL dirty pages to committed. Savepoints end with the
+        # transaction: keeping them would resurrect pre-commit pages into a
+        # fresh @dirty on a later pop (mirrors the pager clearing its
+        # allocator snapshots in Pager#commit).
         @dirty.each { |k, v| @committed[k] = v }
         @dirty.clear
+        @savepoints.clear
       end
     end
 
     # Discard all dirty (uncommitted) writes.
     def rollback : Nil
       @dirty.clear
+      @savepoints.clear
     end
 
     # ── Savepoint support ──────────────────────────────────────
 
     def push_savepoint(name : String) : Nil
-      snap = Hash(UInt32, Bytes).new
-      @dirty.each { |k, v| snap[k] = v.dup }
-      @savepoints << {name, snap}
+      @savepoints << {name, @dirty.dup}
     end
 
     def pop_savepoint(name : String) : Nil
       idx = @savepoints.rindex { |n, _| n == name }
       return unless idx
       _, snap = @savepoints[idx]
-      @dirty = snap.transform_values(&.dup)
+      # Dup so later wholesale write_page replacements in @dirty cannot
+      # disturb the retained frame (rollback-to keeps the savepoint live).
+      @dirty = snap.dup
       @savepoints = @savepoints[0..idx]
     end
 

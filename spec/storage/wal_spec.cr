@@ -88,6 +88,128 @@ class TrashPandaDBStorageWalInMemoryNilPathTest < TPDBTest
   end
 end
 
+class TrashPandaDBStorageWalSavepointsTest < TPDBTest
+  private def page(byte : UInt8) : Bytes
+    Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, byte)
+  end
+
+  private def byte_at(wal, page_no : UInt32) : UInt8?
+    wal.read_page(page_no).try(&.[0])
+  end
+
+  def test_rollback_to_nested_savepoint_discards_only_later_writes
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.write_page(2_u32, page(0xB_u8))
+    wal.push_savepoint("s1")
+    wal.write_page(1_u32, page(0xC_u8))
+    wal.write_page(3_u32, page(0xD_u8))
+    wal.push_savepoint("s2")
+    wal.write_page(1_u32, page(0xE_u8))
+    wal.write_page(2_u32, page(0xF_u8))
+
+    wal.pop_savepoint("s2")
+    assert_equal 0xC_u8, byte_at(wal, 1_u32)
+    assert_equal 0xB_u8, byte_at(wal, 2_u32)
+    assert_equal 0xD_u8, byte_at(wal, 3_u32)
+
+    wal.pop_savepoint("s1")
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+    assert_equal 0xB_u8, byte_at(wal, 2_u32)
+    assert_nil byte_at(wal, 3_u32)
+  end
+
+  def test_rollback_to_keeps_savepoint_for_repeated_rollback
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.push_savepoint("s1")
+    wal.write_page(1_u32, page(0xB_u8))
+    wal.pop_savepoint("s1")
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+
+    wal.write_page(1_u32, page(0xC_u8))
+    wal.pop_savepoint("s1")
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+  end
+
+  def test_release_savepoint_keeps_changes_and_drops_frames
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.push_savepoint("s1")
+    wal.write_page(1_u32, page(0xB_u8))
+    wal.push_savepoint("s2")
+    wal.write_page(1_u32, page(0xC_u8))
+
+    wal.release_savepoint("s1")
+    wal.pop_savepoint("s2")
+    wal.pop_savepoint("s1")
+    assert_equal 0xC_u8, byte_at(wal, 1_u32)
+  end
+
+  def test_duplicate_savepoint_names_shadow_older_frame
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.push_savepoint("sp")
+    wal.write_page(1_u32, page(0xB_u8))
+    wal.push_savepoint("sp")
+    wal.write_page(1_u32, page(0xC_u8))
+
+    wal.pop_savepoint("sp")
+    assert_equal 0xB_u8, byte_at(wal, 1_u32)
+    wal.release_savepoint("sp")
+    wal.pop_savepoint("sp")
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+  end
+
+  # Pushing a savepoint must not copy page bytes: the snapshot shares the
+  # staged buffers until write_page replaces one wholesale (copy-on-write).
+  def test_push_savepoint_shares_page_buffers_until_page_is_rewritten
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.write_page(2_u32, page(0xB_u8))
+    before1 = wal.read_page(1_u32).not_nil!.to_unsafe
+    before2 = wal.read_page(2_u32).not_nil!.to_unsafe
+
+    wal.push_savepoint("s1")
+    wal.push_savepoint("s2")
+    assert_equal before1, wal.read_page(1_u32).not_nil!.to_unsafe
+    assert_equal before2, wal.read_page(2_u32).not_nil!.to_unsafe
+
+    wal.write_page(1_u32, page(0xC_u8))
+    refute_equal before1, wal.read_page(1_u32).not_nil!.to_unsafe
+    assert_equal before2, wal.read_page(2_u32).not_nil!.to_unsafe
+
+    wal.pop_savepoint("s1")
+    assert_equal before1, wal.read_page(1_u32).not_nil!.to_unsafe
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+  end
+
+  def test_commit_clears_savepoints_so_stale_pop_cannot_resurrect_pages
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.push_savepoint("s1")
+    wal.write_page(1_u32, page(0xB_u8))
+    wal.commit
+
+    wal.pop_savepoint("s1")
+    assert wal.dirty.empty?
+    assert_equal 0xB_u8, byte_at(wal, 1_u32)
+  end
+
+  def test_rollback_clears_savepoints
+    wal = TrashPandaDB::Storage::WAL.new(nil)
+    wal.write_page(1_u32, page(0xA_u8))
+    wal.commit
+    wal.push_savepoint("s1")
+    wal.write_page(1_u32, page(0xB_u8))
+    wal.rollback
+
+    wal.pop_savepoint("s1")
+    assert wal.dirty.empty?
+    assert_equal 0xA_u8, byte_at(wal, 1_u32)
+  end
+end
+
 class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
   def test_creates_wal_file_with_correct_magic
     with_tmp_path do |path|

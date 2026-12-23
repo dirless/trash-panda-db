@@ -282,6 +282,26 @@ class TransactionsSavepointNamesTest < TPDBTest
     end
   end
 
+  def test_failed_statement_inside_savepoint_rolls_back_only_that_statement
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE)"
+      db.transaction do |tx|
+        conn = tx.connection
+        conn.exec "INSERT INTO t (v) VALUES ('A')"
+        conn.exec "SAVEPOINT s1"
+        conn.exec "INSERT INTO t (v) VALUES ('B')"
+        assert_raises DB::Error do
+          conn.exec "INSERT INTO t (v) VALUES ('B')"
+        end
+        assert_equal %w[A B], values(conn)
+        conn.exec "ROLLBACK TO s1"
+        assert_equal %w[A], values(conn)
+        conn.exec "RELEASE SAVEPOINT s1"
+      end
+      assert_equal %w[A], values(db)
+    end
+  end
+
   def test_savepoint_without_begin_releases_without_committing_outer_tx
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
