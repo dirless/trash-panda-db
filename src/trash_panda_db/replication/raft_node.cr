@@ -734,14 +734,41 @@ module TrashPandaDB::Replication
     end
 
     private def advance_commit_index_locked
+      # The majority-replicated prefix ends at the (majority-1)-th largest
+      # peer match_index (index majority-2 in a descending sort of the
+      # values, peers with no ack yet counting as 0). Reading that one order
+      # statistic replaces rescanning every index from commit_index+1 on
+      # each ack: O(P log P) per ack instead of O((last-commit) * P), and
+      # the old scan's break-at-first-non-majority makes no difference here
+      # because the count of peers with match >= n is non-increasing in n,
+      # so the set of majority-replicated indexes is a prefix whose end is
+      # exactly this statistic (capped at last_index: verified match never
+      # exceeds it, but clamp anyway against stale/duplicated state).
+      #
+      # Raft restricts leader commit advancement to entries from the
+      # leader's own term, so walk down from that candidate to the highest
+      # current-term index at or below it. match_index only grows during a
+      # leadership (reset in become_leader_locked), so the candidate is
+      # monotonic within a term and that walk is amortised across acks: an
+      # index above the candidate was already passed with a smaller or
+      # equal match, and an index passed over once for being off-term is
+      # strictly below the terms that can still commit.
+      # Leader counts toward the majority itself, so it needs
+      # (majority - 1) peers at >= n; the (majority - 1)-th largest peer
+      # match is the end of the majority-replicated prefix.
+      matches = @peers.keys.map { |id| @match_index[id]? || 0_i64 }
+      matches.sort! { |a, b| b <=> a }
       majority = (@peers.size + 1) // 2 + 1
+      candidate = matches[majority - 2]? || 0_i64
+      candidate = {[@log.last_index, candidate].min, @commit_index}.max
       highest_current = @commit_index
-      n = @commit_index + 1
-      while n <= @log.last_index
-        count = 1 + @match_index.count { |_, mi| mi >= n }
-        break unless count >= majority
-        highest_current = n if @log.term_at(n) == @current_term
-        n += 1
+      n = candidate
+      while n > @commit_index
+        if @log.term_at(n) == @current_term
+          highest_current = n
+          break
+        end
+        n -= 1
       end
       if highest_current > @commit_index
         @commit_index = highest_current
