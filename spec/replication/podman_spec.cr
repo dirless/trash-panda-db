@@ -8,7 +8,8 @@ require "json"
 # to the leader propagate to all nodes, and confirms the cluster
 # re-elects after the leader is killed.
 #
-# Skipped automatically when `podman` is not in PATH.
+# Skipped automatically when `podman` is not in PATH: `setup` skips
+# every example (Minitest captures Skip from setup as a skip).
 
 private RAFT_IMAGE    = "trash-panda-raft-test"
 private RAFT_PORT     = 9001  # inter-node RPC (internal)
@@ -16,8 +17,12 @@ private CLIENT_PORT   = 9002  # JSON client API (published)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Checked once at load: `podman version` forks a shell per call, and
+# `Minitest.after_run` cleanup must not shell out when podman is absent.
+private PODMAN_AVAILABLE = system("podman version > /dev/null 2>&1")
+
 private def podman_available? : Bool
-  system("podman version > /dev/null 2>&1")
+  PODMAN_AVAILABLE
 end
 
 private def find_free_port : Int32
@@ -87,13 +92,19 @@ class Podman3NodeRaftClusterTest < TPDBTest
   @@cluster_up = false
 
   def setup
+    # Minitest#run captures Skip raised in setup exactly as in a test
+    # body, so every example in this class is skipped individually here.
+    # The pre-Minitest stdlib Spec `pending ... unless` at class level
+    # registered only one pending example and let the rest run.
     skip "podman not available" unless podman_available?
   end
 
   Minitest.after_run do
-    CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
-    system("podman rmi -f #{IMAGE_TAG} > /dev/null 2>&1")
-    system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
+    if PODMAN_AVAILABLE
+      CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
+      system("podman rmi -f #{IMAGE_TAG} > /dev/null 2>&1")
+      system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
+    end
   end
 
   private def container_running?(name : String) : Bool

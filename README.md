@@ -514,10 +514,10 @@ crystal build src/trashpandadb.cr -o bin/trashpandadb --release
 ## Testing
 
 ```bash
-crystal spec --no-color                             # full suite (731+ examples)
-crystal spec spec/sql_spec.cr                       # SQL engine only
-crystal spec spec/persistence_spec.cr               # storage / WAL
-crystal spec spec/replication/raft_node_spec.cr     # Raft state machine
+crystal run spec/minitest_entry.cr --no-color         # full Minitest suite
+crystal run spec/db_spec.cr --no-color                # crystal-db conformance (stdlib Spec)
+crystal run spec/persistence_spec.cr --no-color       # storage / WAL
+crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
 ```
 
 The Podman integration test (`spec/replication/podman_spec.cr`) is skipped automatically when `podman` is not in PATH.
