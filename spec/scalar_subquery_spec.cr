@@ -1,6 +1,12 @@
 require "./spec_helper"
 
 class ScalarSubquerySelectAsExpressionTest < TPDBTest
+  private def query_rows(db : TrashPandaDB::SQL::Database, sql : String) : Array(Array(TrashPandaDB::SQL::Value))
+    res = db.execute(sql, [] of TrashPandaDB::SQL::Value)
+    raise "expected QueryResult for #{sql}" unless res.is_a?(TrashPandaDB::SQL::QueryResult)
+    res.rows
+  end
+
   def test_returns_a_scalar_value_from_a_subquery_in_select
     with_mem_db do |db|
       db.exec "CREATE TABLE config (key TEXT, value INTEGER)"
@@ -84,6 +90,99 @@ class ScalarSubquerySelectAsExpressionTest < TPDBTest
       emails = db.query_all("SELECT email FROM customers ORDER BY name", as: String)
       assert_equal ["alice@example.com", "alice@example.com"], emails
     end
+  end
+
+  def test_scalar_subquery_returning_false_is_not_null
+    db = TrashPandaDB::SQL::Database.new
+    exec_sql = ->(sql : String) { db.execute(sql, [] of TrashPandaDB::SQL::Value) }
+    exec_sql.call("CREATE TABLE flags (name TEXT, enabled INTEGER)")
+    exec_sql.call("INSERT INTO flags VALUES ('off', 0)")
+    exec_sql.call("INSERT INTO flags VALUES ('on', 1)")
+
+    # A false first-column value must survive as false, not collapse to NULL
+    # (the `rows.first?.try(&.first?) || nil` bug, #60).
+    rows = query_rows(db, "SELECT (SELECT enabled = 1 FROM flags WHERE name = 'off')")
+    assert_equal false, rows[0][0]
+
+    rows = query_rows(db, "SELECT (SELECT enabled = 1 FROM flags WHERE name = 'on')")
+    assert_equal true, rows[0][0]
+
+    # No matching row still yields NULL.
+    rows = query_rows(db, "SELECT (SELECT enabled FROM flags WHERE name = 'missing')")
+    assert_nil rows[0][0]
+  end
+
+  def test_scalar_subquery_executed_once_per_statement
+    db = TrashPandaDB::SQL::Database.new
+    exec_sql = ->(sql : String) { db.execute(sql, [] of TrashPandaDB::SQL::Value) }
+    exec_sql.call("CREATE TABLE outer_t (id INTEGER PRIMARY KEY, v INTEGER)")
+    exec_sql.call("CREATE TABLE inner_t (id INTEGER PRIMARY KEY, w INTEGER)")
+    exec_sql.call("INSERT INTO inner_t VALUES (1, 50)")
+    5.times { |i| exec_sql.call("INSERT INTO outer_t VALUES (#{i + 1}, #{(i + 1) * 10})") }
+
+    before = db.subquery_exec_count
+    rows = query_rows(db, "SELECT id FROM outer_t WHERE v > (SELECT w FROM inner_t WHERE id = 1)")
+    # All 5 outer rows evaluate the scalar subquery, but its body runs once.
+    assert_equal 1_i64, db.subquery_exec_count - before
+    # v values are 10..50, none > 50, so no rows match.
+    assert_equal 0, rows.size
+
+    before = db.subquery_exec_count
+    rows = query_rows(db, "SELECT id FROM outer_t WHERE v >= (SELECT w FROM inner_t WHERE id = 1) ORDER BY id")
+    assert_equal [5_i64], rows.map { |r| r[0] }
+    assert_equal 1_i64, db.subquery_exec_count - before
+  end
+
+  def test_in_subquery_executed_once_per_statement
+    db = TrashPandaDB::SQL::Database.new
+    exec_sql = ->(sql : String) { db.execute(sql, [] of TrashPandaDB::SQL::Value) }
+    exec_sql.call("CREATE TABLE outer_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("CREATE TABLE inner_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("INSERT INTO inner_t VALUES (2)")
+    exec_sql.call("INSERT INTO inner_t VALUES (4)")
+    5.times { |i| exec_sql.call("INSERT INTO outer_t VALUES (#{i + 1})") }
+
+    before = db.subquery_exec_count
+    rows = query_rows(db, "SELECT id FROM outer_t WHERE id IN (SELECT id FROM inner_t) ORDER BY id")
+    assert_equal [2_i64, 4_i64], rows.map { |r| r[0] }
+    assert_equal 1_i64, db.subquery_exec_count - before
+
+    # The cache is cleared per statement: the next statement re-executes.
+    before = db.subquery_exec_count
+    db.execute("SELECT id FROM outer_t WHERE id IN (SELECT id FROM inner_t)", [] of TrashPandaDB::SQL::Value)
+    assert_equal 1_i64, db.subquery_exec_count - before
+  end
+
+  def test_exists_subquery_executed_once_per_statement
+    db = TrashPandaDB::SQL::Database.new
+    exec_sql = ->(sql : String) { db.execute(sql, [] of TrashPandaDB::SQL::Value) }
+    exec_sql.call("CREATE TABLE outer_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("CREATE TABLE inner_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("INSERT INTO inner_t VALUES (1)")
+    3.times { |i| exec_sql.call("INSERT INTO outer_t VALUES (#{i + 1})") }
+
+    before = db.subquery_exec_count
+    rows = query_rows(db, "SELECT id, EXISTS(SELECT 1 FROM inner_t WHERE id = 1) FROM outer_t ORDER BY id")
+    assert_equal [1_i64, 2_i64, 3_i64], rows.map { |r| r[0] }
+    assert_equal 1_i64, db.subquery_exec_count - before
+  end
+
+  def test_subquery_cache_cleared_between_statements_sees_new_data
+    db = TrashPandaDB::SQL::Database.new
+    exec_sql = ->(sql : String) { db.execute(sql, [] of TrashPandaDB::SQL::Value) }
+    exec_sql.call("CREATE TABLE outer_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("CREATE TABLE inner_t (id INTEGER PRIMARY KEY)")
+    exec_sql.call("INSERT INTO inner_t VALUES (2)")
+    exec_sql.call("INSERT INTO outer_t VALUES (1)")
+    exec_sql.call("INSERT INTO outer_t VALUES (2)")
+    exec_sql.call("INSERT INTO outer_t VALUES (3)")
+
+    rows = query_rows(db, "SELECT id FROM outer_t WHERE id IN (SELECT id FROM inner_t) ORDER BY id")
+    assert_equal [2_i64], rows.map { |r| r[0] }
+
+    exec_sql.call("INSERT INTO inner_t VALUES (3)")
+    rows = query_rows(db, "SELECT id FROM outer_t WHERE id IN (SELECT id FROM inner_t) ORDER BY id")
+    assert_equal [2_i64, 3_i64], rows.map { |r| r[0] }
   end
 end
 

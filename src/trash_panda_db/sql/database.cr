@@ -211,6 +211,7 @@ module TrashPandaDB::SQL
   end
 
   class ParamBinder
+    getter args : Array(Value)
     def initialize(@args : Array(Value)); end
     def get(idx : Int32) : Value
       raise DB::Error.new("parameter index #{idx} out of range (have #{@args.size})") if idx >= @args.size
@@ -241,15 +242,23 @@ module TrashPandaDB::SQL
     @like_pattern_cache : Hash({String, Char?}, Regex)
     @regexp_pattern_cache : Hash(String, Regex)
     @stmt_savepoint_seq : Int64
+    @subquery_cache : Hash(String, ExecuteResult)
+    @subquery_exec_count : Atomic(Int64)
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
     @writes_total       = Atomic(Int64).new(0_i64)
     @slow_queries_total = Atomic(Int64).new(0_i64)
+    @subquery_exec_count = Atomic(Int64).new(0_i64)
 
     def queries_total      : Int64; @queries_total.get; end
     def writes_total       : Int64; @writes_total.get; end
     def slow_queries_total : Int64; @slow_queries_total.get; end
+    # Number of subquery bodies actually executed (cache misses across
+    # IN/scalar/EXISTS subqueries). Observability hook for specs asserting
+    # memoization: a statement evaluating a subquery per outer row should
+    # advance this once, not once per row.
+    def subquery_exec_count : Int64; @subquery_exec_count.get; end
 
     def initialize(@pager : Storage::Pager = Storage::Pager.new(nil))
       @tables = Hash(String, Table).new
@@ -271,6 +280,7 @@ module TrashPandaDB::SQL
       @like_pattern_cache = Hash({String, Char?}, Regex).new
       @regexp_pattern_cache = Hash(String, Regex).new
       @stmt_savepoint_seq = 0_i64
+      @subquery_cache = Hash(String, ExecuteResult).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
       rebuild_legacy_indexes if @pager.stamped_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
@@ -463,6 +473,10 @@ module TrashPandaDB::SQL
       @queries_total.add(1)
       t0 = Time.instant
       exec_out = @mutex.synchronize do
+        # Subquery results are memoized for this statement only (uncorrelated
+        # subqueries are constant per statement); clearing here, under the
+        # execution mutex, also drops entries if a previous statement raised.
+        @subquery_cache.clear
         stmt = Parser.new(Lexer.new(sql).tokenize).parse
         binder = ParamBinder.new(args)
         # committed_only: true only for concurrent readers while a transaction is
@@ -1672,6 +1686,50 @@ module TrashPandaDB::SQL
         return h[canon]?
       end
       nil
+    end
+
+    # Execute an uncorrelated subquery (IN (SELECT ...), scalar (SELECT ...),
+    # EXISTS(SELECT ...)), memoized for the current statement. Correlated
+    # references are unsupported, so the result is constant per statement and
+    # re-executing it per outer row is wasted work; the cache is cleared at
+    # the start of every `execute` call (under @mutex, so statements cannot
+    # interleave). The key pairs the subquery node's object identity with
+    # the binder arguments, so a node re-evaluated against different params
+    # (e.g. a DEFAULT-expression subquery evaluated with a fresh empty
+    # binder) never reuses a result computed with other params.
+    private def exec_subquery(stmt : AST::Select, binder : ParamBinder) : ExecuteResult
+      key = subquery_cache_key(stmt, binder)
+      if cached = @subquery_cache[key]?
+        return cached
+      end
+      @subquery_exec_count.add(1)
+      result = exec_select(stmt, binder)
+      @subquery_cache[key] = result
+      result
+    end
+
+    private def subquery_cache_key(stmt : AST::Select, binder : ParamBinder) : String
+      String.build do |io|
+        io << stmt.object_id << ':'
+        binder.args.each do |arg|
+          case arg
+          when Nil   then io << "N;"
+          when Bool  then io << (arg ? "T;" : "F;")
+          when Int64 then io << 'I' << arg << ';'
+          when Float64
+            io << 'R'
+            io.write_bytes(arg, IO::ByteFormat::BigEndian)
+            io << ';'
+          when String then io << 'S' << arg.bytesize << ':' << arg << ';'
+          when Bytes
+            io << 'B' << arg.size << ':'
+            arg.each { |b| io << b }
+            io << ';'
+          else
+            io << '?' << arg.class << ':' << arg.to_s << ';'
+          end
+        end
+      end
     end
 
     private def exec_select(stmt : AST::Select, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
@@ -3080,7 +3138,7 @@ module TrashPandaDB::SQL
       when AST::InExpr
         val = eval_with_group(expr.expr, group_rows, schema, binder)
         members = if sq = expr.subquery
-          result = exec_select(sq, binder)
+          result = exec_subquery(sq, binder)
           result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
         else
           expr.values.map { |e| eval_with_group(e, group_rows, schema, binder) }
@@ -3829,7 +3887,7 @@ module TrashPandaDB::SQL
       when AST::InExpr
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         members = if sq = expr.subquery
-          result = exec_select(sq, binder)
+          result = exec_subquery(sq, binder)
           result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
         else
           expr.values.map { |e| eval_expr(e, row, schema, binder, excluded_row) }
@@ -3844,9 +3902,15 @@ module TrashPandaDB::SQL
         esc = expr.escape ? eval_expr(expr.escape.not_nil!, row, schema, binder, excluded_row) : nil.as(Value)
         eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated, expr.regexp)
       when AST::Subquery
-        result = exec_select(expr.stmt, binder)
+        result = exec_subquery(expr.stmt, binder)
         if result.is_a?(QueryResult)
-          result.rows.first?.try(&.first?) || nil
+          # `|| nil` here turned a genuine false first-column value into
+          # NULL (#60); only a missing row or column yields NULL.
+          if first_row = result.rows.first?
+            first_row.first?
+          else
+            nil.as(Value)
+          end
         else
           nil
         end
@@ -4324,7 +4388,7 @@ module TrashPandaDB::SQL
         nil
       when "EXISTS"
         if (arg = expr.args[0]?).is_a?(AST::Subquery)
-          result = exec_select(arg.stmt, binder)
+          result = exec_subquery(arg.stmt, binder)
           (result.is_a?(QueryResult) && !result.rows.empty? ? 1_i64 : 0_i64).as(Value)
         else
           nil
