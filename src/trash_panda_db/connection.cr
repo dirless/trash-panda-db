@@ -44,13 +44,13 @@ class TrashPandaDB::Connection < DB::Connection
   end
 
   def perform_begin_transaction
-    @tx_depth += 1
     @sql_db.begin_transaction
+    @tx_depth += 1
   end
 
   def perform_commit_transaction
     @sql_db.commit_transaction
-    @tx_depth -= 1
+    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
     if pager = @pager
       pager.commit unless @sql_db.in_transaction?
     end
@@ -58,21 +58,21 @@ class TrashPandaDB::Connection < DB::Connection
 
   def perform_rollback_transaction
     @sql_db.rollback_transaction
-    @tx_depth -= 1
+    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
   end
 
   def perform_create_savepoint(name)
-    @tx_depth += 1
     @sql_db.create_savepoint(name)
+    @tx_depth += 1
   end
 
   def perform_release_savepoint(name)
     @sql_db.release_savepoint(name)
-    @tx_depth -= 1
+    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
   end
 
   def perform_rollback_savepoint(name)
     @sql_db.rollback_to_savepoint(name)
-    @tx_depth -= 1
+    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
   end
 end

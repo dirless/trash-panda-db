@@ -199,7 +199,6 @@ module TrashPandaDB::SQL
     @committed_tables : Hash(String, Table)?
     @mutex : Mutex
     @pager : Storage::Pager
-    @tx_depth : Int32
     @raw_tx_fiber : Fiber?
     @user_version : Int64
     @foreign_keys : Bool
@@ -226,7 +225,6 @@ module TrashPandaDB::SQL
       @committed_tables = nil
       @last_insert_rowid = 0_i64
       @tx_stack = Array(Snapshot).new
-      @tx_depth = 0_i32
       @raw_tx_fiber = nil
       @user_version = 0_i64 # replaced from pager after load_catalog below
       @foreign_keys = false
@@ -266,8 +264,12 @@ module TrashPandaDB::SQL
       Storage::Catalog.save(@pager, @tables, @btrees, @indexes)
     end
 
+    private def tx_depth : Int32
+      @tx_stack.size
+    end
+
     def in_transaction? : Bool
-      @tx_depth > 0
+      tx_depth > 0
     end
 
     private def slow_query_ms : Int64
@@ -315,16 +317,15 @@ module TrashPandaDB::SQL
       @mutex.synchronize do
         @committed_tables = deep_copy_tables if @tx_stack.empty?
         @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup))
-        @tx_depth += 1
       end
     end
 
     def commit_transaction : Nil
       @mutex.synchronize do
+        raise DB::Error.new("cannot commit - no transaction is active") if @tx_stack.empty?
         @tx_stack.clear
         @committed_tables = nil
         @raw_tx_fiber = nil
-        @tx_depth = 0
         save_catalog
         @pager.commit unless in_transaction?
       end
@@ -390,6 +391,7 @@ module TrashPandaDB::SQL
 
     def rollback_transaction : Nil
       @mutex.synchronize do
+        raise DB::Error.new("cannot rollback - no transaction is active") if @tx_stack.empty?
         if snap = @tx_stack.first?
           @tables = snap.tables
           @last_insert_rowid = snap.last_insert_rowid
@@ -399,7 +401,6 @@ module TrashPandaDB::SQL
         @tx_stack.clear
         @committed_tables = nil
         @raw_tx_fiber = nil
-        @tx_depth = 0
         @pager.rollback
         load_catalog
       end
@@ -409,7 +410,6 @@ module TrashPandaDB::SQL
       @mutex.synchronize do
         @committed_tables = deep_copy_tables if @tx_stack.empty?
         @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name)
-        @tx_depth += 1
         @pager.wal.push_savepoint(name)
       end
     end
@@ -418,9 +418,7 @@ module TrashPandaDB::SQL
       @mutex.synchronize do
         idx = @tx_stack.rindex { |snap| snap.savepoint_name == name }
         raise DB::Error.new("no such savepoint: #{name}") unless idx
-        removed = @tx_stack.size - idx
         @tx_stack = @tx_stack[0...idx]
-        @tx_depth -= removed
         if @tx_stack.empty?
           @committed_tables = nil
           @raw_tx_fiber = nil
@@ -434,15 +432,13 @@ module TrashPandaDB::SQL
         idx = @tx_stack.rindex { |snap| snap.savepoint_name == name }
         raise DB::Error.new("no such savepoint: #{name}") unless idx
         snap = @tx_stack[idx]
-        removed = @tx_stack.size - 1 - idx
         @tx_stack = @tx_stack[0..idx]
-        @tx_depth -= removed
         @tables = snap.tables.transform_values(&.deep_copy)
         @last_insert_rowid = snap.last_insert_rowid
         @indexes = snap.indexes.dup
         @col_indexes = snap.col_indexes.transform_values(&.dup)
         @pager.wal.pop_savepoint(name)
-        load_catalog if @tx_depth == 0
+        load_catalog if tx_depth == 0
       end
     end
 
@@ -2219,17 +2215,17 @@ module TrashPandaDB::SQL
         else
           rows.size.to_i64.as(Value)
         end
-      when "MAX"
+      when "MAX", "MIN"
         if arg = fn.args[0]?
-          vals = rows.compact_map { |r| eval_expr(arg, r, schema, binder) }
-          vals.max_by? { |v| compare_values(v, vals[0]) }
-        else
-          nil
-        end
-      when "MIN"
-        if arg = fn.args[0]?
-          vals = rows.compact_map { |r| eval_expr(arg, r, schema, binder) }
-          vals.min_by? { |v| compare_values(v, vals[0]) }
+          best : Value = nil
+          rows.each do |r|
+            val = eval_expr(arg, r, schema, binder)
+            next if val.nil?
+            if best.nil? || (fn.fn == "MAX" ? compare_values(best, val) < 0 : compare_values(best, val) > 0)
+              best = val
+            end
+          end
+          best
         else
           nil
         end
