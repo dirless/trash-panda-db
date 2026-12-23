@@ -1995,3 +1995,117 @@ class RaftNodeConflictHintBackoffTest < TPDBTest
     AppendEntriesReply.new(msg.term, true, verified)
   end
 end
+
+# Issue #100: concurrent snapshot transfers from two leaders must not
+# interleave writes to the .transfer file, a superseding snapshot must not
+# lose to the in-progress one, and the assembled transfer is size-capped.
+class RaftNodeSnapshotTransferTest < TPDBTest
+  @node : RaftNode?
+  @db : TrashPandaDB::SQL::Database?
+  @dir : String = ""
+  @port : Int32 = 0
+
+  def setup
+    @dir = File.join(Dir.tempdir, "tpdb_xfer_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    system("rm -rf #{@dir}") rescue nil
+    Dir.mkdir_p(@dir)
+    @port = find_free_port
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    @db = db
+    @node = RaftNode.new("follower", "127.0.0.1:#{@port}", [] of String, sql_db: db, data_dir: @dir)
+    @node.not_nil!.start
+  end
+
+  def teardown
+    @node.try &.stop rescue nil
+    @node = nil
+    system("rm -rf #{@dir}") rescue nil
+  end
+
+  private def send_chunk(term : Int64, leader : String, idx : Int64, inc_term : Int64, offset : Int64, payload : String, done : Bool) : InstallSnapshotReply
+    msg = InstallSnapshot.new(term, leader, idx, inc_term, Base64.strict_encode(payload), offset, done)
+    sock = TCPSocket.new("127.0.0.1", @port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.puts msg.to_wire
+    line = sock.gets || raise "no reply to snapshot chunk"
+    sock.close rescue nil
+    InstallSnapshotReply.from_json(line)
+  end
+
+  private def make_db_file(name : String, marker : String) : String
+    path = File.join(@dir, name)
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(path))
+    db.execute("CREATE TABLE t (n INTEGER, s TEXT)", [] of TrashPandaDB::SQL::Value)
+    db.execute("INSERT INTO t VALUES (1, ?)", [marker] of TrashPandaDB::SQL::Value)
+    db.flush_and_checkpoint
+    path
+  end
+
+  private def chunked(path : String, split_at : Int32 = 100) : Tuple(String, String)
+    bytes = File.read(path)
+    {bytes[0, split_at], bytes[split_at..]}
+  end
+
+  # A real RaftNode leader cannot be used here: it owns its snapshot boundary
+  # and steps down on seeing a higher term. Crafted wire chunks exercise the
+  # same handler path a competing/stale leader would hit.
+  def test_interleaved_chunks_from_two_leaders_do_not_corrupt_transfer
+    legit_path = make_db_file("legit.db", "legit")
+    stale_path = make_db_file("stale.db", "stale")
+    legit_first, legit_rest = chunked(legit_path)
+    stale_first, _stale_rest = chunked(stale_path)
+
+    # The legit leader's first chunk is sent first so it owns the transfer;
+    # the stale leader's concurrent first chunk (lower term, same index)
+    # runs in a fiber against the @xfer_mu serialization and is rejected
+    # without touching the file, so the legit remainder completes intact.
+    assert send_chunk(5_i64, "legit", 10_i64, 5_i64, 0_i64, legit_first, false).success
+    replies = Channel(InstallSnapshotReply).new(1)
+    spawn { replies.send(send_chunk(4_i64, "stale", 10_i64, 4_i64, 0_i64, stale_first, false)) }
+    refute replies.receive.success
+
+    final = send_chunk(5_i64, "legit", 10_i64, 5_i64, legit_first.bytesize.to_i64, legit_rest, true)
+    assert final.success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # A stale duplicate first chunk at the same index but lower leader term
+    # must not overwrite the installed state.
+    again = send_chunk(4_i64, "stale", 10_i64, 4_i64, 0_i64, stale_first, false)
+    refute again.success
+    assert_equal 10_i64, @node.not_nil!.snapshot_last_index
+    result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
+    assert_equal "legit", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+  end
+
+  # Same index and term from a different leader identity mid-transfer is
+  # rejected and leaves no partial file behind.
+  def test_competing_leader_chunk_mid_transfer_is_rejected_and_cleans_up
+    path_a = make_db_file("a.db", "aaaa")
+    first, _rest = chunked(path_a)
+
+    assert send_chunk(7_i64, "leaderA", 20_i64, 7_i64, 0_i64, first, false).success
+    refute send_chunk(7_i64, "leaderB", 20_i64, 7_i64, first.bytesize.to_i64, "XXXX", true).success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+  end
+
+  def test_oversize_transfer_is_rejected_before_writing
+    # Offset alone already reaches the cap, so no giant payload is needed.
+    reply = send_chunk(3_i64, "greedy", 30_i64, 3_i64, MAX_SNAPSHOT_TRANSFER_SIZE, "x", false)
+    refute reply.success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # A subsequent well-formed transfer is unaffected by the rejection.
+    path = make_db_file("small.db", "small")
+    first, rest = chunked(path)
+    assert send_chunk(3_i64, "greedy", 30_i64, 3_i64, 0_i64, first, false).success
+    assert send_chunk(3_i64, "greedy", 30_i64, 3_i64, first.bytesize.to_i64, rest, true).success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+  end
+
+  def test_chunk_crossing_cap_is_rejected_and_cleans_up
+    # A first chunk at the cap boundary crosses it once its bytes are counted.
+    reply = send_chunk(9_i64, "big", 40_i64, 9_i64, MAX_SNAPSHOT_TRANSFER_SIZE - 1, "ab", false)
+    refute reply.success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+  end
+end

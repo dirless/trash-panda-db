@@ -12,6 +12,12 @@ module TrashPandaDB::Replication
   private HEARTBEAT_INTERVAL    =  50
   private MAX_ENTRIES_PER_RPC   = 200
   private SNAPSHOT_CHUNK_SIZE   = 256 * 1024
+  # A snapshot is the leader's whole DB file, so transferred bytes are bounded
+  # only by that file's size. 1 GiB is far above any snapshot this embedded
+  # engine is expected to produce, yet finite: without a bound a faulty or
+  # hostile leader could fill the follower's disk with endless chunks that
+  # are never applied. Both sender and receiver enforce the same cap.
+  private MAX_SNAPSHOT_TRANSFER_SIZE = 1_i64 << 30
   # Peer RPC timeouts must expire well before ELECTION_TIMEOUT_MIN (2s):
   # a stalled peer otherwise pins its @replicating fiber (replicate_to,
   # InstallSnapshot) or blocks request_pre_votes' done.receive for the
@@ -177,8 +183,19 @@ module TrashPandaDB::Replication
     @snapshot_last_index : Int64
     @snapshot_path : String?
     # Follower in-progress chunked snapshot transfer state (protected by @mu).
+    # @xfer_leader_id is nil when no transfer is active; while one is active
+    # it, @xfer_term (the leader's term), @xfer_index and @xfer_inc_term
+    # (last_included_index/-term) identify the only transfer whose chunks
+    # will be accepted. @xfer_mu serializes whole chunk handling (validation
+    # through write and final apply) so concurrent chunks from two leaders
+    # cannot interleave writes to the shared .transfer file; it is always
+    # acquired before @mu, never the other way round.
     @xfer_index : Int64
+    @xfer_inc_term : Int64
+    @xfer_leader_id : String?
+    @xfer_term : Int64
     @xfer_offset : Int64
+    @xfer_mu : Mutex
     # Set to true when the apply fiber must wipe the SQL DB and replay from
     # scratch. Set under @mu when a log truncation puts @last_applied above
     # the new log end (spurious leader entries that were never truly committed).
@@ -278,7 +295,14 @@ module TrashPandaDB::Replication
       @snapshot_path = data_dir ? File.join(data_dir.not_nil!, "raft_snapshot.db") : nil
       @snapshot_last_index = 0_i64
       @xfer_index = 0_i64
+      @xfer_inc_term = 0_i64
+      @xfer_leader_id = nil
+      @xfer_term = 0_i64
       @xfer_offset = 0_i64
+      @xfer_mu = Mutex.new
+      # A leftover .transfer is never resumed (in-memory state starts empty),
+      # so remove it rather than leaving it to be mistaken for a live one.
+      File.delete(transfer_tmp_path) rescue nil if @snapshot_path
       @apply_reset = false
       @replicating    = Set(String).new
       @replicating_mu = Mutex.new
@@ -351,6 +375,9 @@ module TrashPandaDB::Replication
     end
 
     def stop : Nil
+      # Take @xfer_mu so no in-flight chunk write can recreate the file after
+      # the delete; a handler blocked on it then owns a clean slate.
+      @xfer_mu.synchronize { File.delete(transfer_tmp_path) rescue nil }
       @stop_channel.close rescue nil
       @tcp_server.try &.close rescue nil
       close_peer_connections
@@ -1756,6 +1783,7 @@ module TrashPandaDB::Replication
 
       File.open(local_copy, "rb") do |f|
         file_size = f.size
+        return if file_size > MAX_SNAPSHOT_TRANSFER_SIZE
         loop do
           n = f.read(buf)
           break if n == 0
@@ -1793,88 +1821,170 @@ module TrashPandaDB::Replication
       File.delete(local_copy.not_nil!) rescue nil if local_copy
     end
 
+    private def transfer_tmp_path : String
+      (@snapshot_path || "/tmp/raft_snapshot_transfer.db") + ".transfer"
+    end
+
+    # Caller must hold @mu (and, for deletion, @xfer_mu).
+    private def reset_xfer_locked : Nil
+      @xfer_index = 0_i64
+      @xfer_inc_term = 0_i64
+      @xfer_leader_id = nil
+      @xfer_term = 0_i64
+      @xfer_offset = 0_i64
+    end
+
     # Handle one InstallSnapshot chunk from a leader.
     # Non-final chunks (done=false) are appended to a .transfer temp file.
     # The final chunk (done=true) fsyncs the assembled file and applies it.
     #
-    # @mu is held only for in-memory state validation and final state commit.
-    # All File I/O runs outside @mu so the election timeout, heartbeat, and
-    # apply-loop fibers are not blocked during disk writes.
+    # The whole handler runs under @xfer_mu, acquired before @mu. Previously
+    # @mu covered only validation and the file write ran unlocked, so two
+    # leaders' chunks could interleave on the shared .transfer file (each
+    # validated against state the other had already advanced) and corrupt
+    # it. Serializing on @xfer_mu keeps @mu hold times unchanged except for
+    # brief validation/commit sections; the slow writes and final apply run
+    # under @xfer_mu alone, so heartbeats and votes are not stalled, and a
+    # second leader's chunks simply wait, then fail the identity check
+    # against the now-current @current_term / active transfer.
     private def handle_install_snapshot(msg : InstallSnapshot) : InstallSnapshotReply
+      @xfer_mu.synchronize { handle_install_snapshot_locked(msg) }
+    end
+
+    private def handle_install_snapshot_locked(msg : InstallSnapshot) : InstallSnapshotReply
+      tmp_path = transfer_tmp_path
+
       # ── Phase 1: validate and update in-memory transfer state (under @mu) ──
-      tmp_path, chunk, current_term = @mu.synchronize do
+      chunk, current_term, reject, discard_partial = @mu.synchronize do
         if msg.term < @current_term
-          return InstallSnapshotReply.new(@current_term, false)
+          # Stale term: reply failure without touching the active transfer
+          # (which belongs to the current leader) or its partial file.
+          {Bytes.empty, @current_term, true, false}
+        else
+          was_leader = @role == Role::Leader
+          higher_term = msg.term > @current_term
+          step_down_locked(msg.term) if higher_term
+
+          @last_heartbeat = Time.instant
+          @role = Role::Follower
+          @leader_id = msg.leader_id
+          # Same-term InstallSnapshot from another leader ends this node's
+          # leadership just like AppendEntries (issue #93); higher-term
+          # step_down_locked already failed pending waiters.
+          fail_all_pending_locked if was_leader && !higher_term
+
+          # A transfer is identified by (leader, term, last_included_index,
+          # last_included_term). Only the first chunk (offset 0) of a new
+          # identity starts a fresh .transfer, and only once no transfer is
+          # in progress or it supersedes the active one (newer index, or
+          # same index at a newer term from a newer leader term). A stale or
+          # competing first chunk is rejected without touching the file, so
+          # the legitimate leader resends and completes; the old behaviour
+          # of restarting on any offset-0 chunk let two leaders clobber
+          # each other's assembly mid-flight.
+          active = !@xfer_leader_id.nil?
+          same_identity = active &&
+                          @xfer_leader_id == msg.leader_id &&
+                          @xfer_term == msg.term &&
+                          @xfer_index == msg.last_included_index &&
+                          @xfer_inc_term == msg.last_included_term
+          supersedes = !active ||
+                       (!same_identity &&
+                        (msg.last_included_index > @xfer_index ||
+                         (msg.last_included_index == @xfer_index && msg.term > @xfer_term)))
+
+          if msg.offset == 0 && supersedes
+            reset_xfer_locked
+            @xfer_leader_id      = msg.leader_id
+            @xfer_term           = msg.term
+            @xfer_index          = msg.last_included_index
+            @xfer_inc_term       = msg.last_included_term
+          end
+
+          identified = @xfer_leader_id == msg.leader_id &&
+                       @xfer_term == msg.term &&
+                       @xfer_index == msg.last_included_index &&
+                       @xfer_inc_term == msg.last_included_term
+
+          decoded = Bytes.empty
+          accepted = identified && msg.offset == @xfer_offset && msg.offset >= 0
+          if accepted
+            begin
+              decoded = Base64.decode(msg.data)
+            rescue
+              accepted = false
+            end
+            if accepted && msg.offset + decoded.size.to_i64 > MAX_SNAPSHOT_TRANSFER_SIZE
+              accepted = false
+            end
+          end
+
+          if accepted
+            @xfer_offset = msg.offset + decoded.size.to_i64
+            {decoded, @current_term, false, false}
+          else
+            # Reject atomically with the validation: clear identity and drop
+            # the partial file (still under @xfer_mu, so no writer races it)
+            # so a rejected transfer leaves nothing behind to be applied.
+            reset_xfer_locked
+            {Bytes.empty, @current_term, true, true}
+          end
         end
-        step_down_locked(msg.term) if msg.term > @current_term
-
-        @last_heartbeat = Time.instant
-        was_leader = @role == Role::Leader
-        @role = Role::Follower
-        @leader_id = msg.leader_id
-        # Same-term InstallSnapshot from another leader ends this node's
-        # leadership just like AppendEntries (issue #93).
-        fail_all_pending_locked if was_leader
-
-        tmp = (@snapshot_path || "/tmp/raft_snapshot_transfer.db").not_nil! + ".transfer"
-
-        # Start fresh when the first chunk arrives or a new snapshot supersedes
-        # an in-progress transfer (different last_included_index).
-        if msg.offset == 0 || msg.last_included_index != @xfer_index
-          @xfer_index  = msg.last_included_index
-          @xfer_offset = 0_i64
-        end
-
-        # Reject out-of-order chunks so the leader knows to restart.
-        if msg.offset != @xfer_offset
-          @xfer_index  = 0_i64
-          @xfer_offset = 0_i64
-          return InstallSnapshotReply.new(@current_term, false)
-        end
-
-        decoded = Base64.decode(msg.data)
-        @xfer_offset = msg.offset + decoded.size.to_i64
-
-        {tmp, decoded, @current_term}
+      end
+      if reject
+        File.delete(tmp_path) rescue nil if discard_partial
+        return InstallSnapshotReply.new(current_term, false)
       end
 
-      # ── Phase 2: write chunk to disk (outside @mu) ──────────────────────────
-      if msg.offset == 0
-        File.open(tmp_path, "wb") { |f| f.write(chunk) }
-      else
-        File.open(tmp_path, "r+b") do |f|
-          f.seek(msg.offset)
-          f.write(chunk)
+      # ── Phase 2: write chunk to disk (serialized by @xfer_mu) ───────────────
+      begin
+        if msg.offset == 0
+          File.open(tmp_path, "wb") { |f| f.write(chunk) }
+        else
+          File.open(tmp_path, "r+b") do |f|
+            f.seek(msg.offset)
+            f.write(chunk)
+          end
         end
+      rescue ex
+        @mu.synchronize { reset_xfer_locked }
+        File.delete(tmp_path) rescue nil
+        STDERR.puts "[#{@node_id}] snapshot chunk write failed: #{ex.class}: #{ex.message}"
+        return InstallSnapshotReply.new(current_term, false)
       end
 
       # Non-final chunk: acknowledge and wait for the next one.
       return InstallSnapshotReply.new(current_term, true) unless msg.done
 
-      # ── Phase 3: final chunk — fsync, replace pager, persist (outside @mu) ──
+      # ── Phase 3: final chunk — fsync, replace pager, persist ───────────────
+      begin
+        # Fsync the assembled transfer file before using it.
+        File.open(tmp_path, "r") { |f| f.fsync }
 
-      # Fsync the assembled transfer file before using it.
-      File.open(tmp_path, "r") { |f| f.fsync }
+        # Replace the pager's DB file with the snapshot and reload.
+        @sql_db.replace_pager_from_file(tmp_path)
 
-      # Replace the pager's DB file with the snapshot and reload.
-      @sql_db.replace_pager_from_file(tmp_path)
-
-      # Persist snapshot to its canonical path BEFORE installing it into the
-      # log, so a crash here leaves base_index unchanged and replay rebuilds
-      # the state from the snapshot file plus the untruncated log.
-      if snap_path = @snapshot_path
-        File.copy(tmp_path, snap_path)
-        File.open(snap_path, "r") { |f| f.fsync }
-        fsync_dir(snap_path)
-        meta = SnapshotMetadata.new(msg.last_included_index, msg.last_included_term)
-        write_json_atomic(snapshot_meta_path(snap_path), meta.to_json)
+        # Persist snapshot to its canonical path BEFORE installing it into the
+        # log, so a crash here leaves base_index unchanged and replay rebuilds
+        # the state from the snapshot file plus the untruncated log.
+        if snap_path = @snapshot_path
+          File.copy(tmp_path, snap_path)
+          File.open(snap_path, "r") { |f| f.fsync }
+          fsync_dir(snap_path)
+          meta = SnapshotMetadata.new(msg.last_included_index, msg.last_included_term)
+          write_json_atomic(snapshot_meta_path(snap_path), meta.to_json)
+        end
+      rescue ex
+        @mu.synchronize { reset_xfer_locked }
+        File.delete(tmp_path) rescue nil
+        STDERR.puts "[#{@node_id}] installing snapshot failed: #{ex.class}: #{ex.message}"
+        return InstallSnapshotReply.new(current_term, false)
       end
       File.delete(tmp_path) rescue nil
 
       # ── Phase 4: commit final state under @mu ───────────────────────────────
       @mu.synchronize do
-        @xfer_index  = 0_i64
-        @xfer_offset = 0_i64
+        reset_xfer_locked
 
         # Entries at indices the snapshot covers or displaces can never
         # be applied by this node as the original proposals; fail any
