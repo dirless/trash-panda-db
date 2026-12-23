@@ -252,7 +252,7 @@ module TrashPandaDB::Replication
       @pending    = Hash(Int64, Tuple(Int64, Channel(SQL::ExecuteResult | Exception))).new
       @pending_mu = Mutex.new
 
-      @pending_config    = Hash(Int64, Channel(Exception?)).new
+      @pending_config    = Hash(Int64, Tuple(Channel(Exception?), String, String, String)).new
       @pending_config_mu = Mutex.new
 
       @last_heartbeat = Time.instant
@@ -410,11 +410,39 @@ module TrashPandaDB::Replication
       return result if received
       removed = @pending_config_mu.synchronize { @pending_config.delete(entry_index) }
       if removed
-        @mu.synchronize { @pending_config_change = false }
+        @mu.synchronize { rollback_pending_config_locked([removed]) }
         return DB::Error.new("membership change timed out after #{deadline_ms}ms awaiting commit of index #{entry_index}")
       end
       # A sender deleted and is about to send on the buffered channel.
       reply_ch.receive
+    end
+
+    # Roll back a pre-committed peer admission after its config change failed
+    # (timeout, step-down, truncation). The peer was added to @peers eagerly so
+    # replication could start; leaving it would keep it a permanent member and
+    # wedge election/commit majorities. Only removes the peer if it still has
+    # exactly the addresses the failed change installed, and the flag is cleared
+    # unconditionally so a failed change never blocks later membership changes.
+    # MUST be called under @mu with the failed pending_config entries in hand.
+    private def rollback_pending_config_locked(failed : Array(Tuple(Channel(Exception?), String, String, String)))
+      failed.each do |_, peer_id, peer_raft_addr, peer_client_addr|
+        if @node_id != peer_id && @peers[peer_id]? == peer_raft_addr && @client_peers[peer_id]? == peer_client_addr
+          @peers.delete(peer_id)
+          @client_peers.delete(peer_id)
+          @next_index.delete(peer_id)
+          @match_index.delete(peer_id)
+        end
+      end
+      @pending_config_change = false unless failed.empty?
+      close_peer_connections_for(failed.map { |_, _, peer_raft_addr, _| peer_raft_addr })
+    end
+
+    private def close_peer_connections_for(addrs : Array(String))
+      return if addrs.empty?
+      conns = @peer_conns_mu.synchronize do
+        addrs.compact_map { |addr| @peer_conns.delete(addr) }
+      end
+      conns.each { |c| c.sock.close rescue nil }
     end
 
     # Request that a new node be added to the cluster. Blocks until committed.
@@ -441,7 +469,7 @@ module TrashPandaDB::Replication
 
         entry = @log.append_add_node(@current_term, new_node_id, new_raft_addr, new_client_addr)
         entry_index = entry.index
-        @pending_config_mu.synchronize { @pending_config[entry.index] = reply_ch }
+        @pending_config_mu.synchronize { @pending_config[entry.index] = {reply_ch, new_node_id, new_raft_addr, new_client_addr} }
       end
 
       replicate_to_all
@@ -793,10 +821,8 @@ module TrashPandaDB::Replication
         @pending_config.clear
         values
       end
-      drained_config.each { |ch| ch.send(err) rescue nil }
-      # A failed config change must not wedge later membership changes
-      # after this node (re-)wins leadership under a new term.
-      @pending_config_change = false unless drained_config.empty?
+      drained_config.each { |ch, _, _, _| ch.send(err) rescue nil }
+      rollback_pending_config_locked(drained_config)
     end
 
     # Fail and drop @pending / @pending_config entries at indices
@@ -814,8 +840,8 @@ module TrashPandaDB::Replication
         keys = @pending_config.keys.select { |idx| idx >= from_index }
         keys.compact_map { |idx| @pending_config.delete(idx) }
       end
-      drained_config.each { |ch| ch.send(err) rescue nil }
-      @pending_config_change = false unless drained_config.empty?
+      drained_config.each { |ch, _, _, _| ch.send(err) rescue nil }
+      rollback_pending_config_locked(drained_config)
     end
 
     # First incoming index whose term differs from the entry currently
@@ -1366,8 +1392,8 @@ module TrashPandaDB::Replication
           when "add"
             apply_add_node(entry)
             @pending_config_mu.synchronize do
-              if ch = @pending_config.delete(@last_applied)
-                ch.send(nil) rescue nil
+              if removed = @pending_config.delete(@last_applied)
+                removed[0].send(nil) rescue nil
               end
             end
           end
