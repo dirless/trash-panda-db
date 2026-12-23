@@ -153,8 +153,7 @@ matters — storage before sql, sql before driver):
 - Untracked build/test artifacts at the repo root (`podman_spec`,
   `test.tpdb-wal`, `bin/`, `dist/`) are normal — `bin/` and `dist/` are
   gitignored.
-- `CLAUDE.md` is deliberately gitignored (removed from version control);
-  this file serves the equivalent purpose.
+- This file is the canonical agent doc; there is no `CLAUDE.md`.
 
 ## Load testing
 
