@@ -51,6 +51,7 @@ install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/tra
 %doc README.md
 %{_bindir}/trashpandadb
 %{_unitdir}/trashpandadb.service
+%attr(0750, root, trashpandadb) %dir %{_sysconfdir}/trashpandadb
 %config(noreplace) %{_sysconfdir}/trashpandadb/env
 %attr(0750, trashpandadb, trashpandadb) %dir %{_sharedstatedir}/trashpandadb
 
