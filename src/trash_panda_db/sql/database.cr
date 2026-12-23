@@ -2162,11 +2162,25 @@ module TrashPandaDB::SQL
         l = eval_with_group(expr.left, group_rows, schema, binder)
         case expr.op
         when AST::BinOp::Op::And
-          return false.as(Value) unless truthy?(l)
-          eval_with_group(expr.right, group_rows, schema, binder)
+          if l.nil?
+            r = eval_with_group(expr.right, group_rows, schema, binder)
+            return 0_i64.as(Value) if !r.nil? && !truthy?(r)
+            return nil.as(Value)
+          end
+          return 0_i64.as(Value) unless truthy?(l)
+          r = eval_with_group(expr.right, group_rows, schema, binder)
+          return nil.as(Value) if r.nil?
+          (truthy?(r) ? 1_i64 : 0_i64).as(Value)
         when AST::BinOp::Op::Or
-          return l if truthy?(l)
-          eval_with_group(expr.right, group_rows, schema, binder)
+          if l.nil?
+            r = eval_with_group(expr.right, group_rows, schema, binder)
+            return (truthy?(r) ? 1_i64 : 0_i64).as(Value) if !r.nil? && truthy?(r)
+            return nil.as(Value)
+          end
+          return 1_i64.as(Value) if truthy?(l)
+          r = eval_with_group(expr.right, group_rows, schema, binder)
+          return nil.as(Value) if r.nil?
+          (truthy?(r) ? 1_i64 : 0_i64).as(Value)
         when AST::BinOp::Op::Concat
           r = eval_with_group(expr.right, group_rows, schema, binder)
           return nil.as(Value) if l.nil? || r.nil?
@@ -2619,12 +2633,26 @@ module TrashPandaDB::SQL
       case expr.op
       when AST::BinOp::Op::And
         l = eval_expr(expr.left, row, schema, binder, excluded_row)
-        return false.as(Value) unless truthy?(l)
-        eval_expr(expr.right, row, schema, binder, excluded_row)
+        if l.nil?
+          r = eval_expr(expr.right, row, schema, binder, excluded_row)
+          return 0_i64.as(Value) if !r.nil? && !truthy?(r)
+          return nil.as(Value)
+        end
+        return 0_i64.as(Value) unless truthy?(l)
+        r = eval_expr(expr.right, row, schema, binder, excluded_row)
+        return nil.as(Value) if r.nil?
+        (truthy?(r) ? 1_i64 : 0_i64).as(Value)
       when AST::BinOp::Op::Or
         l = eval_expr(expr.left, row, schema, binder, excluded_row)
-        return l if truthy?(l)
-        eval_expr(expr.right, row, schema, binder, excluded_row)
+        if l.nil?
+          r = eval_expr(expr.right, row, schema, binder, excluded_row)
+          return (truthy?(r) ? 1_i64 : 0_i64).as(Value) if !r.nil? && truthy?(r)
+          return nil.as(Value)
+        end
+        return 1_i64.as(Value) if truthy?(l)
+        r = eval_expr(expr.right, row, schema, binder, excluded_row)
+        return nil.as(Value) if r.nil?
+        (truthy?(r) ? 1_i64 : 0_i64).as(Value)
       when AST::BinOp::Op::Concat
         l = eval_expr(expr.left, row, schema, binder, excluded_row)
         r = eval_expr(expr.right, row, schema, binder, excluded_row)
@@ -2984,15 +3012,82 @@ module TrashPandaDB::SQL
       end
     end
 
+    # SQLite boolean contexts (WHERE, HAVING, AND/OR) cast operands to
+    # numeric: NULL is false/unknown, numbers are true iff nonzero, and
+    # TEXT/BLOB values go through the numeric cast (leading numeric parse,
+    # 0 when there is no numeric prefix). So '0', 'abc' and X'00' are all
+    # false while '12abc' is true.
     private def truthy?(v : Value) : Bool
       case v
-      when Nil   then false
-      when Bool  then v
-      when Int64 then v != 0
+      when Nil     then false
+      when Bool    then v
+      when Int64   then v != 0
       when Float64 then v != 0.0
-      when String then !v.empty?
-      else true
+      when String  then sqlite_numeric(v) != 0.0
+      when Bytes   then sqlite_numeric(bytes_to_text(v)) != 0.0
+      else              false
       end
+    end
+
+    # The longest leading numeric token of `s` after skipping whitespace,
+    # mirroring SQLite's TEXT-to-NUMERIC cast: optional sign, digits with an
+    # optional fraction and exponent. Returns nil when there are no digits.
+    private def numeric_prefix(s : String) : String?
+      i = 0
+      while i < s.bytesize && (s.byte_at(i) == 32 || (9 <= s.byte_at(i) <= 13))
+        i += 1
+      end
+      start = i
+      i += 1 if i < s.bytesize && (s.byte_at(i) == 43 || s.byte_at(i) == 45)
+      digits = false
+      while i < s.bytesize && (48 <= s.byte_at(i) <= 57)
+        digits = true
+        i += 1
+      end
+      if i < s.bytesize && s.byte_at(i) == 46
+        j = i + 1
+        frac = false
+        while j < s.bytesize && (48 <= s.byte_at(j) <= 57)
+          frac = true
+          j += 1
+        end
+        if digits || frac
+          digits = true
+          i = j
+        end
+      end
+      return nil unless digits
+      if i < s.bytesize && (s.byte_at(i) == 101 || s.byte_at(i) == 69)
+        j = i + 1
+        j += 1 if j < s.bytesize && (s.byte_at(j) == 43 || s.byte_at(j) == 45)
+        k = j
+        while k < s.bytesize && (48 <= s.byte_at(k) <= 57)
+          k += 1
+        end
+        i = k if k > j
+      end
+      s[start...i]
+    end
+
+    # SQLite numeric cast of TEXT (or BLOB bytes read as text): the leading
+    # numeric token, or 0 if there is none.
+    private def sqlite_numeric(s : String) : Float64
+      prefix = numeric_prefix(s)
+      return 0.0 unless prefix
+      prefix.to_f64? || (prefix.includes?('1') || prefix.includes?('2') || prefix.includes?('3') ||
+                         prefix.includes?('4') || prefix.includes?('5') || prefix.includes?('6') ||
+                         prefix.includes?('7') || prefix.includes?('8') || prefix.includes?('9') ?
+                         (prefix.starts_with?('-') ? -Float64::INFINITY : Float64::INFINITY) : 0.0)
+    end
+
+    # SQLite interprets BLOB bytes as text up to the first NUL byte when
+    # casting to numeric.
+    private def bytes_to_text(b : Bytes) : String
+      len = 0
+      while len < b.size && b[len] != 0
+        len += 1
+      end
+      String.new(b[0, len])
     end
 
     private def compare_values(l : Value, r : Value) : Int32
