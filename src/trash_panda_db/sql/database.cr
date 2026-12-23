@@ -1789,10 +1789,53 @@ module TrashPandaDB::SQL
       end
     end
 
+    # SQLite GROUP BY / DISTINCT / window PARTITION treat NULLs as equal to
+    # each other and 1 = 1.0, but never equal across storage classes
+    # (TEXT '1' is distinct from INTEGER 1). Encoding via inspect violated
+    # all three: 1 vs 1.0 split, and e.g. Nil vs a String with same inspect
+    # could collide. This type-tagged canonical encoding avoids both.
+    private def canonical_key(vals : Array(Value)) : String
+      io = IO::Memory.new
+      vals.each do |v|
+        case v
+        when Nil
+          io.write_byte 0_u8
+        when Bool
+          io.write_byte 1_u8
+          io.write_byte(v ? 1_u8 : 0_u8)
+        when Int64, Float64
+          f = v.is_a?(Int64) ? v.to_f64 : v
+          if f.finite? && f == f.trunc && f >= Int64::MIN.to_f64 && f < 9223372036854775808.0
+            io.write_byte 2_u8
+            io.write_bytes(f.to_i64, IO::ByteFormat::BigEndian)
+          else
+            # Normalize -0.0 to 0.0 so it groups with Int64 0 / 0.0.
+            f = 0.0 if f == 0.0
+            io.write_byte 3_u8
+            io.write_bytes(f.as(Float64), IO::ByteFormat::BigEndian)
+          end
+        when String
+          io.write_byte 4_u8
+          io.write_bytes(v.bytesize.to_u64, IO::ByteFormat::BigEndian)
+          io.write(v.to_slice)
+        when Bytes
+          io.write_byte 5_u8
+          io.write_bytes(v.size.to_u64, IO::ByteFormat::BigEndian)
+          io.write(v)
+        else
+          io.write_byte 6_u8
+          s = v.to_s
+          io.write_bytes(s.bytesize.to_u64, IO::ByteFormat::BigEndian)
+          io.write(s.to_slice)
+        end
+      end
+      io.to_s
+    end
+
     private def exec_group_by(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : QueryResult
       groups = Hash(String, Array(Row)).new
       rows.each do |row|
-        key = stmt.group_by.map { |e| eval_expr(e, row, schema, binder).inspect }.join("\x00")
+        key = canonical_key(stmt.group_by.map { |e| eval_expr(e, row, schema, binder) })
         (groups[key] ||= [] of Row) << row
       end
 
@@ -1918,17 +1961,7 @@ module TrashPandaDB::SQL
     private def dedup_rows(rows : Array(Row)) : Array(Row)
       seen = Set(String).new
       rows.select do |row|
-        fp = row.map { |v|
-          case v
-          when Nil     then "\x00"
-          when Bool    then v ? "\x01T" : "\x01F"
-          when Int64   then "\x02#{v}"
-          when Float64 then "\x03#{v}"
-          when String  then "\x04#{v.bytesize}:#{v}"
-          when Bytes   then "\x05#{v.hexstring}"
-          else "\x06#{v.inspect}"
-          end
-        }.join("\xFF")
+        fp = canonical_key(row)
         seen.add?(fp)  # returns nil (falsy) if already present
       end
     end
@@ -1975,7 +2008,7 @@ module TrashPandaDB::SQL
       # Build partition key string per row
       partition_groups = Hash(String, Array(Int32)).new
       rows.each_with_index do |row, i|
-        key = w.partition_by.map { |pb| eval_expr(pb, row, schema, binder).inspect }.join(",")
+        key = canonical_key(w.partition_by.map { |pb| eval_expr(pb, row, schema, binder) })
         (partition_groups[key] ||= [] of Int32) << i
       end
 

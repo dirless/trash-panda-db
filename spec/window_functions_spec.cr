@@ -14,6 +14,22 @@ private def setup_scores(db : DB::Database)
   end
 end
 
+class WindowFunctionsPartitionCanonicalKeyTest < TPDBTest
+  def test_partition_groups_integer_and_real_equal
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g BLOB, v INTEGER)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (1, 1, 10)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (2, 1.0, 20)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (3, 2, 5)"
+      rows = db.query_all(
+        "SELECT v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) AS rn FROM t ORDER BY v",
+        as: {Int32, Int64}
+      )
+      assert_equal [{5, 1_i64}, {10, 1_i64}, {20, 2_i64}], rows
+    end
+  end
+end
+
 class WindowFunctionsRowNumberTest < TPDBTest
   def test_assigns_sequential_numbers_globally
     with_mem_db do |db|

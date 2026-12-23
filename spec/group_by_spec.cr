@@ -136,6 +136,45 @@ class GroupByHavingGroupByWithWhereTest < TPDBTest
   end
 end
 
+class GroupByHavingCanonicalKeyTest < TPDBTest
+  def test_groups_integer_and_real_equal
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g BLOB, v INTEGER)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (1, 1, 10)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (2, 1.0, 20)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (3, 2, 5)"
+
+      count = db.scalar("SELECT COUNT(*) FROM (SELECT g, COUNT(*) FROM t GROUP BY g) AS sub").as(Int64)
+      assert_equal 2_i64, count
+      rows = db.query_all("SELECT COUNT(*) FROM t WHERE g = 1 GROUP BY g", as: Int64)
+      assert_equal [2_i64], rows
+    end
+  end
+
+  def test_text_one_distinct_from_integer_one
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g BLOB, v INTEGER)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (1, 1, 10)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (2, '1', 20)"
+
+      count = db.scalar("SELECT COUNT(*) FROM (SELECT g, COUNT(*) FROM t GROUP BY g) AS sub").as(Int64)
+      assert_equal 2_i64, count
+    end
+  end
+
+  def test_nulls_group_together
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g BLOB, v INTEGER)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (1, NULL, 10)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (2, NULL, 20)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (3, 'x', 5)"
+
+      rows = db.query_all("SELECT COUNT(*) FROM t GROUP BY g", as: Int64)
+      assert_equal [1_i64, 2_i64], rows.sort
+    end
+  end
+end
+
 class GroupByHavingGroupByOnJoinTest < TPDBTest
   def test_group_by_on_joined_rows
     with_mem_db do |db|
