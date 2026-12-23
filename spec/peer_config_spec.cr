@@ -28,6 +28,70 @@ class RaftNodeServerValidateExplicitPeersTest < TPDBTest
   end
 end
 
+class RaftNodeParsePeerSpecTest < TPDBTest
+  def test_missing_equals_raises_argument_error_naming_the_bad_spec
+    ["n2", "10.0.0.2:9001", ""].each do |bad|
+      ex = assert_raises(ArgumentError) do
+        TrashPandaDB::Replication::RaftNode.parse_peer_spec(bad)
+      end
+      assert_includes ex.message.to_s, bad unless bad.empty?
+      assert_includes ex.message.to_s, "id=host:port"
+    end
+  end
+
+  def test_empty_id_raises_argument_error
+    ex = assert_raises(ArgumentError) do
+      TrashPandaDB::Replication::RaftNode.parse_peer_spec("=10.0.0.2:9001")
+    end
+    assert_includes ex.message.to_s, "=10.0.0.2:9001"
+    assert_includes ex.message.to_s, "id=host:port"
+  end
+
+  def test_empty_addr_raises_argument_error
+    ex = assert_raises(ArgumentError) do
+      TrashPandaDB::Replication::RaftNode.parse_peer_spec("n2=")
+    end
+    assert_includes ex.message.to_s, "n2="
+    assert_includes ex.message.to_s, "id=host:port"
+  end
+
+  def test_addr_without_port_raises_argument_error
+    ex = assert_raises(ArgumentError) do
+      TrashPandaDB::Replication::RaftNode.parse_peer_spec("n2=10.0.0.2")
+    end
+    assert_includes ex.message.to_s, "n2=10.0.0.2"
+    assert_includes ex.message.to_s, "id=host:port"
+  end
+
+  def test_addr_with_empty_host_raises_argument_error
+    assert_raises_matching(ArgumentError, /n2=:9001/) do
+      TrashPandaDB::Replication::RaftNode.parse_peer_spec("n2=:9001")
+    end
+  end
+
+  def test_addr_with_empty_port_raises_argument_error
+    assert_raises_matching(ArgumentError, /n2=10\.0\.0\.2:/) do
+      TrashPandaDB::Replication::RaftNode.parse_peer_spec("n2=10.0.0.2:")
+    end
+  end
+
+  def test_valid_spec_parses
+    assert_equal({"n2", "10.0.0.2:9001"}, TrashPandaDB::Replication::RaftNode.parse_peer_spec("n2=10.0.0.2:9001"))
+  end
+
+  def test_raft_node_constructor_rejects_malformed_peer
+    assert_raises_matching(ArgumentError, /id=host:port/) do
+      TrashPandaDB::Replication::RaftNode.new("n1", "127.0.0.1:9001", ["n2"])
+    end
+  end
+
+  def test_validate_explicit_peers_rejects_malformed_peer
+    assert_raises_matching(ArgumentError, /id=host:port/) do
+      RaftNodeServer.validate_explicit_peers!("n1", ["n2"])
+    end
+  end
+end
+
 class RaftNodeServerBuildPeerConfigMinimumClusterSizeGuardTest < TPDBTest
   def test_accepts_exactly_the_minimum_number_of_ips
     ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]

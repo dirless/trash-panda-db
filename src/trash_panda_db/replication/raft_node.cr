@@ -65,6 +65,25 @@ module TrashPandaDB::Replication
   end
 
   class RaftNode
+    # Parse a `id=host:port` peer spec, raising ArgumentError naming the
+    # offending spec when the separator or either part is missing.
+    def self.parse_peer_spec(spec : String) : Tuple(String, String)
+      parts = spec.split("=", 2)
+      if parts.size != 2
+        raise ArgumentError.new("invalid peer spec '#{spec}': expected format id=host:port")
+      end
+      id = parts[0].strip
+      addr = parts[1].strip
+      if id.empty? || addr.empty?
+        raise ArgumentError.new("invalid peer spec '#{spec}': expected format id=host:port")
+      end
+      idx = addr.rindex(':')
+      if idx.nil? || idx == 0 || idx == addr.size - 1
+        raise ArgumentError.new("invalid peer spec '#{spec}': expected format id=host:port")
+      end
+      {id, addr}
+    end
+
     getter node_id : String
     getter role : Role
     getter current_term : Int64
@@ -1274,7 +1293,7 @@ module TrashPandaDB::Replication
     private def parse_peers(peers : Array(String)) : Hash(String, String)
       result = Hash(String, String).new
       peers.each do |spec|
-        id, addr = spec.split("=", 2)
+        id, addr = self.class.parse_peer_spec(spec)
         result[id] = addr
       end
       result

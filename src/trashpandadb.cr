@@ -48,7 +48,7 @@ module RaftNodeServer
   # Raises if any explicit --peer ID matches the node's own node_id.
   # Exposed for testing.
   def self.validate_explicit_peers!(node_id : String, peers : Array(String)) : Nil
-    self_peers = peers.select { |p| p.split("=", 2).first == node_id }
+    self_peers = peers.select { |p| TrashPandaDB::Replication::RaftNode.parse_peer_spec(p).first == node_id }
     unless self_peers.empty?
       raise ArgumentError.new(
         "--peer includes this node's own ID '#{node_id}': #{self_peers.join(", ")}. Remove it."
@@ -490,11 +490,8 @@ module RaftNodeServer
     raft_addr       = "0.0.0.0:#{env_int("RAFT_PORT", 9001)}"
     client_addr     = "0.0.0.0:#{env_int("CLIENT_PORT", 9002)}"
     peers           = env_list("RAFT_PEERS")
+    client_peer_specs = env_list("CLIENT_PEERS")
     client_peers    = Hash(String, String).new
-    env_list("CLIENT_PEERS").each do |spec|
-      id, addr = spec.split("=", 2)
-      client_peers[id] = addr if addr
-    end
     data_dir        = env_present("DATA_DIR")
     dns_peers_host  = env_present("DNS_PEERS")
     dns_raft_port   = env_int("DNS_RAFT_PORT", 9001)
@@ -511,10 +508,7 @@ module RaftNodeServer
       opts.on("--raft ADDR",           "Raft RPC listen address (default 0.0.0.0:9001)")     { |v| raft_addr  = v }
       opts.on("--client ADDR",         "Client API listen address (default 0.0.0.0:9002)")   { |v| client_addr = v }
       opts.on("--peer SPEC",           "Explicit Raft peer: ID=HOST:PORT (repeatable)")       { |v| peers << v }
-      opts.on("--client-peer SPEC",    "Explicit client peer: ID=HOST:PORT (repeatable)") do |v|
-        id, addr = v.split("=", 2)
-        client_peers[id] = addr
-      end
+      opts.on("--client-peer SPEC",    "Explicit client peer: ID=HOST:PORT (repeatable)") { |v| client_peer_specs << v }
       opts.on("--dns-peers HOSTNAME",  "DNS hostname whose A records are the peer IPs")      { |v| dns_peers_host  = v }
       opts.on("--dns-raft-port PORT",  "Raft port for DNS-discovered peers (default 9001)")  { |v| dns_raft_port   = v.to_i }
       opts.on("--dns-client-port PORT","Client port for DNS-discovered peers (default 9002)") { |v| dns_client_port = v.to_i }
@@ -540,6 +534,20 @@ module RaftNodeServer
 
     if node_id.empty?
       STDERR.puts "ERROR: --node-id is required (or use --dns-peers so it can be auto-detected)"
+      exit 1
+    end
+
+    # Validate explicit peer specs so malformed --peer/RAFT_PEERS and
+    # --client-peer/CLIENT_PEERS values fail with a named, actionable error
+    # instead of an IndexError from inside RaftNode.
+    begin
+      peers.each { |p| TrashPandaDB::Replication::RaftNode.parse_peer_spec(p) }
+      client_peer_specs.each do |spec|
+        id, addr = TrashPandaDB::Replication::RaftNode.parse_peer_spec(spec)
+        client_peers[id] = addr
+      end
+    rescue ex : ArgumentError
+      STDERR.puts "ERROR: #{ex.message}"
       exit 1
     end
 
