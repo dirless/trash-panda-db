@@ -660,13 +660,13 @@ module TrashPandaDB::Replication
         raw_frame = read_frame(sock, first_byte)
         first_byte = nil
         return unless raw_frame
-        wire = decrypt_frame_bytes(raw_frame)
+        wire = decrypt_frame_bytes(raw_frame, Cipher::DIRECTION_REQUEST)
         return unless wire
         msg = Replication.parse_message(wire)
         msg_type = msg.class.to_s
         reply_wire = dispatch_rpc(msg)
         return unless reply_wire
-        write_framed(sock, encrypt_frame_bytes(reply_wire))
+        write_framed(sock, encrypt_frame_bytes(reply_wire, Cipher::DIRECTION_REPLY))
       rescue ex
         log_connection_error(peer_addr, msg_type, ex)
         return
@@ -679,12 +679,12 @@ module TrashPandaDB::Replication
     private def handle_line_request(sock : TCPSocket, line : String, peer_addr : Socket::Address?)
       msg_type : String? = nil
       begin
-        decrypted = decrypt_wire(line.strip)
+        decrypted = decrypt_wire(line.strip, Cipher::DIRECTION_REQUEST)
         return unless decrypted
         msg = Replication.parse_message(decrypted)
         msg_type = msg.class.to_s
         reply_wire = dispatch_rpc(msg)
-        sock.puts(encrypt_wire(reply_wire)) if reply_wire
+        sock.puts(encrypt_wire(reply_wire, Cipher::DIRECTION_REPLY)) if reply_wire
       rescue ex
         log_connection_error(peer_addr, msg_type, ex)
       end
@@ -2130,12 +2130,12 @@ module TrashPandaDB::Replication
     # timeout or a mid-reply drop, either of which desyncs the stream, so
     # the caller must drop the connection rather than reuse it.
     private def framed_rpc(sock : TCPSocket, wire : String) : String?
-      payload = encrypt_frame_bytes(wire)
+      payload = encrypt_frame_bytes(wire, Cipher::DIRECTION_REQUEST)
       return nil if payload.size > MAX_FRAME_SIZE
       write_framed(sock, payload)
       raw = read_frame_from_socket(sock, nil)
       return nil unless raw
-      decrypt_frame_bytes(raw)
+      decrypt_frame_bytes(raw, Cipher::DIRECTION_REPLY)
     end
 
     private def write_framed(sock : TCPSocket, payload : Bytes)
@@ -2193,17 +2193,17 @@ module TrashPandaDB::Replication
 
     # Framed payloads are raw ciphertext when encrypted (no base64), raw
     # JSON otherwise. The legacy line protocol keeps its base64 form.
-    private def encrypt_frame_bytes(s : String) : Bytes
+    private def encrypt_frame_bytes(s : String, direction : UInt8) : Bytes
       if c = @cipher
-        c.encrypt(s.to_slice)
+        c.encrypt(s.to_slice, direction)
       else
         s.to_slice
       end
     end
 
-    private def decrypt_frame_bytes(data : Bytes) : String?
+    private def decrypt_frame_bytes(data : Bytes, direction : UInt8) : String?
       if c = @cipher
-        plain = c.decrypt(data)
+        plain = c.decrypt(data, direction)
         plain ? String.new(plain) : nil
       else
         String.new(data)
@@ -2217,27 +2217,27 @@ module TrashPandaDB::Replication
       sock = TCPSocket.new(host, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
       sock.read_timeout  = RPC_READ_TIMEOUT_MS.milliseconds
       sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
-      sock.puts(encrypt_wire(wire))
+      sock.puts(encrypt_wire(wire, Cipher::DIRECTION_REQUEST))
       raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE)
       return nil unless raw
-      decrypt_wire(raw.chomp)
+      decrypt_wire(raw.chomp, Cipher::DIRECTION_REPLY)
     rescue
       nil
     ensure
       sock.try &.close
     end
 
-    private def encrypt_wire(s : String) : String
+    private def encrypt_wire(s : String, direction : UInt8) : String
       if c = @cipher
-        Base64.strict_encode(c.encrypt(s.to_slice))
+        Base64.strict_encode(c.encrypt(s.to_slice, direction))
       else
         s
       end
     end
 
-    private def decrypt_wire(s : String) : String?
+    private def decrypt_wire(s : String, direction : UInt8) : String?
       if c = @cipher
-        plain = c.decrypt(Base64.decode(s))
+        plain = c.decrypt(Base64.decode(s), direction)
         plain ? String.new(plain) : nil
       else
         s
