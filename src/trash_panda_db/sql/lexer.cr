@@ -113,6 +113,19 @@ module TrashPandaDB::SQL
           while @pos < @sql.size && @sql[@pos] != '\n'
             @pos += 1
           end
+        elsif c == '/' && @pos + 1 < @sql.size && @sql[@pos + 1] == '*'
+          start = @pos
+          @pos += 2
+          closed = false
+          while @pos + 1 < @sql.size
+            if @sql[@pos] == '*' && @sql[@pos + 1] == '/'
+              @pos += 2
+              closed = true
+              break
+            end
+            @pos += 1
+          end
+          raise DB::Error.new("unterminated block comment at pos #{start} in: #{@sql}") unless closed
         else
           break
         end
@@ -188,37 +201,15 @@ module TrashPandaDB::SQL
     end
 
     private def scan_quoted_ident : Token
+      start_pos = @pos
       @pos += 1  # skip "
-      start = @pos
-      while @pos < @sql.size && @sql[@pos] != '"'
-        @pos += 1
-      end
-      value = @sql[start...@pos]
-      @pos += 1  # skip closing "
-      Token.new(TokenKind::QuotedIdent, value)
-    end
-
-    private def scan_hex_blob : Token
-      @pos += 2  # skip X'
-      start = @pos
-      while @pos < @sql.size && @sql[@pos] != '\''
-        @pos += 1
-      end
-      hex = @sql[start...@pos]
-      @pos += 1  # skip closing '
-      # Decode hex string to raw bytes string
-      bytes = hex.hexbytes
-      Token.new(TokenKind::HexBlob, String.new(bytes))
-    end
-
-    private def scan_string_lit : Token
-      @pos += 1  # skip '
       buf = String::Builder.new
-      while @pos < @sql.size
+      loop do
+        raise DB::Error.new("unterminated quoted identifier at pos #{start_pos} in: #{@sql}") if @pos >= @sql.size
         c = @sql[@pos]
-        if c == '\''
-          if @pos + 1 < @sql.size && @sql[@pos + 1] == '\''
-            buf << '\''
+        if c == '"'
+          if @pos + 1 < @sql.size && @sql[@pos + 1] == '"'
+            buf << '"'
             @pos += 2
           else
             @pos += 1
@@ -229,6 +220,52 @@ module TrashPandaDB::SQL
           @pos += 1
         end
       end
+      Token.new(TokenKind::QuotedIdent, buf.to_s)
+    end
+
+    private def scan_hex_blob : Token
+      start_pos = @pos
+      @pos += 2  # skip X'
+      start = @pos
+      while @pos < @sql.size && @sql[@pos] != '\''
+        @pos += 1
+      end
+      if @pos >= @sql.size
+        raise DB::Error.new("unterminated blob literal at pos #{start_pos} in: #{@sql}")
+      end
+      hex = @sql[start...@pos]
+      @pos += 1  # skip closing '
+      raise DB::Error.new("odd number of digits in blob literal at pos #{start_pos} in: #{@sql}") if hex.size.odd?
+      begin
+        bytes = hex.hexbytes
+      rescue ArgumentError
+        raise DB::Error.new("invalid hex digit in blob literal at pos #{start_pos} in: #{@sql}")
+      end
+      Token.new(TokenKind::HexBlob, String.new(bytes))
+    end
+
+    private def scan_string_lit : Token
+      start_pos = @pos
+      @pos += 1  # skip '
+      buf = String::Builder.new
+      closed = false
+      while @pos < @sql.size
+        c = @sql[@pos]
+        if c == '\''
+          if @pos + 1 < @sql.size && @sql[@pos + 1] == '\''
+            buf << '\''
+            @pos += 2
+          else
+            @pos += 1
+            closed = true
+            break
+          end
+        else
+          buf << c
+          @pos += 1
+        end
+      end
+      raise DB::Error.new("unterminated string literal at pos #{start_pos} in: #{@sql}") unless closed
       Token.new(TokenKind::StrLit, buf.to_s)
     end
 
