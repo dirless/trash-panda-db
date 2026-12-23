@@ -20,6 +20,7 @@ jobs:
         run: |
           curl -fsSL -o ameba.tar.gz \
             "https://github.com/crystal-ameba/ameba/releases/download/v${AMEBA_VERSION}/ameba-${AMEBA_VERSION}-linux-musl-x86_64.tar.gz"
+          echo "7ed747711e76579902c5a4165a78a41b1e5acf0681ffcc538197bab435b4318f  ameba.tar.gz" | sha256sum -c -
           tar xzf ameba.tar.gz
           chmod +x ameba
 

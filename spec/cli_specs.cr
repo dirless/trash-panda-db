@@ -126,6 +126,42 @@ class TrashPandaDbParseConfigTest < TPDBTest
     assert_equal "mine", cfg.node_id
   end
 
+  def test_dns_peers_passes_ipv6_wildcard_bind_host_to_resolver
+    seen_raft_host = nil.as(String?)
+    resolver = ->(host : String, raft_host : String, rp : Int32, cp : Int32, m : Int32) {
+      seen_raft_host = raft_host
+      {Array(String).new, Hash(String, String).new, "10.0.0.1".as(String?)}
+    }
+    cfg = run_with_clean_env(["--dns-peers", "db.example.com", "--raft", "[::]:9001"], {} of String => String, resolver)
+    assert_equal "::", seen_raft_host
+    assert_equal "10.0.0.1", cfg.node_id
+  end
+
+  def test_dns_peers_passes_plain_ipv6_bind_host_to_resolver
+    seen_raft_host = nil.as(String?)
+    resolver = ->(host : String, raft_host : String, rp : Int32, cp : Int32, m : Int32) {
+      seen_raft_host = raft_host
+      {Array(String).new, Hash(String, String).new, "2001:db8::1".as(String?)}
+    }
+    run_with_clean_env(["--dns-peers", "db.example.com", "--raft", "[2001:db8::1]:9001"], {} of String => String, resolver)
+    assert_equal "2001:db8::1", seen_raft_host
+  end
+
+  def test_invalid_numeric_flags_raise_clean_option_errors
+    ["--dns-raft-port", "--dns-client-port", "--dns-minimum-cluster-size"].each do |flag|
+      ex = assert_raises(OptionParser::InvalidOption) do
+        run_with_clean_env([flag, "abc"], {} of String => String)
+      end
+      assert_includes ex.message.to_s, flag
+    end
+    assert_raises(OptionParser::InvalidOption) do
+      run_with_clean_env(["--dns-raft-port", "70000"], {} of String => String)
+    end
+    assert_raises(OptionParser::InvalidOption) do
+      run_with_clean_env(["--dns-minimum-cluster-size", "0"], {} of String => String)
+    end
+  end
+
   def test_unknown_flag_raises_invalid_option
     assert_raises(OptionParser::InvalidOption) do
       run_with_clean_env(["--bogus-flag"], {"NODE_ID" => "n1"})
@@ -318,13 +354,50 @@ class RaftNodeServerReadBoundedLineTest < TPDBTest
     assert_equal "x" * 16, RaftNodeServer.read_bounded_line(io_with(("x" * 16) + "\n"), 16)
   end
 
-  def test_line_over_limit_with_newline_returns_nil_so_caller_drops_connection
-    assert_nil RaftNodeServer.read_bounded_line(io_with(("x" * 17) + "\n"), 16)
+  def test_line_over_limit_with_newline_raises_line_too_long
+    assert_raises_matching(RaftNodeServer::LineTooLong, /16 byte limit/) do
+      RaftNodeServer.read_bounded_line(io_with(("x" * 17) + "\n"), 16)
+    end
   end
 
   def test_line_over_limit_without_newline_raises_line_too_long
     assert_raises_matching(RaftNodeServer::LineTooLong, /16 byte limit/) do
       RaftNodeServer.read_bounded_line(io_with("x" * 17), 16)
+    end
+  end
+
+  def test_exact_limit_crlf_line_is_accepted
+    assert_equal "x" * 16, RaftNodeServer.read_bounded_line(io_with(("x" * 16) + "\r\n"), 16)
+  end
+
+  def test_limit_counts_bytes_not_characters
+    assert_equal "é" * 8, RaftNodeServer.read_bounded_line(io_with(("é" * 8) + "\n"), 16)
+    assert_raises_matching(RaftNodeServer::LineTooLong, /16 byte limit/) do
+      RaftNodeServer.read_bounded_line(io_with(("é" * 9) + "\n"), 16)
+    end
+  end
+
+  def test_deadline_bounds_a_slow_trickling_reader
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.port
+    writer = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    reader = server.accept.not_nil!
+    begin
+      spawn do
+        10.times do
+          writer.write_byte('x'.ord.to_u8)
+          writer.flush
+          sleep 40.milliseconds
+        end
+      rescue
+      end
+      assert_raises(IO::TimeoutError) do
+        RaftNodeServer.read_bounded_line(reader, 1024, Time.instant + 120.milliseconds)
+      end
+    ensure
+      writer.close rescue nil
+      reader.close rescue nil
+      server.close rescue nil
     end
   end
 
@@ -338,6 +411,28 @@ class RaftNodeServerReadBoundedLineTest < TPDBTest
 
   def test_empty_line_returns_empty_string
     assert_equal "", RaftNodeServer.read_bounded_line(io_with("\n"), 1024)
+  end
+end
+
+class RaftNodeServerForwardingAndReplyBoundTest < TPDBTest
+  def test_next_forward_wire_increments_hops_and_enforces_limit
+    wire = %({"action":"propose","sql":"SELECT 1"})
+    RaftNodeServer::MAX_FORWARD_HOPS.times do |i|
+      nxt = RaftNodeServer.next_forward_wire(wire)
+      refute_nil nxt
+      assert_equal (i + 1).to_i64, JSON.parse(nxt.not_nil!)["_forward_hops"].as_i64
+      wire = nxt.not_nil!
+    end
+    assert_nil RaftNodeServer.next_forward_wire(wire)
+  end
+
+  def test_bounded_reply_caps_oversized_responses
+    ok = %({"ok":true,"rows":[]})
+    assert_equal ok, RaftNodeServer.bounded_reply(ok)
+    huge = "x" * (RaftNodeServer::MAX_CLIENT_REPLY_SIZE + 1)
+    capped = JSON.parse(RaftNodeServer.bounded_reply(huge))
+    assert_equal false, capped["ok"].as_bool
+    assert_match /exceeds/, capped["error"].as_s
   end
 end
 

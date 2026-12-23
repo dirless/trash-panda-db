@@ -1,13 +1,14 @@
 require "db"
 
 module TrashPandaDB
-  VERSION = "0.1.0"
+  VERSION = "0.8.12"
 
   alias Any = DB::Any | Int16 | Int8 | UInt32 | UInt16 | UInt8
 
   DATE_FORMAT_SUBSECOND = "%F %H:%M:%S.%L"
   DATE_FORMAT_SUBSECOND_Z = "%F %H:%M:%S.%L %z"
   DATE_FORMAT_SECOND    = "%F %H:%M:%S"
+  DATE_FORMAT_SECOND_Z  = "%F %H:%M:%S %z"
 
   TIME_ZONE = Time::Location::UTC
 end

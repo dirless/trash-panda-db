@@ -74,3 +74,80 @@ class TrashPandaDBResultSetTest < TPDBTest
   end
 end
 
+
+class TrashPandaDBResultSetBoolAndTimeTest < TPDBTest
+  def test_read_bool_accepts_sql_bool_and_integer_values
+    with_mem_db do |db|
+      db.exec "CREATE TABLE flags (id INTEGER PRIMARY KEY, v INTEGER)"
+      db.exec "INSERT INTO flags VALUES (1, 1)"
+      db.exec "INSERT INTO flags VALUES (2, 0)"
+      db.exec "INSERT INTO flags VALUES (3, NULL)"
+      vals = [] of Bool
+      db.query("SELECT v FROM flags WHERE id <= 2 ORDER BY id") do |rs|
+        rs.each { vals << rs.read(Bool) }
+      end
+      assert_equal [true, false], vals
+
+      db.query("SELECT 1 IN (1)") do |rs|
+        assert rs.move_next
+        assert_equal true, rs.read(Bool)
+      end
+      db.query("SELECT 1 IN (2)") do |rs|
+        assert rs.move_next
+        assert_equal false, rs.read(Bool)
+      end
+
+      db.query("SELECT v FROM flags WHERE id = 3") do |rs|
+        assert rs.move_next
+        assert_nil rs.read(Bool?)
+      end
+    end
+  end
+
+  def test_read_bool_raises_on_incompatible_type
+    with_mem_db do |db|
+      db.exec "CREATE TABLE txt (v TEXT)"
+      db.exec "INSERT INTO txt VALUES ('nope')"
+      db.query("SELECT v FROM txt") do |rs|
+        assert rs.move_next
+        assert_raises(DB::ColumnTypeMismatchError) { rs.read(Bool) }
+      end
+    end
+  end
+
+  def test_parse_time_accepts_rfc3339_with_subseconds_and_numeric_offset
+    with_mem_db do |db|
+      db.query("SELECT '2024-01-02T03:04:05.123+02:00'") do |rs|
+        assert rs.move_next
+        t = rs.read(Time)
+        assert_equal 2024, t.year
+        assert_equal 7200, t.offset
+      end
+    end
+  end
+
+  def test_parse_time_accepts_space_separated_second_offset
+    with_mem_db do |db|
+      ["2024-01-02 03:04:05 +02:00", "2024-01-02 03:04:05+02:00",
+       "2024-01-02 03:04:05.123+02:00", "2024-01-02 03:04:05 -05:00"].each do |text|
+        db.query("SELECT ?", text) do |rs|
+          assert rs.move_next
+          t = rs.read(Time)
+          assert_equal 2024, t.year
+        end
+      end
+    end
+  end
+
+  def test_read_out_of_bounds_row_returns_nil_instead_of_raising
+    with_mem_db do |db|
+      db.query("SELECT 1") do |rs|
+        assert_nil rs.read
+        assert rs.move_next
+        assert_equal 1_i64, rs.read(Int64)
+        refute rs.move_next
+        assert_nil rs.read
+      end
+    end
+  end
+end

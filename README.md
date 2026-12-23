@@ -154,9 +154,10 @@ generate and wire up a key automatically via its own `--encrypt` / `--key` flags
 ### Client API Authentication
 
 The client port is where the real authority lives: `propose` runs arbitrary SQL and
-`join` changes cluster membership. By default it is open to anyone who can reach it.
-To require a shared token, set `TPDB_CLIENT_TOKEN` on the server (any non-empty
-string; `openssl rand -hex 32` is a good source):
+`join` changes cluster membership. An unauthenticated client listener may only bind a
+loopback address; exposing the client API on any other address (including the default
+`0.0.0.0:9002`) requires `TPDB_CLIENT_TOKEN` (any non-empty string;
+`openssl rand -hex 32` is a good source):
 
 ```bash
 export TPDB_CLIENT_TOKEN=$(openssl rand -hex 32)
@@ -173,7 +174,7 @@ A missing or wrong token is answered with `{"ok":false,"error":"unauthorized"}` 
 connection is closed. Nothing is exempt — `status` and `metrics` expose cluster
 topology, so they are gated too. Every node in the cluster needs the same value: a
 follower forwards the request line verbatim to the leader, which re-checks the token.
-When `TPDB_CLIENT_TOKEN` is unset (or empty) the client port behaves as it always did.
+A loopback-only client address may run without a token for local development.
 
 Set the same variable on joining nodes: they include it in their `--join` request, and
 a node that presents no token cannot join a token-protected cluster.
@@ -182,8 +183,9 @@ The token travels in cleartext on the client connection, so treat the client por
 trusted-network-only (or terminate TLS in front of it); it stops unauthenticated
 callers, it does not stop a passive eavesdropper.
 
-The crystal-db `trashpandaraft://` driver does not send a token yet, so it can only
-talk to nodes started without `TPDB_CLIENT_TOKEN`.
+The crystal-db `trashpandaraft://` driver sends `TPDB_CLIENT_TOKEN` from the
+environment, or a per-connection `token` query parameter
+(`trashpandaraft://host:port?token=...`).
 
 Join requests are validated independently of the token: `node_id` must be a plain
 identifier (letters, digits, `.`, `_`, `-`, `:`, `@`) and `raft_addr` / `client_addr`

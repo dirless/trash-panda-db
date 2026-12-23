@@ -17,7 +17,8 @@ class SystemdUnitHardeningTest < TPDBTest
     assert_includes unit, "ProtectHome=true"
     assert_includes unit, "PrivateTmp=true"
     assert_includes unit, "NoNewPrivileges=true"
-    assert_includes unit, "ReadWritePaths=/var/lib/trashpandadb"
+    assert_includes unit, "StateDirectory=trashpandadb"
+    assert_includes unit, "ReadWritePaths=%S/trashpandadb"
     assert_includes unit, "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"
     assert_includes unit, "LimitNOFILE=65536"
   end
@@ -34,7 +35,8 @@ class SystemdUnitHardeningTest < TPDBTest
   end
 
   def test_env_file_still_used
-    assert_includes unit, "EnvironmentFile=-/etc/trashpandadb/env"
+    assert_includes unit, "EnvironmentFile=/etc/trashpandadb/env"
+    refute_includes unit, "EnvironmentFile=-/etc/trashpandadb/env"
   end
 
   def test_data_dir_has_default_so_missing_env_file_is_safe

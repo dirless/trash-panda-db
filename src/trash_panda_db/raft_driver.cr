@@ -1,6 +1,7 @@
 require "uri"
 require "json"
 require "socket"
+require "http/params"
 
 # crystal-db driver that connects to a running trashpandadb Raft node via TCP.
 #
@@ -65,11 +66,13 @@ class TrashPandaDB::RaftDriver < DB::Driver
       host = @uri.host || "localhost"
       port = @uri.port || 9002
 
+      token = HTTP::Params.parse(@uri.query || "")["token"]?
+      token = ENV["TPDB_CLIENT_TOKEN"]? if token.nil? || token.empty?
       payload = JSON.build do |j|
         j.object do
           j.field "action", action
           j.field "sql", sql
-          if tok = ENV["TPDB_CLIENT_TOKEN"]?
+          if tok = token
             j.field "token", tok unless tok.empty?
           end
           unless args.empty?
@@ -89,9 +92,11 @@ class TrashPandaDB::RaftDriver < DB::Driver
       sock.read_timeout = 45.seconds
       sock.write_timeout = 5.seconds
       sock.puts(payload)
-      raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE) || %({"ok":false,"error":"no response from Raft node"})
+      raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE, Time.instant + 45.seconds) || %({"ok":false,"error":"no response from Raft node"})
       sock.close
-      JSON.parse(raw)
+      parsed = JSON.parse(raw)
+      return parsed if parsed.as_h?
+      JSON.parse(%({"ok":false,"error":"invalid response from Raft node"}))
     rescue ex
       JSON.parse(%({"ok":false,"error":#{ex.message.to_json}}))
     ensure
@@ -100,19 +105,36 @@ class TrashPandaDB::RaftDriver < DB::Driver
 
     private def _propose(sql : String, args : Array(TrashPandaDB::SQL::Value)) : Nil
       resp = send_request("propose", sql, args)
-      raise ::DB::Error.new(resp["error"]?.try(&.as_s) || "Raft propose failed") unless resp["ok"]?.try(&.as_bool)
+      raise ::DB::Error.new(resp["error"]?.try(&.as_s?) || "Raft propose failed") unless resp["ok"]?.try(&.as_bool?) == true
     end
 
-    private def read_bounded_line(io : IO, limit : Int32) : String?
-      raw = io.gets(limit + 2, chomp: false)
-      return nil if raw.nil?
-      if raw.ends_with?("\n")
-        content = raw[0...-1]
-        raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
-        return content.chomp('\r')
+    private def read_bounded_line(io : IO, limit : Int32, deadline : Time::Instant? = nil) : String?
+      buffer = IO::Memory.new
+      saw_any = false
+      loop do
+        if deadline
+          remaining = deadline - Time.instant
+          raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
+          io.read_timeout = remaining if io.is_a?(TCPSocket)
+        end
+        byte = io.read_byte
+        if byte.nil?
+          return nil unless saw_any
+          raise "reply line exceeds #{limit} byte limit" if buffer.size > limit
+          return String.new(buffer.to_slice)
+        end
+        saw_any = true
+        break if byte == '\n'.ord
+        buffer.write_byte(byte)
+        raise "reply line exceeds #{limit} byte limit" if buffer.size > limit + 1
+        if buffer.size == limit + 1 && byte != '\r'.ord
+          raise "reply line exceeds #{limit} byte limit"
+        end
       end
-      raise "reply line exceeds #{limit} byte limit" if raw.bytesize > limit
-      raw
+      content = String.new(buffer.to_slice)
+      content = content.byte_slice(0, content.bytesize - 1) if content.ends_with?('\r')
+      raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
+      content
     end
 
     private def encode_value(j : JSON::Builder, v : TrashPandaDB::SQL::Value) : Nil
@@ -137,13 +159,21 @@ class TrashPandaDB::RaftDriver < DB::Driver
       sql_args = coerce_args(args)
       action = select_action(@command)
       resp = conn.send_request(action, @command, sql_args)
-      unless resp["ok"]?.try(&.as_bool)
-        raise ::DB::Error.new(resp["error"]?.try(&.as_s) || "Raft #{action} failed")
+      unless resp["ok"]?.try(&.as_bool?) == true
+        raise ::DB::Error.new(resp["error"]?.try(&.as_s?) || "Raft #{action} failed")
       end
-      col_names = resp["cols"]?.try(&.as_a.map(&.as_s)) || [] of String
-      rows = resp["rows"]?.try(&.as_a.map { |row|
-        row.as_a.map { |v| json_to_value(v) }
-      }) || [] of Array(TrashPandaDB::SQL::Value)
+      col_names = if cols = resp["cols"]?.try(&.as_a?)
+                    cols.compact_map(&.as_s?)
+                  else
+                    [] of String
+                  end
+      rows = if raw_rows = resp["rows"]?.try(&.as_a?)
+               raw_rows.compact_map(&.as_a?).map do |row|
+                 row.map { |v| json_to_value(v) }
+               end
+             else
+               [] of Array(TrashPandaDB::SQL::Value)
+             end
       TrashPandaDB::ResultSet.new(self, rows, col_names)
     end
 
@@ -151,11 +181,11 @@ class TrashPandaDB::RaftDriver < DB::Driver
       conn = @connection.as(Connection)
       sql_args = coerce_args(args)
       resp = conn.send_request("propose", @command, sql_args)
-      unless resp["ok"]?.try(&.as_bool)
-        raise ::DB::Error.new(resp["error"]?.try(&.as_s) || "Raft propose failed")
+      unless resp["ok"]?.try(&.as_bool?) == true
+        raise ::DB::Error.new(resp["error"]?.try(&.as_s?) || "Raft propose failed")
       end
-      rows_affected = resp["rows_affected"]?.try(&.as_i64) || 0_i64
-      last_id = resp["last_id"]?.try(&.as_i64) || 0_i64
+      rows_affected = resp["rows_affected"]?.try(&.as_i64?) || 0_i64
+      last_id = resp["last_id"]?.try(&.as_i64?) || 0_i64
       ::DB::ExecResult.new(rows_affected, last_id)
     end
 
@@ -188,8 +218,13 @@ class TrashPandaDB::RaftDriver < DB::Driver
     private def json_to_value(v : JSON::Any) : TrashPandaDB::SQL::Value
       if obj = v.as_h?
         if obj["type"]?.try(&.as_s?) == "blob"
-          hex = obj["hex"]?.try(&.as_s?) || ""
-          return hex.hexbytes rescue nil.as(TrashPandaDB::SQL::Value)
+          hex = obj["hex"]?.try(&.as_s?)
+          raise ::DB::Error.new("invalid blob in reply") if hex.nil?
+          begin
+            return hex.hexbytes
+          rescue
+            raise ::DB::Error.new("invalid blob hex in reply")
+          end
         end
       end
       case v.raw
@@ -224,7 +259,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
       when Float32 then v.to_f64
       when String  then v
       when Bytes   then v
-      when Time    then v.to_rfc3339
+      when Time    then v.to_s(TrashPandaDB::DATE_FORMAT_SUBSECOND_Z)
       else              raise ::DB::Error.new("TrashPandaDB: unsupported parameter type #{v.class}")
       end
     end

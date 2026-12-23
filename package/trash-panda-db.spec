@@ -9,6 +9,9 @@ URL:            https://github.com/dirless/trash-panda-db
 
 BuildRequires:  systemd-rpm-macros
 Requires(pre):  shadow-utils
+Requires(post): systemd
+Requires(preun): systemd
+Requires(postun): systemd
 %global debug_package %{nil}
 
 %description
@@ -52,7 +55,7 @@ install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/tra
 %{_bindir}/trashpandadb
 %{_unitdir}/trashpandadb.service
 %attr(0750, root, trashpandadb) %dir %{_sysconfdir}/trashpandadb
-%config(noreplace) %{_sysconfdir}/trashpandadb/env
+%attr(0640, root, trashpandadb) %config(noreplace) %{_sysconfdir}/trashpandadb/env
 %attr(0750, trashpandadb, trashpandadb) %dir %{_sharedstatedir}/trashpandadb
 
 %changelog

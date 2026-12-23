@@ -41,8 +41,9 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   # current schema if columns were added via ALTER TABLE ADD COLUMN after the
   # row was stored. Missing columns are returned as nil (NULL).
   def read : DB::Any
+    return nil if @row_idx < 0 || @row_idx >= @rows.size
     row = @rows[@row_idx]
-    val = row[@col_idx]?
+    val = (@col_idx >= 0 && @col_idx < row.size) ? row[@col_idx] : nil
     @col_idx += 1
     case val
     when Nil     then nil
@@ -250,23 +251,63 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   end
 
   private def parse_time(text : String) : Time
-    if text.ends_with?("Z") || (text.size > 19 && text[19] == '-' ) || (text.size > 19 && text[19] == '+')
-      Time::Format::RFC_3339.parse(text)
-    elsif text.includes?("+") || text.includes?(" -")
-      Time.parse(text, TrashPandaDB::DATE_FORMAT_SUBSECOND_Z, TrashPandaDB::TIME_ZONE)
-    elsif text.includes?(".")
-      Time.parse(text, TrashPandaDB::DATE_FORMAT_SUBSECOND, location: TrashPandaDB::TIME_ZONE)
-    else
-      Time.parse(text, TrashPandaDB::DATE_FORMAT_SECOND, location: TrashPandaDB::TIME_ZONE)
+    if text.ends_with?("Z") || (text.size > 10 && (text[10] == 'T' || text[10] == 't'))
+      return Time::Format::RFC_3339.parse(text)
     end
+    [
+      TrashPandaDB::DATE_FORMAT_SUBSECOND_Z,
+      TrashPandaDB::DATE_FORMAT_SECOND_Z,
+      TrashPandaDB::DATE_FORMAT_SUBSECOND,
+      TrashPandaDB::DATE_FORMAT_SECOND,
+    ].each do |fmt|
+      if parsed = parse_time_or_nil(text, fmt)
+        return parsed
+      end
+    end
+    raise ArgumentError.new("invalid time: #{text.inspect}")
+  end
+
+  private def parse_time_or_nil(text : String, fmt : String) : Time?
+    Time.parse(text, fmt, TrashPandaDB::TIME_ZONE)
+  rescue Time::Format::Error | ArgumentError
+    nil
   end
 
   def read(t : Bool.class) : Bool
-    read(Int64) != 0
+    col_idx = @col_idx
+    val = read
+    case val
+    when Bool    then val
+    when Int64   then val != 0
+    when Float64 then val.to_i64 != 0
+    else
+      raise DB::ColumnTypeMismatchError.new(
+        context: "#{self.class}#read",
+        column_index: col_idx,
+        column_name: column_name(col_idx),
+        column_type: val.class.to_s,
+        expected_type: "Bool"
+      )
+    end
   end
 
   def read(t : Bool?.class) : Bool?
-    read(Int64?).try &.!=(0)
+    col_idx = @col_idx
+    val = read
+    case val
+    when Bool    then val
+    when Int64   then val != 0
+    when Float64 then val.to_i64 != 0
+    when Nil     then nil
+    else
+      raise DB::ColumnTypeMismatchError.new(
+        context: "#{self.class}#read",
+        column_index: col_idx,
+        column_name: column_name(col_idx),
+        column_type: val.class.to_s,
+        expected_type: "Bool?"
+      )
+    end
   end
 
   protected def do_close

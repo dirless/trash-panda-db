@@ -40,8 +40,10 @@ if File.exists?(log_path)
     puts "  [#{i}] idx=#{p["index"]} term=#{p["term"]} type=#{p["type"]?} sql=#{p["sql"]?.to_s[0,80]}"
   end
   puts "  ..."
-  lines.last(2).each_with_index do |e, i|
-    idx = lines.size - 2 + i
+  tail = lines.last(2)
+  tail_start = lines.size - tail.size
+  tail.each_with_index do |e, i|
+    idx = tail_start + i
     p = JSON.parse(e)
     puts "  [#{idx}] idx=#{p["index"]} term=#{p["term"]} type=#{p["type"]?} sql=#{p["sql"]?.to_s[0,80]}"
   end
@@ -57,30 +59,30 @@ begin
   tmp_path = File.join(tmp_dir, "raft_snapshot.db")
   begin
     Dir.mkdir_p(tmp_dir)
-    if File.exists?(snap_path)
-      File.copy(snap_path, tmp_path)
-      File.copy("#{snap_path}-wal", "#{tmp_path}-wal") if File.exists?("#{snap_path}-wal")
-    end
+    raise "snapshot file not found: #{snap_path}" unless File.exists?(snap_path)
+    File.copy(snap_path, tmp_path)
+    File.copy("#{snap_path}-wal", "#{tmp_path}-wal") if File.exists?("#{snap_path}-wal")
     pager = TrashPandaDB::Storage::Pager.new(tmp_path)
-    db = TrashPandaDB::SQL::Database.new(pager)
-    r = db.execute("SELECT name FROM __tpdb_catalog WHERE type = 'table'", [] of TrashPandaDB::SQL::Value)
-    case r
-    when TrashPandaDB::SQL::QueryResult
-      puts "  Tables: #{r.rows.map { |row| row[0] }.join(", ")}"
-    else
-      puts "  Unexpected result type: #{r.class}"
-    end
-
     begin
-      c = db.execute("SELECT COUNT(*) FROM hammer", [] of TrashPandaDB::SQL::Value)
-      case c
-      when TrashPandaDB::SQL::QueryResult
-        puts "  hammer rows: #{c.rows[0][0]}"
-      else
-        puts "  hammer: no rows returned"
+      db = TrashPandaDB::SQL::Database.new(pager)
+      table_names = db.tables.keys.sort!
+      puts "  Tables: #{table_names.empty? ? "(none)" : table_names.join(", ")}"
+      table_names.each do |tbl|
+        quoted = "\"#{tbl.gsub("\"", "\"\"")}\""
+        begin
+          c = db.execute("SELECT COUNT(*) FROM #{quoted}", [] of TrashPandaDB::SQL::Value)
+          case c
+          when TrashPandaDB::SQL::QueryResult
+            puts "  #{tbl} rows: #{c.rows[0][0]}"
+          else
+            puts "  #{tbl}: no rows returned"
+          end
+        rescue ex
+          puts "  #{tbl}: error - #{ex.message}"
+        end
       end
-    rescue ex
-      puts "  hammer: MISSING - #{ex.message}"
+    ensure
+      pager.close rescue nil
     end
   ensure
     Dir.glob(File.join(tmp_dir, "*")).each { |f| File.delete(f) rescue nil }

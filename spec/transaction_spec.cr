@@ -392,3 +392,81 @@ class TransactionStrayRollbackTest < TPDBTest
     end
   end
 end
+
+class TransactionsConnectionDepthTest < TPDBTest
+  def test_commit_resets_depth_after_nested_savepoints
+    with_cnn do |conn|
+      conn.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      conn.transaction do |tx|
+        tx.connection.exec "INSERT INTO t (v) VALUES ('a')"
+        nested = tx.begin_transaction
+        nested.connection.exec "INSERT INTO t (v) VALUES ('b')"
+        nested.commit
+      end
+      c = conn.as(TrashPandaDB::Connection)
+      refute c.in_transaction?
+      assert_equal 2_i64, conn.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+
+  def test_rollback_to_savepoint_keeps_named_savepoint_active
+    with_cnn do |conn|
+      c = conn.as(TrashPandaDB::Connection)
+      conn.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      conn.exec "INSERT INTO t (v) VALUES ('a')"
+      c.perform_create_savepoint("sp1")
+      conn.exec "INSERT INTO t (v) VALUES ('b')"
+      c.perform_rollback_savepoint("sp1")
+      assert c.in_transaction?
+      assert_equal 1_i64, conn.scalar("SELECT COUNT(*) FROM t")
+      c.perform_release_savepoint("sp1")
+      refute c.in_transaction?
+    end
+  end
+
+  def test_release_outer_savepoint_clears_nested_depth
+    with_cnn do |conn|
+      c = conn.as(TrashPandaDB::Connection)
+      conn.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      c.perform_create_savepoint("sp1")
+      c.perform_create_savepoint("sp2")
+      assert c.in_transaction?
+      c.perform_release_savepoint("sp1")
+      refute c.in_transaction?
+    end
+  end
+end
+
+class TransactionsCloseRollsBackTest < TPDBTest
+  def test_closing_a_connection_mid_transaction_rolls_it_back
+    with_db "#{DB_FILENAME}?max_pool_size=2" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      conn = db.checkout
+      c = conn.as(TrashPandaDB::Connection)
+      c.perform_begin_transaction
+      conn.exec "INSERT INTO t (v) VALUES ('uncommitted')"
+      assert c.in_transaction?
+      conn.close
+      refute c.in_transaction?
+      # The shared SQL::Database is no longer locked to the closed connection.
+      db.exec "INSERT INTO t (v) VALUES ('committed')"
+      rows = db.query_all "SELECT v FROM t ORDER BY id", as: String
+      assert_equal ["committed"], rows
+    end
+  end
+end
+
+class TransactionsCloseRawBeginTest < TPDBTest
+  def test_closing_a_connection_after_raw_begin_rolls_it_back
+    with_db "#{DB_FILENAME}?max_pool_size=2" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      conn = db.checkout
+      conn.exec "BEGIN"
+      conn.exec "INSERT INTO t (v) VALUES ('uncommitted')"
+      conn.close
+      db.exec "INSERT INTO t (v) VALUES ('committed')"
+      rows = db.query_all "SELECT v FROM t ORDER BY id", as: String
+      assert_equal ["committed"], rows
+    end
+  end
+end

@@ -90,3 +90,24 @@ class DbPoolTransactionIsolationTest < TPDBTest
   end
 end
 
+
+class DbPoolPagerReopenTest < TPDBTest
+  def test_sequential_queries_work_when_idle_pool_size_is_zero
+    with_db "#{DB_FILENAME}?max_idle_pool_size=0" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t VALUES (1, 'one')"
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+      db.exec "INSERT INTO t VALUES (2, 'two')"
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal "one", db.scalar("SELECT v FROM t WHERE id = 1")
+    end
+  end
+
+  def test_in_memory_data_survives_when_idle_connection_is_closed
+    DB.open "trashpanda::memory:?max_idle_pool_size=0" do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t VALUES (1, 'kept')"
+      assert_equal "kept", db.scalar("SELECT v FROM t WHERE id = 1")
+    end
+  end
+end
