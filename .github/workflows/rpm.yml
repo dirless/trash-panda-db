@@ -4,9 +4,34 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
 
 jobs:
+  test:
+    name: Test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+          - runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Crystal
+        run: curl -fsSL https://crystal-lang.org/install.sh | sudo bash
+
+      - name: Install shards
+        run: shards install
+
+      - name: Run test suite
+        run: |
+          crystal run spec/minitest_entry.cr --no-color
+          crystal run spec/db_spec.cr --no-color
+
   binary:
+    needs: test
     name: Binary (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -36,6 +61,7 @@ jobs:
 
   rpm:
     name: RPM (${{ matrix.arch }})
+    needs: test
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
