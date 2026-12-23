@@ -93,7 +93,7 @@ module TrashPandaDB::Storage
         end
         write_frame(f, 0_u32, WAL_FRAME_COMMIT, sentinel)
         f.flush
-        LibC.fdatasync(f.fd)
+        Durability.fdatasync(f)
       end
       # Promote ALL dirty pages to committed. Savepoints end with the
       # transaction: keeping them would resurrect pre-commit pages into a

@@ -1,7 +1,3 @@
-lib LibC
-  fun fdatasync(fd : Int32) : Int32
-end
-
 module TrashPandaDB::Storage
   PAGE_SIZE    = 4096_u32
   # Upper bound on Pager's clean-page cache (file-backed mode): 1024 pages x

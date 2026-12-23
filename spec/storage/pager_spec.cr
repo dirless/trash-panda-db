@@ -502,6 +502,17 @@ class TrashPandaDBStoragePagerDurabilityTest < TPDBTest
       TrashPandaDB::Storage::Durability.fsync_dir("#{STORAGE_TEST_FILE}_no_such_dir/db.tpdb")
     end
   end
+
+  def test_fdatasync_helper_syncs_open_file_without_error
+    with_tmp_path do |path|
+      File.open(path, "w+") do |f|
+        f.write("durable-bytes".to_slice)
+        f.flush
+        TrashPandaDB::Storage::Durability.fdatasync(f)
+      end
+      assert_equal "durable-bytes", File.read(path)
+    end
+  end
 end
 
 # Auto-checkpoint threshold: small commits must not merge into the main file
