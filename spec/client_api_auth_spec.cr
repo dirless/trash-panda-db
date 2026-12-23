@@ -50,10 +50,14 @@ end
 
 # Runs a RaftNode plus a client-port accept loop wired to RaftNodeServer.handle_client.
 # `token` is installed as TPDB_CLIENT_TOKEN for the duration of the block (nil = unset).
+# `write_timeout` is forwarded to handle_client; `done`, when given, receives one
+# nil per finished handler fiber so specs can assert a handler exited.
 private def with_client_api(peers : Array(String) = [] of String,
                             client_peers : Hash(String, String) = Hash(String, String).new,
                             token : String? = nil,
-                            & : TrashPandaDB::Replication::RaftNode, Int32 ->)
+                            write_timeout : Time::Span = RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT,
+                            done : Channel(Nil)? = nil,
+                            & : TrashPandaDB::Replication::RaftNode, Int32, TrashPandaDB::SQL::Database ->)
   previous = ENV["TPDB_CLIENT_TOKEN"]?
   if token
     ENV["TPDB_CLIENT_TOKEN"] = token
@@ -78,11 +82,14 @@ private def with_client_api(peers : Array(String) = [] of String,
     spawn do
       loop do
         sock = client_server.accept? || break
-        spawn RaftNodeServer.handle_client(sock, node, db)
+        spawn do
+          RaftNodeServer.handle_client(sock, node, db, write_timeout: write_timeout)
+          done.try &.send(nil)
+        end
       end
     end
     node.start
-    yield node, client_server.local_address.port
+    yield node, client_server.local_address.port, db
   ensure
     client_server.close rescue nil
     node.stop rescue nil
@@ -164,6 +171,86 @@ class ClientApiAuthTest < TPDBTest
       assert wait_for_client_api_leader(node)
       reply = client_api_request(port, "status")
       assert_equal true, reply["ok"].as_bool
+    end
+  end
+end
+
+class ClientApiReplyWriteTimeoutTest < TPDBTest
+  def setup
+    ENV.delete("TPDB_CLIENT_TOKEN")
+  end
+
+  def teardown
+    ENV.delete("TPDB_CLIENT_TOKEN")
+  end
+
+  def test_reply_write_timeout_is_named_and_bounded
+    assert RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT > 0.seconds
+    assert RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT <= 30.seconds
+  end
+
+  # A reply only blocks once it outgrows the socket buffers (a 4MB probe
+  # fit entirely in the kernel buffers here and never stalled), so the row
+  # value is an 8MB string inserted via a params payload. SQL-side
+  # generators for the same job (printf, recursive CTEs) are not supported
+  # by this engine.
+  def test_client_that_never_reads_a_large_reply_does_not_pin_the_handler
+    done = Channel(Nil).new
+    with_client_api(write_timeout: 300.milliseconds, done: done) do |node, port, db|
+      assert wait_for_client_api_leader(node)
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT)"})
+      assert_equal true, reply["ok"].as_bool
+
+      # Seed bypassing Raft: propose replicates the SQL verbatim, so an 8MB
+      # literal would bloat the log. Insert straight into the node's DB and
+      # drain only the one CREATE handler signal.
+      db.execute("INSERT INTO big VALUES (1, ?)", ["x" * 8_000_000].map { |s| s.as(TrashPandaDB::SQL::Value) })
+
+      # Drain the done signal from the CREATE above so the next signal
+      # unambiguously belongs to the stalled handler.
+      1.times do
+        select
+        when done.receive
+        when timeout(10.seconds)
+          flunk "handler for propose did not finish"
+        end
+      end
+
+      sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      sock.puts %({"action":"query","sql":"SELECT v FROM big WHERE id = 1"})
+      # Never read: the handler must give up at the write timeout, close the
+      # socket (observable as EOF after buffered data), and exit its fiber.
+      select
+      when done.receive
+      when timeout(10.seconds)
+        flunk "handler pinned by a client that never reads"
+      end
+      sock.read_timeout = 5.seconds
+      drained = 0
+      begin
+        while sock.gets
+          drained += 1
+        end
+      rescue
+      end
+      sock.close rescue nil
+      assert drained > 0, "expected buffered reply bytes before EOF"
+    end
+  end
+
+  def test_write_timeout_does_not_disturb_a_normal_reading_client
+    with_client_api(write_timeout: 300.milliseconds) do |node, port|
+      assert wait_for_client_api_leader(node)
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v TEXT)"})
+      assert_equal true, reply["ok"].as_bool
+      reply = client_api_request(port, "propose",
+        {"sql" => "INSERT INTO t2 VALUES (1, 'x')"})
+      assert_equal true, reply["ok"].as_bool
+      reply = client_api_request(port, "query", {"sql" => "SELECT v FROM t2 WHERE id = 1"})
+      assert_equal true, reply["ok"].as_bool
+      assert_equal "x", reply["rows"][0][0].as_s
     end
   end
 end

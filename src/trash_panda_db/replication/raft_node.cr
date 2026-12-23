@@ -21,6 +21,13 @@ module TrashPandaDB::Replication
   private RPC_CONNECT_TIMEOUT_MS = 500
   private RPC_READ_TIMEOUT_MS    = 1000
   private RPC_WRITE_TIMEOUT_MS   = 1000
+  # Reply side of handle_connection: send_rpc already bounds its own writes,
+  # but the peer replying here had no bound, so a caller that never reads
+  # (e.g. a dead follower mid-snapshot-ack) would pin the handler fiber.
+  # Reuse the RPC write budget: replies are at most one AppendEntries ack or
+  # one snapshot chunk, and send_rpc on the other side times its read out at
+  # the same 1s, so a longer budget here only delays cleanup.
+  private RAFT_REPLY_WRITE_TIMEOUT_MS = 1000
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -362,6 +369,7 @@ module TrashPandaDB::Replication
 
     private def handle_connection(sock : TCPSocket)
       sock.read_timeout = 2.seconds
+      sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
       line = sock.gets
       return unless line
       begin

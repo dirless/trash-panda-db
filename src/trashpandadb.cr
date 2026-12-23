@@ -65,6 +65,17 @@ module RaftNodeServer
 
   CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
 
+  # A client that sends a request and then never reads would otherwise pin
+  # its handle_client fiber in sock.puts forever once the reply outgrows
+  # the socket buffers. The timeout bounds that stall. Crystal's
+  # write_timeout applies per underlying write, so a slow-but-legit client
+  # draining a large reply keeps making progress and is not cut off by a
+  # total deadline; only a client that stops reading entirely trips it.
+  # 10s mirrors the ordering tolerance of forward_to's 30s read_timeout
+  # while keeping a dead client from holding a fiber indefinitely. It is a
+  # named param (not a bare literal) so specs can inject a short value.
+  CLIENT_REPLY_WRITE_TIMEOUT = 10.seconds
+
   # Addresses a peer could never be dialed at. Raft stores the announced string
   # verbatim and dials it for every heartbeat, so a wildcard host turns into a
   # member that can never ack a replicated entry.
@@ -305,8 +316,10 @@ module RaftNodeServer
   end
 
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
-                         db : TrashPandaDB::SQL::Database, token : String? = client_token)
+                         db : TrashPandaDB::SQL::Database, token : String? = client_token,
+                         write_timeout : Time::Span = CLIENT_REPLY_WRITE_TIMEOUT)
     sock.read_timeout = 5.seconds
+    sock.write_timeout = write_timeout
     line = sock.gets
     unless line
       sock.close
