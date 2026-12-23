@@ -7,7 +7,12 @@ module TrashPandaDB::SQL
 
     def parse : AST::Stmt
       stmt = parse_stmt
-      consume(TokenKind::Semicolon) if peek.kind == TokenKind::Semicolon
+      while peek.kind == TokenKind::Semicolon
+        consume(TokenKind::Semicolon)
+      end
+      unless peek.kind == TokenKind::Eof
+        raise DB::Error.new("unexpected trailing token '#{peek.value}' (#{peek.kind}) after statement; only a single statement is allowed")
+      end
       stmt
     end
 
@@ -529,56 +534,224 @@ module TrashPandaDB::SQL
       AST::SelCol.new(expr, alias_name)
     end
 
-    # Parses an expression in a SELECT column position (allows function calls and table.col)
+    # Parses an expression in a SELECT column position. A leading bare or
+    # qualified star is a select-list wildcard, returned directly; every
+    # other primary continues through the normal precedence chain so
+    # `v + 1`, `count(*) + 1`, `a || 'x'` and `v = 1` are not truncated to
+    # their first identifier. The precedence chain
+    # (parse_or/and/comparison/bit_or/bit_and/shift/additive/
+    # multiplicative/concat/unary/primary) has no entry point seeded with an
+    # already-parsed primary, so the continue_* methods below mirror each
+    # level's operator loop seeded with that primary and otherwise reuse
+    # the parse_* methods for right-hand operands, keeping precedence and
+    # associativity identical to parse_expr everywhere else.
     private def parse_sel_expr : AST::Expr
       if peek.kind == TokenKind::Star
         advance
         return AST::Star.new
       end
-      if peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
-        quoted = peek.kind == TokenKind::QuotedIdent
+      if (peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent) && star_follows_dot?
         name = peek.value
         advance
-        # function call? (only for bare identifiers — "foo"(...) is not a call)
-        if !quoted && peek.kind == TokenKind::LParen
-          advance
-          args = Array(AST::Expr).new
-          if peek.kind == TokenKind::Star
-            advance
-            args << AST::Star.new
-          elsif peek.kind != TokenKind::RParen
-            if peek.kind == TokenKind::KwSelect
-              # EXISTS(SELECT ...)
-              sub = parse_select
-              consume(TokenKind::RParen)
-              return AST::FnCall.new(name.upcase, [AST::Subquery.new(sub).as(AST::Expr)])
-            end
-            args << parse_expr
-            while peek.kind == TokenKind::Comma
-              advance
-              args << parse_expr
-            end
-          end
-          # CAST(expr AS type) — capture the target type for type conversion
-          cast_type = name.compare("CAST", case_insensitive: true) == 0 ? consume_cast_as : nil
-          consume(TokenKind::RParen)
-          fn_node = maybe_window_expr(name.upcase, args)
-          fn_node = AST::FnCall.new("CAST", args, cast_type) if cast_type && fn_node.is_a?(AST::FnCall)
-          return fn_node
-        end
-        # table.column?
-        if peek.kind == TokenKind::Dot
-          advance
-          if peek.kind == TokenKind::Star
-            advance
-            return AST::QualifiedStar.new(name)
-          end
-          col = consume_ident
-          return AST::ColRef.new(name, col, quoted)
-        end
-        return AST::ColRef.new(nil, name, quoted)
+        advance
+        advance
+        return AST::QualifiedStar.new(name)
       end
-      parse_expr
+      return parse_expr if peek.kind == TokenKind::Minus || peek.kind == TokenKind::Plus || peek.kind == TokenKind::Tilde || peek.kind == TokenKind::KwNot
+      continue_sel_expr(parse_primary)
+    end
+
+    private def star_follows_dot? : Bool
+      tok1 = @tokens[@pos + 1]?
+      tok2 = @tokens[@pos + 2]?
+      !tok1.nil? && tok1.kind == TokenKind::Dot && !tok2.nil? && tok2.kind == TokenKind::Star
+    end
+
+    # OR/AND levels seeded with `left`, mirroring parse_or/parse_and.
+    # Comparison is non-looping in parse_comparison; keep that shape so a
+    # chained comparison is caught by the trailing-token check in #parse.
+    private def continue_sel_expr(left : AST::Expr) : AST::Expr
+      left = continue_comparison(left)
+      while peek.kind == TokenKind::KwAnd
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_comparison)
+      end
+      while peek.kind == TokenKind::KwOr
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::Or, left, parse_and_tail)
+      end
+      left
+    end
+
+    private def parse_and_tail : AST::Expr
+      left = parse_comparison
+      while peek.kind == TokenKind::KwAnd
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_comparison)
+      end
+      left
+    end
+
+    # Comparison level seeded with `left`, mirroring parse_comparison.
+    private def continue_comparison(left : AST::Expr) : AST::Expr
+      left = continue_below_comparison(left)
+      case peek.kind
+      when TokenKind::Eq
+        advance; AST::BinOp.new(AST::BinOp::Op::Eq, left, parse_bit_or)
+      when TokenKind::Ne
+        advance; AST::BinOp.new(AST::BinOp::Op::Ne, left, parse_bit_or)
+      when TokenKind::Lt
+        advance; AST::BinOp.new(AST::BinOp::Op::Lt, left, parse_bit_or)
+      when TokenKind::Gt
+        advance; AST::BinOp.new(AST::BinOp::Op::Gt, left, parse_bit_or)
+      when TokenKind::Le
+        advance; AST::BinOp.new(AST::BinOp::Op::Le, left, parse_bit_or)
+      when TokenKind::Ge
+        advance; AST::BinOp.new(AST::BinOp::Op::Ge, left, parse_bit_or)
+      when TokenKind::KwIs
+        advance
+        if peek.kind == TokenKind::KwNot
+          advance
+          consume_kw(TokenKind::KwNull)
+          AST::IsNull.new(left, negated: true)
+        else
+          consume_kw(TokenKind::KwNull)
+          AST::IsNull.new(left, negated: false)
+        end
+      when TokenKind::KwBetween
+        advance
+        lo = parse_bit_or
+        consume_kw(TokenKind::KwAnd)
+        hi = parse_bit_or
+        AST::BinOp.new(AST::BinOp::Op::And, AST::BinOp.new(AST::BinOp::Op::Ge, left, lo), AST::BinOp.new(AST::BinOp::Op::Le, left, hi))
+      when TokenKind::KwIn
+        advance
+        parse_in_rhs(left, negated: false)
+      when TokenKind::KwLike
+        advance
+        pattern = parse_bit_or
+        escape = nil.as(AST::Expr?)
+        if peek.kind == TokenKind::KwEscape
+          advance
+          escape = parse_bit_or
+        end
+        AST::LikeExpr.new(left, pattern, negated: false, escape: escape)
+      when TokenKind::KwGlob
+        advance
+        AST::LikeExpr.new(left, parse_bit_or, negated: false, glob: true)
+      when TokenKind::KwNot
+        saved = @pos
+        advance
+        if peek.kind == TokenKind::KwIn
+          advance
+          parse_in_rhs(left, negated: true)
+        elsif peek.kind == TokenKind::KwLike
+          advance
+          pattern = parse_bit_or
+          escape = nil.as(AST::Expr?)
+          if peek.kind == TokenKind::KwEscape
+            advance
+            escape = parse_bit_or
+          end
+          AST::LikeExpr.new(left, pattern, negated: true, escape: escape)
+        elsif peek.kind == TokenKind::KwGlob
+          advance
+          AST::LikeExpr.new(left, parse_bit_or, negated: true, glob: true)
+        elsif peek.kind == TokenKind::KwBetween
+          advance
+          lo = parse_bit_or
+          consume_kw(TokenKind::KwAnd)
+          hi = parse_bit_or
+          AST::BinOp.new(AST::BinOp::Op::Or, AST::BinOp.new(AST::BinOp::Op::Lt, left, lo), AST::BinOp.new(AST::BinOp::Op::Gt, left, hi))
+        else
+          @pos = saved
+          left
+        end
+      else
+        left
+      end
+    end
+
+    # Bitwise/shift/additive/multiplicative/concat levels seeded with
+    # `left`, mirroring parse_bit_or through parse_concat.
+    private def continue_below_comparison(left : AST::Expr) : AST::Expr
+      left = continue_bit_and(left)
+      while peek.kind == TokenKind::Bar
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::BitOr, left, parse_bit_and)
+      end
+      left
+    end
+
+    private def continue_bit_and(left : AST::Expr) : AST::Expr
+      left = continue_shift(left)
+      while peek.kind == TokenKind::Amp
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::BitAnd, left, parse_shift)
+      end
+      left
+    end
+
+    private def continue_shift(left : AST::Expr) : AST::Expr
+      left = continue_additive(left)
+      loop do
+        case peek.kind
+        when TokenKind::Shl
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Shl, left, parse_additive)
+        when TokenKind::Shr
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Shr, left, parse_additive)
+        else
+          break
+        end
+      end
+      left
+    end
+
+    private def continue_additive(left : AST::Expr) : AST::Expr
+      left = continue_multiplicative(left)
+      loop do
+        case peek.kind
+        when TokenKind::Plus
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Add, left, parse_multiplicative)
+        when TokenKind::Minus
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Sub, left, parse_multiplicative)
+        else
+          break
+        end
+      end
+      left
+    end
+
+    private def continue_multiplicative(left : AST::Expr) : AST::Expr
+      left = continue_concat(left)
+      loop do
+        case peek.kind
+        when TokenKind::Star
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Mul, left, parse_concat)
+        when TokenKind::Slash
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Div, left, parse_concat)
+        when TokenKind::Percent
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Mod, left, parse_concat)
+        else
+          break
+        end
+      end
+      left
+    end
+
+    private def continue_concat(left : AST::Expr) : AST::Expr
+      while peek.kind == TokenKind::Pipe
+        advance
+        left = AST::BinOp.new(AST::BinOp::Op::Concat, left, parse_unary)
+      end
+      left
     end
 
     # ── UPDATE ────────────────────────────────────────────────────────────────
@@ -930,8 +1103,15 @@ module TrashPandaDB::SQL
 
     private def parse_unary : AST::Expr
       case peek.kind
+      when TokenKind::KwNot
+        advance
+        AST::BinOp.new(AST::BinOp::Op::Eq, parse_unary, AST::Lit.new(0_i64.as(Value)))
       when TokenKind::Minus
         advance
+        if peek.kind == TokenKind::IntLit && peek.value == "9223372036854775808"
+          advance
+          return AST::Lit.new(Int64::MIN.as(Value))
+        end
         operand = parse_unary
         if operand.is_a?(AST::Lit)
           val = operand.val
