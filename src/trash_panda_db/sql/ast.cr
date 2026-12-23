@@ -101,12 +101,12 @@ module TrashPandaDB::SQL
 
     struct WindowFrameBound
       getter bound_type : WindowBoundType
-      getter offset : Int32
-      def initialize(@bound_type : WindowBoundType, @offset : Int32 = 0); end
+      getter offset : Float64
+      def initialize(@bound_type : WindowBoundType, @offset : Float64 = 0.0); end
     end
 
     struct WindowFrame
-      enum Mode; Rows; Range; end
+      enum Mode; Rows; Range; Groups; end
       getter mode : Mode
       getter start_bound : WindowFrameBound
       getter end_bound : WindowFrameBound

@@ -3110,6 +3110,58 @@ module TrashPandaDB::SQL
         has_order = w.order_by.present?
         frame = w.frame
 
+        # Per-row peer groups in sorted order: rows sharing every ORDER BY key.
+        win_key_lists = if w.order_by.present?
+          sorted.map { |idx| w.order_by.map { |item| eval_expr(item.expr, rows[idx], schema, binder) } }
+        else
+          Array(Array(Value)).new(sorted.size) { [] of Value }
+        end
+        peer_starts = Array(Int32).new(sorted.size, 0)
+        peer_ends = Array(Int32).new(sorted.size, 0)
+        group_idx = Array(Int32).new(sorted.size, 0)
+        grp = 0
+        i = 0
+        while i < sorted.size
+          j = i + 1
+          while j < sorted.size && window_keys_equal?(win_key_lists[j], win_key_lists[i])
+            j += 1
+          end
+          (i...j).each do |k|
+            peer_starts[k] = i
+            peer_ends[k] = j
+            group_idx[k] = grp
+          end
+          grp += 1
+          i = j
+        end
+
+        # RANGE offsets need the single ORDER BY key as a number, sign-flipped
+        # for DESC so values increase along the sort direction.
+        range_asc = w.order_by.empty? || w.order_by[0].asc
+        range_svals = Array(Float64?).new(sorted.size, nil)
+        if w.order_by.size == 1
+          sorted.each_with_index do |_idx, pos|
+            v = win_key_lists[pos][0]?
+            f = case v
+                when Int64   then v.to_f64
+                when Float64 then v
+                when Bool    then v ? 1.0 : 0.0
+                else              nil
+                end
+            range_svals[pos] = f.nil? ? nil : (range_asc ? f.not_nil! : -f.not_nil!)
+          end
+        end
+
+        effective_frame = frame || if has_order
+          AST::WindowFrame.new(AST::WindowFrame::Mode::Range,
+            AST::WindowFrameBound.new(AST::WindowBoundType::UnboundedPreceding),
+            AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow))
+        else
+          AST::WindowFrame.new(AST::WindowFrame::Mode::Rows,
+            AST::WindowFrameBound.new(AST::WindowBoundType::UnboundedPreceding),
+            AST::WindowFrameBound.new(AST::WindowBoundType::UnboundedFollowing))
+        end
+
         case w.fn
         when "ROW_NUMBER"
           sorted.each_with_index { |idx, pos| result[idx] = (pos + 1).to_i64.as(Value) }
@@ -3154,72 +3206,64 @@ module TrashPandaDB::SQL
           end
 
         when "FIRST_VALUE"
-          first_val = w.fn_args.first? ? eval_expr(w.fn_args[0], rows[sorted[0]], schema, binder) : nil.as(Value)
-          sorted.each { |idx| result[idx] = first_val }
+          sorted.each_with_index do |idx, pos|
+            fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
+            result[idx] = if fr
+              w.fn_args.first? ? eval_expr(w.fn_args[0], rows[sorted[fr[0]]], schema, binder) : nil.as(Value)
+            else
+              nil.as(Value)
+            end
+          end
 
         when "LAST_VALUE"
-          last_val = w.fn_args.first? ? eval_expr(w.fn_args[0], rows[sorted.last], schema, binder) : nil.as(Value)
-          sorted.each { |idx| result[idx] = last_val }
+          sorted.each_with_index do |idx, pos|
+            fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
+            result[idx] = if fr
+              w.fn_args.first? ? eval_expr(w.fn_args[0], rows[sorted[fr[1]]], schema, binder) : nil.as(Value)
+            else
+              nil.as(Value)
+            end
+          end
 
         when "SUM", "AVG", "COUNT", "MIN", "MAX"
-          running = if has_order && frame.nil?
-            true   # default with ORDER BY: RANGE UNBOUNDED PRECEDING → CURRENT ROW (running)
-          elsif f = frame
-            # Explicit ROWS/RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = running
-            f.start_bound.bound_type.unbounded_preceding? && f.end_bound.bound_type.current_row?
-          else
-            false
-          end
-          if running
-            acc_sum  = SumAccumulator.new
+          is_count_star = w.fn == "COUNT" &&
+            (w.fn_args.empty? || w.fn_args[0].is_a?(AST::Star))
+          sorted.each_with_index do |idx, pos|
+            fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
+            if fr.nil?
+              result[idx] = w.fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value)
+              next
+            end
+            acc_sum   = SumAccumulator.new
             acc_float = 0.0_f64
             acc_count = 0_i64
             acc_min : Value = nil
             acc_max : Value = nil
-            sorted.each do |idx|
-              val = w.fn_args.first?.try { |arg| eval_expr(arg, rows[idx], schema, binder) }
+            (fr[0]..fr[1]).each do |k|
+              fidx = sorted[k]
+              val = if is_count_star
+                1_i64.as(Value)
+              else
+                w.fn_args.first?.try { |arg| eval_expr(arg, rows[fidx], schema, binder) }
+              end
               unless val.nil?
-                acc_sum.add(val)
-                acc_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
+                unless is_count_star
+                  acc_sum.add(val)
+                  acc_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
+                end
                 acc_count += 1
                 acc_min = val if acc_min.nil? || compare_values(val, acc_min) < 0
                 acc_max = val if acc_max.nil? || compare_values(val, acc_max) > 0
               end
-              result[idx] = case w.fn
-              when "SUM"   then acc_sum.result
-              when "AVG"   then acc_count > 0 ? (acc_float / acc_count).as(Value) : nil.as(Value)
-              when "COUNT" then acc_count.as(Value)
-              when "MIN"   then acc_min
-              when "MAX"   then acc_max
-              else              nil.as(Value)
-              end
             end
-          else
-            # Whole-partition aggregate
-            agg_sum   = SumAccumulator.new
-            agg_float = 0.0_f64
-            agg_count = 0_i64
-            agg_min : Value = nil
-            agg_max : Value = nil
-            sorted.each do |idx|
-              val = w.fn_args.first?.try { |arg| eval_expr(arg, rows[idx], schema, binder) }
-              unless val.nil?
-                agg_sum.add(val)
-                agg_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
-                agg_count += 1
-                agg_min = val if agg_min.nil? || compare_values(val, agg_min) < 0
-                agg_max = val if agg_max.nil? || compare_values(val, agg_max) > 0
-              end
-            end
-            agg_result : Value = case w.fn
-            when "SUM"   then agg_sum.result
-            when "AVG"   then agg_count > 0 ? (agg_float / agg_count).as(Value) : nil.as(Value)
-            when "COUNT" then agg_count.as(Value)
-            when "MIN"   then agg_min
-            when "MAX"   then agg_max
+            result[idx] = case w.fn
+            when "SUM"   then acc_sum.result
+            when "AVG"   then acc_count > 0 ? (acc_float / acc_count).as(Value) : nil.as(Value)
+            when "COUNT" then acc_count.as(Value)
+            when "MIN"   then acc_min
+            when "MAX"   then acc_max
             else              nil.as(Value)
             end
-            sorted.each { |idx| result[idx] = agg_result }
           end
 
         when "NTILE"
@@ -3237,6 +3281,115 @@ module TrashPandaDB::SQL
       end
 
       result
+    end
+
+    # Returns inclusive [start, end] positions in sorted order, or nil if empty.
+    private def window_frame_range(
+      frame : AST::WindowFrame,
+      pos : Int32,
+      size : Int32,
+      peer_starts : Array(Int32),
+      peer_ends : Array(Int32),
+      group_idx : Array(Int32),
+      range_svals : Array(Float64?),
+      num_groups : Int32
+    ) : Tuple(Int32, Int32)?
+      return nil if size == 0
+      case frame.mode
+      when AST::WindowFrame::Mode::Rows
+        lo = window_bound_to_row(frame.start_bound, pos, :start, size)
+        hi = window_bound_to_row(frame.end_bound, pos, :end, size)
+        lo = 0 if lo < 0
+        hi = size - 1 if hi > size - 1
+        return nil if lo > hi || lo > size - 1 || hi < 0
+        {lo, hi}
+      when AST::WindowFrame::Mode::Groups
+        cur = group_idx[pos]
+        lo_g = window_bound_to_group(frame.start_bound, cur, :start, num_groups)
+        hi_g = window_bound_to_group(frame.end_bound, cur, :end, num_groups)
+        lo_g = 0 if lo_g < 0
+        hi_g = num_groups - 1 if hi_g > num_groups - 1
+        return nil if lo_g > hi_g || lo_g > num_groups - 1 || hi_g < 0
+        lo_pos = (0...size).find { |k| group_idx[k] == lo_g } || size
+        hi_pos = -1
+        (size - 1).downto(0) do |k|
+          if group_idx[k] == hi_g
+            hi_pos = k
+            break
+          end
+        end
+        return nil if lo_pos >= size || hi_pos < 0 || lo_pos > hi_pos
+        {lo_pos, hi_pos}
+      else
+        lo = window_bound_to_range(frame.start_bound, pos, :start, size, peer_starts, peer_ends, range_svals)
+        hi = window_bound_to_range(frame.end_bound, pos, :end, size, peer_starts, peer_ends, range_svals)
+        return nil if lo.nil? || hi.nil?
+        lo = lo.not_nil!
+        hi = hi.not_nil!
+        lo = 0 if lo < 0
+        hi = size - 1 if hi > size - 1
+        return nil if lo > hi || lo > size - 1 || hi < 0
+        {lo, hi}
+      end
+    end
+
+    private def window_bound_to_row(bound : AST::WindowFrameBound, pos : Int32, side : Symbol, size : Int32) : Int32
+      case bound.bound_type
+      when AST::WindowBoundType::UnboundedPreceding then side == :start ? 0 : -1
+      when AST::WindowBoundType::UnboundedFollowing then side == :start ? size : size - 1
+      when AST::WindowBoundType::CurrentRow then pos
+      when AST::WindowBoundType::Preceding then pos - bound.offset.to_i
+      else pos + bound.offset.to_i
+      end
+    end
+
+    private def window_bound_to_group(bound : AST::WindowFrameBound, cur : Int32, side : Symbol, num_groups : Int32) : Int32
+      case bound.bound_type
+      when AST::WindowBoundType::UnboundedPreceding then side == :start ? 0 : -1
+      when AST::WindowBoundType::UnboundedFollowing then side == :start ? num_groups : num_groups - 1
+      when AST::WindowBoundType::CurrentRow then cur
+      when AST::WindowBoundType::Preceding then cur - bound.offset.to_i
+      else cur + bound.offset.to_i
+      end
+    end
+
+    private def window_bound_to_range(
+      bound : AST::WindowFrameBound,
+      pos : Int32,
+      side : Symbol,
+      size : Int32,
+      peer_starts : Array(Int32),
+      peer_ends : Array(Int32),
+      svals : Array(Float64?)
+    ) : Int32?
+      case bound.bound_type
+      when AST::WindowBoundType::UnboundedPreceding
+        return side == :start ? 0 : -1
+      when AST::WindowBoundType::UnboundedFollowing
+        return side == :start ? size : size - 1
+      when AST::WindowBoundType::CurrentRow
+        return side == :start ? peer_starts[pos] : peer_ends[pos] - 1
+      end
+      cur = svals[pos]?
+      return nil if cur.nil?
+      if svals.all?(&.nil?)
+        return window_bound_to_row(bound, pos, side, size)
+      end
+      target = bound.bound_type.preceding? ? cur.not_nil! - bound.offset : cur.not_nil! + bound.offset
+      if side == :start
+        idx = (0...size).find { |k| (v = svals[k]).nil? || v.not_nil! >= target }
+        idx.nil? ? size : idx.not_nil!
+      else
+        idx = -1
+        (size - 1).downto(0) do |k|
+          v = svals[k]
+          if v.nil? || v.not_nil! <= target
+            idx = k
+            break
+          end
+        end
+        idx
+      end
     end
 
     private def window_keys_equal?(a : Array(Value), b : Array(Value)) : Bool

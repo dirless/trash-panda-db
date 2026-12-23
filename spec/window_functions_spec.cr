@@ -243,10 +243,22 @@ class WindowFunctionsFirstValueLastValueTest < TPDBTest
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER)"
       [{"a", 3}, {"a", 1}, {"a", 2}].each { |g, v| db.exec "INSERT INTO t (grp, v) VALUES (?, ?)", g, v }
       rows = db.query_all(
-        "SELECT v, LAST_VALUE(v) OVER (PARTITION BY grp ORDER BY v) AS lv FROM t ORDER BY v",
+        "SELECT v, LAST_VALUE(v) OVER (PARTITION BY grp ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS lv FROM t ORDER BY v",
         as: {Int32, Int32}
       )
       rows.each { |_, lv| assert_equal 3, lv }
+    end
+  end
+
+  def test_last_value_default_frame_is_current_row_peer
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"
+      [3, 1, 2].each { |v| db.exec "INSERT INTO t (v) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT v, LAST_VALUE(v) OVER (ORDER BY v) AS lv FROM t ORDER BY v",
+        as: {Int32, Int32}
+      )
+      assert_equal [{1, 1}, {2, 2}, {3, 3}], rows
     end
   end
 end
@@ -299,6 +311,143 @@ class WindowFunctionsFrameClauseTest < TPDBTest
         as: {Int32, Int64}
       )
       rows.each { |_, total| assert_equal 6_i64, total }
+    end
+  end
+end
+
+class WindowFunctionsFrameOffsetsTest < TPDBTest
+  def test_rows_sliding_sum
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [1, 2, 3, 4].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{1, 1_i64}, {2, 3_i64}, {3, 5_i64}, {4, 7_i64}], rows
+    end
+  end
+
+  def test_rows_shorthand_and_following
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [10, 20, 30].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x ROWS 1 PRECEDING) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{10, 10_i64}, {20, 30_i64}, {30, 50_i64}], rows
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{10, 30_i64}, {20, 50_i64}, {30, 30_i64}], rows
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{10, 30_i64}, {20, 60_i64}, {30, 50_i64}], rows
+    end
+  end
+
+  def test_rows_first_last_value_and_count_avg_min_max
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [1, 2, 3, 4].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, FIRST_VALUE(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS fv, " \
+        "LAST_VALUE(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS lv, " \
+        "COUNT(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c, " \
+        "MIN(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS mn, " \
+        "MAX(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS mx FROM t ORDER BY x",
+        as: {Int32, Int32, Int32, Int64, Int32, Int32}
+      )
+      assert_equal [{1, 1, 1, 1_i64, 1, 1}, {2, 1, 2, 2_i64, 1, 2}, {3, 2, 3, 2_i64, 2, 3}, {4, 3, 4, 2_i64, 3, 4}], rows
+      avg = db.query_all(
+        "SELECT AVG(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a FROM t ORDER BY x",
+        as: Float64
+      )
+      assert_in_delta 1.0, avg[0], 0.001
+      assert_in_delta 1.5, avg[1], 0.001
+      assert_in_delta 2.5, avg[2], 0.001
+      assert_in_delta 3.5, avg[3], 0.001
+    end
+  end
+
+  def test_rows_empty_frame
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [1, 2, 3].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS s, " \
+        "COUNT(*) OVER (ORDER BY x ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS c FROM t ORDER BY x",
+        as: {Int32, Int64?, Int64}
+      )
+      assert_equal [{1, 5_i64, 2_i64}, {2, 3_i64, 1_i64}, {3, nil, 0_i64}], rows
+    end
+  end
+
+  def test_range_offset_with_ties_and_desc
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [1, 2, 2, 4].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{1, 1_i64}, {2, 5_i64}, {2, 5_i64}, {4, 4_i64}], rows
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY x DESC",
+        as: {Int32, Int64}
+      )
+      assert_equal [{4, 4_i64}, {2, 4_i64}, {2, 4_i64}, {1, 5_i64}], rows
+    end
+  end
+
+  def test_range_float_offset_and_default_peer_running_sum
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x REAL)"
+      [1.0, 1.5, 3.0].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x RANGE BETWEEN 1.0 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY x",
+        as: {Float64, Float64}
+      )
+      assert_in_delta 1.0, rows[0][1], 0.001
+      assert_in_delta 2.5, rows[1][1], 0.001
+      assert_in_delta 3.0, rows[2][1], 0.001
+      db.exec "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)"
+      [2, 2, 3].each { |v| db.exec "INSERT INTO u (x) VALUES (?)", v }
+      rows2 = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x) AS s FROM u ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{2, 4_i64}, {2, 4_i64}, {3, 7_i64}], rows2
+    end
+  end
+
+  def test_groups_frame
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"
+      [1, 2, 2, 4, 4, 4].each { |v| db.exec "INSERT INTO t (x) VALUES (?)", v }
+      rows = db.query_all(
+        "SELECT x, SUM(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY x",
+        as: {Int32, Int64}
+      )
+      assert_equal [{1, 1_i64}, {2, 5_i64}, {2, 5_i64}, {4, 16_i64}, {4, 16_i64}, {4, 16_i64}], rows
+    end
+  end
+
+  def test_per_partition_frame_and_float_sum_type
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, x REAL)"
+      [{"a", 1.5}, {"a", 2.5}, {"b", 10.0}].each { |g, v| db.exec "INSERT INTO t (g, x) VALUES (?, ?)", g, v }
+      rows = db.query_all(
+        "SELECT g, x, SUM(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t ORDER BY g, x",
+        as: {String, Float64, Float64}
+      )
+      assert_equal "a", rows[0][0]
+      assert_in_delta 4.0, rows[1][2], 0.001
+      assert_in_delta 10.0, rows[2][2], 0.001
     end
   end
 end
