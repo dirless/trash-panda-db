@@ -85,6 +85,12 @@ module TrashPandaDB::Storage
         end
         # Write a commit sentinel frame with page_no=0, carrying the
         # allocator state (untagged payload on legacy no-state commits).
+        # The payload stays a full PAGE_SIZE frame even though only the
+        # first 16 bytes are used: every frame (data or sentinel) is
+        # PAGE_SIZE bytes plus header/CRC, and replay locates frames by
+        # that fixed size and verifies the CRC over the whole payload.
+        # A header-only sentinel would need a new frame format version
+        # and a replay path that distinguishes it, for 4 KiB per commit.
         sentinel = Bytes.new(PAGE_SIZE)
         if st = state
           IO::ByteFormat::LittleEndian.encode(st[0], sentinel[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
