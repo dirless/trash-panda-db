@@ -273,7 +273,51 @@ module TrashPandaDB::SQL
       @user_version = @pager.user_version
       @application_id = @pager.application_id
       @schema_version = @pager.schema_version.zero? && !@tables.empty? ? @tables.size.to_i32 : @pager.schema_version
+      migrate_legacy_keys if @pager.stamped_version < Storage::DB_VERSION_KEY_ORDER && @pager.path
     end
+
+    # Pre-v5 files store raw two's-complement keys (negatives sort last).
+    # Rebuild every table/index tree with order-preserving keys, then
+    # checkpoint so the header relabels to v5. Runs before any query: the
+    # old trees are only scanned (by stored order), never searched by the
+    # new encoding, so a half-migrated file still reads consistently on
+    # retry; commit+checkpoint stamp v5 only after the rebuild completes.
+    private def migrate_legacy_keys : Nil
+      codec = Storage::RowCodec
+      @tables.each_key do |tbl|
+        bt_old = @btrees[tbl]?
+        next unless bt_old
+        rows = [] of {Int64, Bytes}
+        bt_old.scan { |k, v| rows << {codec.decode_key_legacy(k), v} }
+        bt_old.free_tree
+        bt_new = Storage::BTree.new(@pager, Storage::BTree.create(@pager))
+        rows.each { |rowid, v| bt_new.insert(codec.encode_key(rowid), v) }
+        bt_old_rows = rows.size
+        @btrees[tbl] = bt_new
+        if t = @tables[tbl]?
+          t.est_rows = bt_old_rows.to_i64
+        end
+      end
+      @indexes.each_key do |idx_name|
+        bt_old = @index_btrees[idx_name]?
+        next unless bt_old
+        entries = [] of Bytes
+        bt_old.scan { |k, _| entries << k }
+        bt_old.free_tree
+        bt_new = Storage::BTree.new(@pager, Storage::BTree.create(@pager))
+        entries.each do |k|
+          rowid = codec.decode_key_legacy(k[k.size - 8, 8])
+          prefix = k[0, k.size - 8]
+          new_key = prefix + codec.encode_key(rowid)
+          bt_new.insert(new_key, Bytes.new(0))
+        end
+        @index_btrees[idx_name] = bt_new
+      end
+      save_catalog(count_schema_change: false)
+      @pager.commit
+      @pager.checkpoint
+    end
+
 
     # Single choke point for catalog persistence: every schema-changing
     # statement bumps schema_version here so all DDL paths (create/drop
