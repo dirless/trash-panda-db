@@ -196,7 +196,7 @@ module TrashPandaDB::Replication
       validate_direction(direction)
       return nil if data.empty?
       return decrypt_legacy(data) unless data[0] == VERSION_V3 || data[0] == VERSION_V2
-      return data[0] == VERSION_V3 ? decrypt_v3(data, direction) : decrypt_v2(data, direction)
+      data[0] == VERSION_V3 ? decrypt_v3(data, direction) : decrypt_v2(data, direction)
     end
 
     # Highest shared sequence used so far. The direction argument remains for

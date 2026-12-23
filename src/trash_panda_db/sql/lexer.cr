@@ -150,7 +150,7 @@ module TrashPandaDB::SQL
       return scan_quoted_ident if c == '"'
       return scan_hex_blob      if (c == 'X' || c == 'x') && @pos + 1 < @sql.size && @sql[@pos + 1] == '\''
       return scan_string_lit   if c == '\''
-      return scan_number       if c.ascii_number?
+      return scan_number       if c.ascii_number? || (c == '.' && @pos + 1 < @sql.size && @sql[@pos + 1].ascii_number?)
 
       # '+'/'-' are always operator tokens; a following number is scanned on
       # its own and the parser folds unary minus (parse_unary). Folding the
@@ -173,7 +173,7 @@ module TrashPandaDB::SQL
         @pos += 1
         Token.new(TokenKind::Eq, "=")
       when '!'
-        raise "unexpected '!' at pos #{@pos}" if @pos + 1 >= @sql.size || @sql[@pos + 1] != '='
+        raise DB::Error.new("unexpected '!' at pos #{@pos}") if @pos + 1 >= @sql.size || @sql[@pos + 1] != '='
         @pos += 2
         Token.new(TokenKind::Ne, "!=")
       when '<'
@@ -205,7 +205,7 @@ module TrashPandaDB::SQL
       when '~' then @pos += 1; Token.new(TokenKind::Tilde, "~")
       else
         return scan_ident if c.ascii_letter? || c == '_'
-        raise "unexpected character '#{c}' (#{c.ord}) at pos #{@pos} in: #{@sql}"
+        raise DB::Error.new("unexpected character '#{c}' (#{c.ord}) at pos #{@pos} in: #{@sql}")
       end
     end
 
@@ -289,9 +289,21 @@ module TrashPandaDB::SQL
         while @pos < @sql.size && @sql[@pos].ascii_number?
           @pos += 1
         end
-        Token.new(TokenKind::FloatLit, @sql[start...@pos])
+      end
+      if @pos < @sql.size && (@sql[@pos] == 'e' || @sql[@pos] == 'E')
+        j = @pos + 1
+        j += 1 if j < @sql.size && (@sql[j] == '+' || @sql[j] == '-')
+        k = j
+        while k < @sql.size && @sql[k].ascii_number?
+          k += 1
+        end
+        @pos = k if k > j
+      end
+      text = @sql[start...@pos]
+      if text.includes?('.') || text.includes?('e') || text.includes?('E')
+        Token.new(TokenKind::FloatLit, text)
       else
-        Token.new(TokenKind::IntLit, @sql[start...@pos])
+        Token.new(TokenKind::IntLit, text)
       end
     end
 

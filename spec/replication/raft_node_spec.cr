@@ -2378,8 +2378,8 @@ class RaftNodeUnresolvablePeerTest < TPDBTest
     @setups = setups
     setups.each { |s| s.node.start }
     begin
-      assert wait_role(setups[0].node, Role::Leader, 8000) || wait_role(setups[1].node, Role::Leader, 8000),
-        "hostname-addressed nodes never elected a leader"
+      assert(wait_role(setups[0].node, Role::Leader, 8000) || wait_role(setups[1].node, Role::Leader, 8000),
+        "hostname-addressed nodes never elected a leader")
       leader = setups.find { |s| s.node.role == Role::Leader }.not_nil!
       leader.node.propose("CREATE TABLE t (n INTEGER)")
       leader.node.propose("INSERT INTO t VALUES (42)")

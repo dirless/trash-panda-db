@@ -66,29 +66,31 @@ end
 class V1MigrationTest < TPDBTest
   include V1Fixture
 
-  SAMPLE_JSON = %({
-    "version": 1,
-    "tables": [{
-      "name": "users",
-      "col_names": ["id", "name", "score", "avatar", "active", "note"],
-      "col_types": ["INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN", "TEXT"],
-      "col_not_nulls": [true, true, false, false, false, false],
-      "pk_idx": 0,
-      "auto_pk": true,
-      "rows": [
-        [1, "Ada", 9.5, [104, 105], true, null],
-        [7, "Grace", 3, [], false, "hi"]
-      ]
-    }, {
-      "name": "log",
-      "col_names": ["msg"],
-      "col_types": ["TEXT"],
-      "col_not_nulls": [false],
-      "pk_idx": -1,
-      "auto_pk": false,
-      "rows": [["first"], ["second"]]
-    }]
-  })
+  SAMPLE_JSON = <<-JSON
+    {
+      "version": 1,
+      "tables": [{
+        "name": "users",
+        "col_names": ["id", "name", "score", "avatar", "active", "note"],
+        "col_types": ["INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN", "TEXT"],
+        "col_not_nulls": [true, true, false, false, false, false],
+        "pk_idx": 0,
+        "auto_pk": true,
+        "rows": [
+          [1, "Ada", 9.5, [104, 105], true, null],
+          [7, "Grace", 3, [], false, "hi"]
+        ]
+      }, {
+        "name": "log",
+        "col_names": ["msg"],
+        "col_types": ["TEXT"],
+        "col_not_nulls": [false],
+        "pk_idx": -1,
+        "auto_pk": false,
+        "rows": [["first"], ["second"]]
+      }]
+    }
+    JSON
 
   def test_migrates_tables_rows_and_every_value_type
     with_tmp_path do |path|
