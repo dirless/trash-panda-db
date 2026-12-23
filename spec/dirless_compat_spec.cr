@@ -410,6 +410,60 @@ class DirlessBackendCompatibilityTest < TPDBTest
     end
   end
 
+  def test_on_conflict_do_nothing_multi_row_keeps_existing_and_inserts_new
+    DB.open("trashpanda::memory:") do |db|
+      db.exec "CREATE TABLE s (k TEXT, v TEXT)"
+      db.exec "INSERT INTO s VALUES ('a', 'old'), ('b', 'oldb')"
+      db.exec "INSERT INTO s (k, v) VALUES ('a', 'new'), ('c', 'newc'), ('b', 'newb') ON CONFLICT (k) DO NOTHING"
+      assert_equal "old", db.scalar("SELECT v FROM s WHERE k = 'a'")
+      assert_equal "oldb", db.scalar("SELECT v FROM s WHERE k = 'b'")
+      assert_equal "newc", db.scalar("SELECT v FROM s WHERE k = 'c'")
+      assert_equal 3_i64, db.scalar("SELECT COUNT(*) FROM s").as(Int64)
+    end
+  end
+
+  def test_on_conflict_do_nothing_large_table_stays_correct
+    DB.open("trashpanda::memory:") do |db|
+      db.exec "CREATE TABLE s (k INTEGER, v TEXT)"
+      200.times { |i| db.exec "INSERT INTO s VALUES (?, ?)", i.to_i64, "old#{i}" }
+      db.exec "INSERT INTO s (k, v) VALUES (199, 'new'), (200, 'added') ON CONFLICT (k) DO NOTHING"
+      assert_equal "old199", db.scalar("SELECT v FROM s WHERE k = 199")
+      assert_equal "added", db.scalar("SELECT v FROM s WHERE k = 200")
+      assert_equal 201_i64, db.scalar("SELECT COUNT(*) FROM s").as(Int64)
+    end
+  end
+
+  def test_on_conflict_null_arbiter_never_matches_and_both_rows_insert
+    DB.open("trashpanda::memory:") do |db|
+      db.exec "CREATE TABLE s (k TEXT, v TEXT)"
+      db.exec "INSERT INTO s VALUES (NULL, 'first')"
+      db.exec "INSERT INTO s (k, v) VALUES (NULL, 'second') ON CONFLICT (k) DO UPDATE SET v = excluded.v"
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM s").as(Int64)
+    end
+  end
+
+  def test_on_conflict_composite_arbiter_with_null_part_never_matches
+    DB.open("trashpanda::memory:") do |db|
+      db.exec "CREATE TABLE m (a TEXT, b TEXT, v TEXT)"
+      db.exec "INSERT INTO m VALUES ('x', NULL, 'first')"
+      db.exec "INSERT INTO m (a, b, v) VALUES ('x', NULL, 'second') ON CONFLICT (a, b) DO UPDATE SET v = excluded.v"
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM m").as(Int64)
+      vals = [] of String
+      db.query("SELECT v FROM m ORDER BY v") { |rs| while rs.move_next; vals << rs.read(String); end }
+      assert_equal %w[first second], vals
+    end
+  end
+
+  def test_replace_still_replaces_existing_rowid
+    DB.open("trashpanda::memory:") do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t VALUES (1, 'a')"
+      db.exec "INSERT OR REPLACE INTO t VALUES (1, 'b')"
+      assert_equal "b", db.scalar("SELECT v FROM t WHERE id = 1")
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t").as(Int64)
+    end
+  end
+
   def test_t_in_a_join_selects_only_that_table
     DB.open("trashpanda::memory:") do |db|
       db.exec "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"

@@ -900,7 +900,11 @@ module TrashPandaDB::SQL
             old_ibt.free_tree
           end
         end
-        @col_indexes.reject! { |k, _| k == "#{stmt.tbl}.#{col_name}" }
+        unless covering.empty?
+          deleted_names = covering.keys.to_set
+          @col_indexes.each_value { |names| names.reject! { |n| deleted_names.includes?(n) } }
+          @col_indexes.reject! { |_, names| names.empty? }
+        end
 
         new_cols = schema.cols.each_with_index.reject { |_, i| i == col_idx }.map(&.first).to_a
         pk_names = schema.pk_idx ? [schema.cols[schema.pk_idx.not_nil!].name] : [] of String
@@ -1108,6 +1112,20 @@ module TrashPandaDB::SQL
       codec = Storage::RowCodec
       returning_rows = stmt.returning ? [] of Row : nil
 
+      # ON CONFLICT arbiter that has no PK or secondary-index probe falls back
+      # to one pre-built hash for the whole statement (never a per-row scan);
+      # NULL keys are excluded because SQLite treats NULLs as distinct in
+      # unique indexes, so they can never match an inserted row.
+      conflict_hash : Hash(Array(Value), Int64)? = nil
+      conflict_idxs = [] of Int32
+      if stmt.on_conflict_cols.present?
+        conflict_idxs = stmt.on_conflict_cols.map { |cn| schema.col_index(cn) }
+        bt0 = @btrees[stmt.tbl]?
+        if bt0
+          conflict_hash = conflict_key_hash(bt0, conflict_idxs, codec)
+        end
+      end
+
       stmt.value_rows.each do |val_exprs|
         row = Array(Value).new(schema.cols.size, nil.as(Value))
 
@@ -1163,21 +1181,18 @@ module TrashPandaDB::SQL
         excluded_row = row.dup if stmt.on_conflict_cols.present?
 
         if stmt.on_conflict_cols.present?
-          existing_rowid = nil
-          bt.scan do |k, raw|
-            existing = codec.decode(raw)
-            match = stmt.on_conflict_cols.all? do |cn|
-              ci = schema.col_index(cn)
-              compare_values(existing[ci], row[ci]) == 0
-            end
-            if match
-              existing_rowid = codec.decode_key(k)
-              break
-            end
-          end
+          existing_rowid = find_conflict_rowid(stmt.tbl, schema, bt, codec, row, rowid, conflict_idxs, conflict_hash)
           if erid = existing_rowid
+            if stmt.on_conflict_nothing
+              next
+            end
             ekey = codec.encode_key(erid)
-            old_row = codec.decode(bt.search(ekey).not_nil!)
+            existing_raw = bt.search(ekey)
+            next if existing_raw.nil?
+            old_row = codec.decode(existing_raw)
+            if stmt.on_conflict_updates.empty?
+              next
+            end
             # ON CONFLICT DO UPDATE ... WHERE: skip update when condition is false
             if cond = stmt.on_conflict_where
               next unless eval_expr(cond, old_row, schema, binder, excluded_row)
@@ -1188,6 +1203,16 @@ module TrashPandaDB::SQL
             end
             enforce_checks(schema, new_row, binder)
             enforce_fk_on_write(schema, new_row)
+            # A DO UPDATE that rewrites the arbiter key must update the
+            # statement hash so later rows in this statement see the new key.
+            if ch = conflict_hash
+              old_key_vals = conflict_idxs.map { |ci| old_row[ci] }
+              ch.delete(old_key_vals.map { |cv| conflict_canonical(cv).as(Value) })
+              new_key_vals = conflict_idxs.map { |ci| new_row[ci] }
+              unless new_key_vals.any?(Nil)
+                ch[new_key_vals.map { |cv| conflict_canonical(cv).as(Value) }] = erid
+              end
+            end
             bt.update(ekey, codec.encode(new_row))
             update_index_entries(stmt.tbl, schema, old_row, new_row, erid)
             @last_insert_rowid = erid
@@ -1229,6 +1254,12 @@ module TrashPandaDB::SQL
         end
 
         insert_index_entries(stmt.tbl, schema, row, rowid)
+        if ch = conflict_hash
+          key_vals = conflict_idxs.map { |ci| row[ci] }
+          unless key_vals.any?(Nil)
+            ch[key_vals.map { |cv| conflict_canonical(cv).as(Value) }] = rowid
+          end
+        end
         @last_insert_rowid = rowid
         rows_affected += 1
         returning_rows.try(&.<< row)
@@ -1240,6 +1271,69 @@ module TrashPandaDB::SQL
         return QueryResult.new(col_names, out_rows)
       end
       ExecResult.new(rows_affected, @last_insert_rowid)
+    end
+
+    private def conflict_canonical(v : Value) : Value
+      case v
+      when Bool then v ? 1_i64 : 0_i64
+      when Float64
+        v == v.trunc && v >= Int64::MIN.to_f64 && v <= Int64::MAX.to_f64 ? v.to_i64 : v
+      when Bytes then String.new(v)
+      else v
+      end
+    end
+
+    private def conflict_key_hash(bt : Storage::BTree, idxs : Array(Int32), codec) : Hash(Array(Value), Int64)
+      h = Hash(Array(Value), Int64).new
+      bt.scan do |k, raw|
+        r = codec.decode(raw)
+        vals = idxs.map { |ci| r[ci] }
+        next if vals.any?(Nil)
+        h[vals.map { |cv| conflict_canonical(cv).as(Value) }] ||= codec.decode_key(k)
+      end
+      h
+    end
+
+    private def find_conflict_rowid(tbl : String, schema : TableSchema, bt : Storage::BTree, codec, row : Row, rowid : Int64, idxs : Array(Int32), hash : Hash(Array(Value), Int64)?) : Int64?
+      vals = idxs.map { |ci| row[ci] }
+      return nil if vals.any?(Nil)
+      # Single-column INTEGER PRIMARY KEY arbiter: probe the rowid btree.
+      if idxs.size == 1 && (pk = schema.pk_idx) && idxs[0] == pk && row[pk].is_a?(Int64)
+        key = codec.encode_key(row[pk].as(Int64))
+        return codec.decode_key(key) if bt.search(key)
+        return nil
+      end
+      # Exact secondary index on the arbiter columns: prefix-probe its btree.
+      @indexes.each do |idx_name, meta|
+        next unless meta.table == tbl && meta.cols.size == idxs.size
+        next unless (0...idxs.size).all? { |i| schema.cols[idxs[i]].name == meta.cols[i] }
+        next if vals.any?(Nil) || vals.any? { |v| v.nil? || !(v.is_a?(Int64) || v.is_a?(String)) }
+        idx_bt = @index_btrees[idx_name]? || next
+        prefix = Storage::RowCodec.encode_index_prefix(vals.map { |cv| conflict_canonical(cv).as(Value) }.as(Array(SQL::Value)))
+        found : Int64? = nil
+        valid = true
+        begin
+          idx_bt.scan_from(prefix) do |ik, _|
+            if ik.size >= prefix.size && ik[0, prefix.size] == prefix
+              found = Storage::RowCodec.decode_index_rowid(ik)
+            end
+            break
+          end
+        rescue Exception
+          valid = false
+        end
+        if valid
+          return found if found
+          # Index was probed and missed; for a non-unique index the arbiter
+          # cannot be proven by absence alone, so fall through to the hash.
+          break if meta.unique
+        end
+      end
+      if h = hash
+        canon = vals.map { |cv| conflict_canonical(cv).as(Value) }
+        return h[canon]?
+      end
+      nil
     end
 
     private def exec_select(stmt : AST::Select, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult

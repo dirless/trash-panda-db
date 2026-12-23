@@ -296,6 +296,7 @@ module TrashPandaDB::SQL
       on_conflict_cols = [] of String
       on_conflict_updates = [] of Tuple(String, AST::Expr)
       on_conflict_where = nil.as(AST::Expr?)
+      on_conflict_nothing = false
       if peek.kind == TokenKind::KwOn
         advance  # ON
         expect_ident("CONFLICT")
@@ -306,23 +307,28 @@ module TrashPandaDB::SQL
         end
         consume(TokenKind::RParen)
         expect_ident("DO")
-        consume(TokenKind::KwUpdate)
-        consume(TokenKind::KwSet)
-        loop do
-          col = consume_ident
-          consume(TokenKind::Eq)
-          on_conflict_updates << {col, parse_expr}
-          break if peek.kind != TokenKind::Comma
+        if peek.kind == TokenKind::Ident && peek.value.upcase == "NOTHING"
           advance
-        end
-        if peek.kind == TokenKind::KwWhere
-          advance
-          on_conflict_where = parse_expr
+          on_conflict_nothing = true
+        else
+          consume(TokenKind::KwUpdate)
+          consume(TokenKind::KwSet)
+          loop do
+            col = consume_ident
+            consume(TokenKind::Eq)
+            on_conflict_updates << {col, parse_expr}
+            break if peek.kind != TokenKind::Comma
+            advance
+          end
+          if peek.kind == TokenKind::KwWhere
+            advance
+            on_conflict_where = parse_expr
+          end
         end
       end
 
       returning = parse_returning
-      AST::Insert.new(conflict, tbl, col_names, value_rows, on_conflict_cols, on_conflict_updates, on_conflict_where, returning)
+      AST::Insert.new(conflict, tbl, col_names, value_rows, on_conflict_cols, on_conflict_updates, on_conflict_where, on_conflict_nothing, returning)
     end
 
     def parse_expr_public : AST::Expr

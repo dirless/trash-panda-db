@@ -164,11 +164,13 @@ module TrashPandaDB::SQL
       getter on_conflict_cols : Array(String)
       getter on_conflict_updates : Array(Tuple(String, Expr))
       getter on_conflict_where : Expr?
+      getter on_conflict_nothing : Bool
       getter returning : Array(SelCol)?
       def initialize(@conflict, @tbl, @col_names, @value_rows,
                      @on_conflict_cols = [] of String,
                      @on_conflict_updates = [] of Tuple(String, Expr),
                      @on_conflict_where = nil,
+                     @on_conflict_nothing = false,
                      @returning = nil); end
     end
 
