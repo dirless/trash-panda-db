@@ -602,5 +602,213 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_nil tree.search(codec.encode_key(501_i64))
     assert_nil tree.search(codec.encode_key(-5_i64))
   end
+
+  # Issue #42: deleting every key must leave an empty, still-searchable
+  # and still-scannable tree (never pointing at a freed page), and the
+  # tree must accept inserts again afterwards.
+  def test_delete_all_leaves_tree_empty_and_searchable
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # Enough entries to force internal levels, so delete-all collapses
+    # internal roots on the way down.
+    n = 500
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(30, (i % 256).to_u8)) }
+    refute_equal TrashPandaDB::Storage::BTREE_PAGE_LEAF, pager.read_page(tree.root_page)[0]
+
+    n.times { |i| tree.delete(codec.encode_key(i.to_i64)) }
+
+    n.times { |i| assert_nil tree.search(codec.encode_key(i.to_i64)) }
+    count = 0
+    tree.scan { |_, _| count += 1 }
+    assert_equal 0, count
+    keys = [] of Int64
+    tree.scan_from(codec.encode_key(0_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert keys.empty?
+    root_page = pager.read_page(tree.root_page)
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_LEAF, root_page[0]
+    assert_equal 0_u16, TrashPandaDB::Storage::PageLayout.leaf_cell_count(root_page)
+
+    tree.insert(codec.encode_key(42_i64), Bytes[7])
+    assert_equal Bytes[7], tree.search(codec.encode_key(42_i64)).not_nil!
+  end
+
+  # Issue #42: delete-all of a single-leaf tree (root-leaf case) keeps
+  # the root page and stays searchable.
+  def test_delete_all_from_single_leaf_keeps_root_page
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    3.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[i.to_u8]) }
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_LEAF, pager.read_page(tree.root_page)[0]
+    3.times { |i| tree.delete(codec.encode_key(i.to_i64)) }
+    assert_equal root, tree.root_page
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_LEAF, pager.read_page(tree.root_page)[0]
+    3.times { |i| assert_nil tree.search(codec.encode_key(i.to_i64)) }
+    tree.insert(codec.encode_key(9_i64), Bytes[9])
+    assert_equal Bytes[9], tree.search(codec.encode_key(9_i64)).not_nil!
+  end
+
+  # Issue #42: deleting the keys of whole leaves returns their pages
+  # (and any collapsed internal pages) to the pager free list, and
+  # re-inserting reuses them instead of growing the file.
+  def test_deletes_free_pages_and_reinsert_reuses_them
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    n = 500
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(30, (i % 256).to_u8)) }
+    pager.commit
+    full_page_count = pager.page_count
+    assert_equal 0_u32, pager.free_list_head
+
+    n.times { |i| tree.delete(codec.encode_key(i.to_i64)) }
+    pager.commit
+    refute_equal 0_u32, pager.free_list_head
+    # Every page except the fresh empty root leaf is back on the free
+    # list (page 1 is the catalog page).
+    free_count = 0
+    no = pager.free_list_head
+    while no != 0
+      free_count += 1
+      no = IO::ByteFormat::LittleEndian.decode(UInt32, pager.read_page(no)[1, 4])
+    end
+    assert_equal full_page_count - 2, free_count.to_u32
+
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(30, (i % 256).to_u8)) }
+    pager.commit
+    assert_equal full_page_count, pager.page_count
+  end
+
+  # Issue #42: emptying a middle leaf splices it out of the sibling
+  # chain in both directions, and scan/search/update keep working
+  # across the seam and at the freed leaf's old key range.
+  def test_empty_leaf_is_unlinked_from_sibling_chain
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    n = 300
+    n.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes.new(50, (i % 256).to_u8)) }
+    # Find the leaf holding the middle key and delete its whole range.
+    mid_leaf = nil.as(UInt32?)
+    no = tree.root_page
+    # Walk the sibling chain from the leftmost leaf to collect leaves.
+    leaves = [] of UInt32
+    tree.scan { |_, _| break }
+    # leftmost_leaf is private; restart the walk from the root's leftmost
+    # descendant by scanning keys per leaf through the public API is
+    # overkill, so instead record the leaf page numbers via the chain
+    # starting at the first leaf found by descending manually.
+    page = pager.read_page(tree.root_page)
+    while page[0] == TrashPandaDB::Storage::BTREE_PAGE_INTERNAL
+      cc = TrashPandaDB::Storage::PageLayout.internal_cell_count(page).to_i
+      no = if cc == 0
+             TrashPandaDB::Storage::PageLayout.internal_rightmost(page)
+           else
+             l, _ = TrashPandaDB::Storage::PageLayout.read_internal_cell(page, TrashPandaDB::Storage::PageLayout.cell_ptr(page, 0).to_i)
+             l
+           end
+      page = pager.read_page(no)
+    end
+    while no != 0
+      leaves << no
+      no = TrashPandaDB::Storage::PageLayout.leaf_next(page)
+      page = pager.read_page(no) if no != 0
+    end
+    refute leaves.empty?
+    mid_idx = leaves.size // 2
+    mid_leaf = leaves[mid_idx]
+    mid_prev = TrashPandaDB::Storage::PageLayout.leaf_prev(pager.read_page(mid_leaf))
+    mid_next = TrashPandaDB::Storage::PageLayout.leaf_next(pager.read_page(mid_leaf))
+    refute_equal 0_u32, mid_prev
+    refute_equal 0_u32, mid_next
+    # Delete every key in the middle leaf.
+    keys_to_delete = [] of Int64
+    leaf_page = pager.read_page(mid_leaf)
+    TrashPandaDB::Storage::PageLayout.leaf_cell_count(leaf_page).to_i.times do |i|
+      off = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf_page, i).to_i
+      k, _ = TrashPandaDB::Storage::PageLayout.read_leaf_cell(leaf_page, off)
+      keys_to_delete << codec.decode_key(k)
+    end
+    refute keys_to_delete.empty?
+    keys_to_delete.each { |k| tree.delete(codec.encode_key(k)) }
+
+    # The middle leaf is freed and unlinked: neighbours point at each
+    # other, and the freed page is on the free list.
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_FREE, pager.read_page(mid_leaf)[0]
+    assert_equal mid_next, TrashPandaDB::Storage::PageLayout.leaf_next(pager.read_page(mid_prev))
+    assert_equal mid_prev, TrashPandaDB::Storage::PageLayout.leaf_prev(pager.read_page(mid_next))
+    # Remaining keys are exactly the non-deleted ones, in order.
+    remaining = [] of Int64
+    tree.scan { |k, _| remaining << codec.decode_key(k) }
+    assert_equal ((0...n).map(&.to_i64) - keys_to_delete), remaining
+    keys_to_delete.each { |k| assert_nil tree.search(codec.encode_key(k)) }
+    tree.update(codec.encode_key(remaining.first), Bytes[0xEE_u8])
+    assert_equal Bytes[0xEE_u8], tree.search(codec.encode_key(remaining.first)).not_nil!
+  end
+
+  # Issue #42: a deterministic pseudo-random insert/delete/update
+  # workload must match a Hash model exactly, including scan ordering
+  # and searches for keys that were deleted (routing through the
+  # separators left behind by freed/collapsed children).
+  def test_random_delete_insert_matches_model
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    rng = Random.new(42)
+    model = {} of Int64 => Bytes
+    key_space = 600
+    val_sizes = [1, 10, 100, 800]
+    3000.times do |step|
+      key = rng.rand(key_space).to_i64
+      case rng.rand(4)
+      when 0 # insert (or failure on duplicate)
+        val = Bytes.new(val_sizes[rng.rand(val_sizes.size)], (rng.rand(256)).to_u8)
+        if model.has_key?(key)
+          assert_raises(TrashPandaDB::Storage::DuplicateKeyError) { tree.insert(codec.encode_key(key), val) }
+        else
+          tree.insert(codec.encode_key(key), val)
+          model[key] = val
+        end
+      when 1 # delete
+        tree.delete(codec.encode_key(key))
+        model.delete(key)
+      when 2 # update (upsert semantics); small values only in this branch:
+             # update_in_leaf cannot split, so growing an existing cell to a
+             # large inline value on a full leaf is a pre-existing limit,
+             # unrelated to delete rebalancing (insert covers large values).
+        val = Bytes.new(val_sizes[rng.rand(2)], (rng.rand(256)).to_u8)
+        tree.update(codec.encode_key(key), val)
+        model[key] = val
+      else # search
+        got = tree.search(codec.encode_key(key))
+        expected = model[key]?
+        if expected.nil?
+          assert_nil got, "step #{step}: key #{key} should be missing"
+        else
+          assert_equal expected, got.not_nil!, "step #{step}: key #{key}"
+        end
+      end
+      if step % 500 == 499
+        scanned = [] of Int64
+        tree.scan { |k, _| scanned << codec.decode_key(k) }
+        assert_equal model.keys.sort, scanned, "step #{step}"
+      end
+    end
+    scanned = [] of Int64
+    tree.scan { |k, _| scanned << codec.decode_key(k) }
+    assert_equal model.keys.sort, scanned
+    model.each do |key, val|
+      assert_equal val, tree.search(codec.encode_key(key)).not_nil!, "key #{key}"
+    end
+    (0...key_space).each do |i|
+      assert_nil tree.search(codec.encode_key(i.to_i64)) unless model.has_key?(i.to_i64)
+    end
+  end
 end
 

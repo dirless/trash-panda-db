@@ -7,6 +7,7 @@ module TrashPandaDB::Storage
 
   class BTree
     getter root_page : UInt32
+    setter root_page : UInt32
 
     # (key, val_or_ptr, overflow?, actual_size)
     # overflow? = false: val_or_ptr is the actual inline value bytes
@@ -71,7 +72,32 @@ module TrashPandaDB::Storage
     end
 
     def delete(key : Bytes) : Nil
-      delete_from_leaf(@root_page, key)
+      # The recursion returns the page that should now occupy @root_page's
+      # slot: itself after an ordinary deletion, the surviving child when
+      # the root internal collapsed (one child left), or 0 when the last
+      # key left and every page on the path emptied. The SQL layer
+      # persists tree.root_page to the catalog at commit time, so the
+      # assignment here is what makes a collapsed root survive reopen;
+      # the freed pages go to the pager free list as usual and are only
+      # durable on commit, so a rollback restores the pre-delete tree
+      # and the pre-delete catalog root together.
+      old_root = @root_page
+      @root_page = delete_recursive(old_root, key)
+      return unless @root_page == 0
+
+      # The tree is empty. A fresh empty leaf must take the root slot so
+      # the tree stays searchable/scannable and never points at a freed
+      # page. Two shapes reach here: the old root was an internal page
+      # that freed itself once its last child emptied (already on the
+      # free list), or the old root was the last leaf, which the leaf
+      # deletion left in place empty and unfreed -- freeing it here
+      # before creating the replacement keeps it from being stranded.
+      # Either way the old root is the free-list head, so allocate_page
+      # hands it straight back: an empty tree keeps its old root page
+      # number and a delete-all/re-insert cycle does not grow the file
+      # by a stranded root page per cycle.
+      @pager.free_page(old_root) if read_page(old_root)[0] == BTREE_PAGE_LEAF
+      @root_page = BTree.create(@pager)
     end
 
     # Replace the value stored under key as a single leaf-cell replacement.
@@ -252,27 +278,165 @@ module TrashPandaDB::Storage
 
     # ── Private: Delete ─────────────────────────────────────────────
 
-    private def delete_from_leaf(page_no : UInt32, key : Bytes) : Nil
+    # Delete `key` from the subtree rooted at page_no and return the page
+    # number that should now occupy page_no's slot in that subtree.
+    #
+    # A leaf that becomes empty is unlinked from the sibling chain and
+    # freed -- but only by the caller, never by itself: the recursion
+    # returns the leaf's own number for an ordinary non-empty deletion,
+    # and 0 ("this slot is now empty") when the leaf (or, at an internal
+    # node, every child) emptied out. The caller that owns the slot
+    # decides what an empty slot means: an internal parent drops the
+    # child (and its separator) and rebuilds itself from the survivors,
+    # freeing itself in turn if no child survives; the top-level delete
+    # keeps the slot and substitutes a fresh empty leaf, so the tree is
+    # never left pointing at a freed page and a root leaf is never freed
+    # out from under the catalog.
+    #
+    # Underfilled-but-nonempty leaves are deliberately left in place.
+    # Separators and sibling links stay valid, so search/scan/update are
+    # unaffected, and sparse leaves cost bytes -- not correctness. What
+    # this fixes is the unbounded case: delete-heavy workloads no longer
+    # accumulate empty leaves (or the internal pages that only pointed
+    # at them) that scans must walk and that never reach the free list.
+    private def delete_recursive(page_no : UInt32, key : Bytes) : UInt32
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_LEAF
-        cc = PageLayout.leaf_cell_count(page).to_i
-        cc.times do |i|
-          offset = PageLayout.cell_ptr(page, i).to_i
-          k, _ = PageLayout.read_leaf_cell(page, offset)
-          if k == key
-            if PageLayout.leaf_cell_is_overflow?(page, offset)
-              free_overflow_chain(PageLayout.leaf_cell_overflow_page_no(page, offset))
-            end
-            PageLayout.leaf_remove_at(page, i)
-            @pager.write_page(page_no, page)
-            return
-          end
-        end
+        delete_from_leaf(page_no, page, key)
       when BTREE_PAGE_INTERNAL
-        child_no = find_child(page, key)
-        delete_from_leaf(child_no, key)
+        delete_from_internal(page_no, page, key)
+      else
+        page_no
       end
+    end
+
+    private def delete_from_leaf(page_no : UInt32, page : Bytes, key : Bytes) : UInt32
+      slot = leaf_find_slot(page, key)
+      return page_no unless slot
+
+      offset = PageLayout.cell_ptr(page, slot).to_i
+      if PageLayout.leaf_cell_is_overflow?(page, offset)
+        free_overflow_chain(PageLayout.leaf_cell_overflow_page_no(page, offset))
+      end
+      PageLayout.leaf_remove_at(page, slot)
+      @pager.write_page(page_no, page)
+      PageLayout.leaf_cell_count(page) == 0 ? 0_u32 : page_no
+    end
+
+    private def delete_from_internal(page_no : UInt32, page : Bytes, key : Bytes) : UInt32
+      cc = PageLayout.internal_cell_count(page).to_i
+      # Snapshot the child list before recursing: the separator layout is
+      # the same structure find_child reads, and rebuild_internal below
+      # consumes exactly this list minus any emptied child. rightmost
+      # leads, so the internal cells' left_children follow in order.
+      children = Array(UInt32).new(cc + 1)
+      separators = Array(Bytes).new(cc)
+      cc.times do |i|
+        left, sep = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, i).to_i)
+        children << left
+        separators << sep.clone
+      end
+      children << PageLayout.internal_rightmost(page)
+
+      target = find_child(page, key)
+      idx = children.index(target) || cc
+      replacement = delete_recursive(target, key)
+      return page_no if replacement == target
+
+      # The targeted child emptied out. Unlinking it from the sibling
+      # chain must happen while its prev/next header bytes are still
+      # readable, i.e. before any free_page on it; and the freed page
+      # must not be reachable from any separator or sibling afterwards.
+      unlink_leaf(target) if replacement == 0
+      # Dropping an emptied child also drops exactly one separator: the
+      # one before the child (its left boundary), or, for the first
+      # child, the one after it (its right boundary). Either way the
+      # surviving separators still equal the first key of the subtree
+      # to their right: the separator at position i is the first key of
+      # child i+1, so removing child idx (not the rightmost) removes
+      # separator idx (the left boundary of the child after it is
+      # unchanged and now precedes the next survivor), and removing the
+      # rightmost child removes the last separator (its left boundary).
+      # rebuild_internal relies on this alignment.
+      if replacement == 0
+        unless separators.empty?
+          separators.delete_at(idx < separators.size ? idx : separators.size - 1)
+        end
+        children.delete_at(idx)
+      else
+        children[idx] = replacement
+      end
+
+      new_children = children.reject { |child| child == 0 }
+      if new_children.empty?
+        @pager.free_page(page_no)
+        return 0_u32
+      end
+      if new_children.size == 1
+        # Collapse: only one child survives, so it takes this page's
+        # slot and this page is freed. A parent internal simply
+        # substitutes the child pointer; at the root, BTree#delete
+        # adopts it as the new root.
+        @pager.free_page(page_no)
+        return new_children.first
+      end
+
+      # Rebuild from the survivors with separator i = first key of
+      # child i+1 (see rebuild_internal). The separators taken from the
+      # old page remain valid for every surviving boundary (see below),
+      # so no separator is recomputed from leaf contents here.
+      rebuild_internal(page_no, new_children, separators)
+      page_no
+    end
+
+    # Splice an (empty) leaf out of the leaf sibling chain. Must be
+    # called before the leaf page is freed, while its prev/next pointers
+    # are still readable. Either neighbour may be absent (first/last
+    # leaf), in which case there is no page to patch on that side.
+    private def unlink_leaf(page_no : UInt32) : Nil
+      page = read_page(page_no)
+      prev_no = PageLayout.leaf_prev(page)
+      next_no = PageLayout.leaf_next(page)
+      if prev_no != 0
+        prev_page = read_page(prev_no)
+        PageLayout.leaf_set_next(prev_page, next_no)
+        @pager.write_page(prev_no, prev_page)
+      end
+      if next_no != 0
+        next_page = read_page(next_no)
+        PageLayout.leaf_set_prev(next_page, prev_no)
+        @pager.write_page(next_no, next_page)
+      end
+      @pager.free_page(page_no)
+    end
+
+    # Rewrite an internal page in place from its surviving children and
+    # the separators between them, packed and compacted exactly like a
+    # split writes its halves (write_cells_to_internal). Compaction
+    # matters: the child's separator cell is dropped along with the
+    # child, and without repacking its bytes would strand space that
+    # internal_has_room? cannot see, eventually forcing a spurious
+    # split of a nearly-empty page.
+    #
+    # Separator i is, by the split invariant documented on
+    # insert_into_internal_page, the first key of the subtree under
+    # child i+1. Dropping a child removes the separator that bounded
+    # the subtree to its left, so the surviving separators still sit
+    # between the surviving neighbouring subtrees and remain correct
+    # boundaries for find_child: a lookup for a key that used to route
+    # into the dropped child now compares against the next separator
+    # and takes the following child, whose keys are all >= that
+    # separator and greater than any key the dropped child held.
+    private def rebuild_internal(page_no : UInt32, children : Array(UInt32), separator_keys : Array(Bytes)) : Nil
+      cells = Array(Tuple(UInt32, Bytes)).new(children.size - 1)
+      (children.size - 1).times do |i|
+        cells << {children[i], separator_keys[i]}
+      end
+      new_page = Bytes.new(PAGE_SIZE.to_i)
+      PageLayout.init_internal(new_page, children.last)
+      write_cells_to_internal(new_page, cells)
+      @pager.write_page(page_no, new_page)
     end
 
     # ── Private: Update (single leaf-cell replacement) ─────────────────────
