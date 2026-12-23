@@ -985,7 +985,6 @@ module RaftNodeServer
     active_handlers = 0
     handlers_mu = Mutex.new
     spawn do
-      begin
       loop do
         sock = client_server.accept?
         unless sock
@@ -1014,7 +1013,6 @@ module RaftNodeServer
         break if client_server.closed?
         log_connection_error(client_server.local_address, "accept", ex)
         sleep 50.milliseconds
-      end
       end
     end
 

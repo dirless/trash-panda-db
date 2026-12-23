@@ -30,7 +30,8 @@ class ComparisonClassesTest < TPDBTest
     refute flag("SELECT 9 = 9.5")
     assert flag("SELECT 9 < 9.5")
     assert flag("SELECT 10.0 > 9")
-    assert flag("SELECT 9223372036854775807 = 9223372036854775807.0")
+    refute flag("SELECT 9223372036854775807 = 9223372036854775807.0")
+    assert flag("SELECT 9223372036854775807 < 9223372036854775807.0")
   end
 
   def test_bool_compares_as_integer

@@ -32,8 +32,12 @@ module TrashPandaDB::SQL
         if peek.kind == TokenKind::Ident && {"IMMEDIATE", "DEFERRED", "EXCLUSIVE"}.includes?(peek.value.upcase)
           advance
         end
+        advance if peek.kind == TokenKind::Ident && peek.value.upcase == "TRANSACTION"
         AST::Begin.new
-      when TokenKind::KwCommit   then advance; AST::Commit.new
+      when TokenKind::KwCommit
+        advance
+        advance if peek.kind == TokenKind::Ident && peek.value.upcase == "TRANSACTION"
+        AST::Commit.new
       when TokenKind::KwRollback then parse_rollback
       when TokenKind::KwSavepoint    then parse_savepoint
       when TokenKind::KwRelease      then parse_release_savepoint
@@ -49,12 +53,12 @@ module TrashPandaDB::SQL
             advance
             advance if peek.kind == TokenKind::Ident && peek.value.upcase == "PLAN"
           end
-          sel = parse_select
+          sel = parse_select_or_with
           return AST::Explain.new(sel)
         end
-        raise "unexpected token '#{peek.value}' (#{peek.kind})"
+        raise DB::Error.new("unexpected token '#{peek.value}' (#{peek.kind})")
       else
-        raise "unexpected token '#{peek.value}' (#{peek.kind})"
+        raise DB::Error.new("unexpected token '#{peek.value}' (#{peek.kind})")
       end
     end
 
@@ -92,13 +96,13 @@ module TrashPandaDB::SQL
               when TokenKind::KwInsert then parse_insert
               when TokenKind::KwUpdate then parse_update
               when TokenKind::KwDelete then parse_delete
-              else raise "expected SELECT, INSERT, UPDATE or DELETE after WITH clause, got '#{peek.value}'"
+              else raise DB::Error.new("expected SELECT, INSERT, UPDATE or DELETE after WITH clause, got '#{peek.value}'")
               end
       AST::With.new(ctes, recursive, inner)
     end
 
     private def parse_pragma : AST::Pragma
-      raise "expected pragma name after PRAGMA" unless peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
+      raise DB::Error.new("expected pragma name after PRAGMA") unless peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
       name = consume_ident.downcase
       arg : String? = nil
       if peek.kind == TokenKind::Eq
@@ -110,7 +114,7 @@ module TrashPandaDB::SQL
         consume(TokenKind::RParen)
       end
       unless peek.kind == TokenKind::Semicolon || peek.kind == TokenKind::Eof
-        raise "unexpected token '#{peek.value}' in PRAGMA statement"
+        raise DB::Error.new("unexpected token '#{peek.value}' in PRAGMA statement")
       end
       AST::Pragma.new(name, arg)
     end
@@ -140,7 +144,7 @@ module TrashPandaDB::SQL
         advance
         parse_create_index(unique)
       else
-        raise "expected INDEX or TABLE after CREATE#{unique ? " UNIQUE" : ""}" if unique
+        raise DB::Error.new("expected INDEX or TABLE after CREATE#{unique ? " UNIQUE" : ""}") if unique
         expect_ident("TABLE")
         parse_create_table_body
       end
@@ -223,7 +227,7 @@ module TrashPandaDB::SQL
             default_expr = parse_expr
           when "CHECK"
             advance
-            raise "expected '(' after CHECK" unless peek.kind == TokenKind::LParen
+            raise DB::Error.new("expected '(' after CHECK") unless peek.kind == TokenKind::LParen
             advance
             check_expr = parse_expr
             consume(TokenKind::RParen)
@@ -303,7 +307,7 @@ module TrashPandaDB::SQL
         case peek.kind
         when TokenKind::KwReplace then advance; conflict = AST::Insert::Conflict::Replace
         when TokenKind::KwIgnore  then advance; conflict = AST::Insert::Conflict::Ignore
-        else raise "expected REPLACE or IGNORE after INSERT OR"
+        else raise DB::Error.new("expected REPLACE or IGNORE after INSERT OR")
         end
       end
 
@@ -321,25 +325,24 @@ module TrashPandaDB::SQL
         consume(TokenKind::RParen)
       end
 
+      value_rows = Array(Array(AST::Expr)).new
+      sel_stmt : AST::SelectStmt? = nil
       if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
         sel_stmt = (peek.kind == TokenKind::KwWith) ? parse_select_or_with : parse_select
-        return AST::Insert.new(conflict, tbl, col_names, [] of Array(AST::Expr), [] of String, [] of Tuple(String, AST::Expr), nil, false, nil, sel_stmt)
-      end
-
-      expect_ident("VALUES")
-
-      value_rows = Array(Array(AST::Expr)).new
-      loop do
-        consume(TokenKind::LParen)
-        row = [parse_expr]
-        while peek.kind == TokenKind::Comma
+      else
+        expect_ident("VALUES")
+        loop do
+          consume(TokenKind::LParen)
+          row = [parse_expr]
+          while peek.kind == TokenKind::Comma
+            advance
+            row << parse_expr
+          end
+          consume(TokenKind::RParen)
+          value_rows << row
+          break if peek.kind != TokenKind::Comma
           advance
-          row << parse_expr
         end
-        consume(TokenKind::RParen)
-        value_rows << row
-        break if peek.kind != TokenKind::Comma
-        advance
       end
 
       on_conflict_cols = [] of String
@@ -377,7 +380,7 @@ module TrashPandaDB::SQL
       end
 
       returning = parse_returning
-      AST::Insert.new(conflict, tbl, col_names, value_rows, on_conflict_cols, on_conflict_updates, on_conflict_where, on_conflict_nothing, returning)
+      AST::Insert.new(conflict, tbl, col_names, value_rows, on_conflict_cols, on_conflict_updates, on_conflict_where, on_conflict_nothing, returning, sel_stmt)
     end
 
     def parse_expr_public : AST::Expr
@@ -424,7 +427,7 @@ module TrashPandaDB::SQL
     private def parse_select_or_with : AST::SelectStmt
       return parse_select unless peek.kind == TokenKind::KwWith
       w = parse_with
-      sel = w.stmt.as?(AST::SelectStmt) || raise "WITH clause in subquery must end with SELECT"
+      sel = w.stmt.as?(AST::SelectStmt) || raise DB::Error.new("WITH clause in subquery must end with SELECT")
       AST::WithSelect.new(w.ctes, w.recursive, sel)
     end
 
@@ -579,7 +582,7 @@ module TrashPandaDB::SQL
         return consume_ident
       end
       # Only consume a plain Ident as an implicit alias — never a keyword.
-      if peek.kind == TokenKind::Ident
+      if peek.kind == TokenKind::Ident && !{"RETURNING", "CONFLICT", "USING"}.includes?(peek.value.upcase)
         return advance.value
       end
       nil
@@ -602,7 +605,7 @@ module TrashPandaDB::SQL
       if peek.kind == TokenKind::KwAs
         advance
         alias_name = consume_ident
-      elsif peek.kind == TokenKind::Ident && !next_is_comma_or_from_or_end
+      elsif peek.kind == TokenKind::Ident && !next_is_comma_or_from_or_end && !{"RETURNING", "CONFLICT", "USING"}.includes?(peek.value.upcase)
         # bare alias without AS
         alias_name = advance.value
       end
@@ -649,7 +652,7 @@ module TrashPandaDB::SQL
       left = continue_comparison(left)
       while peek.kind == TokenKind::KwAnd
         advance
-        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_comparison)
+        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_not)
       end
       while peek.kind == TokenKind::KwOr
         advance
@@ -659,10 +662,10 @@ module TrashPandaDB::SQL
     end
 
     private def parse_and_tail : AST::Expr
-      left = parse_comparison
+      left = parse_not
       while peek.kind == TokenKind::KwAnd
         advance
-        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_comparison)
+        left = AST::BinOp.new(AST::BinOp::Op::And, left, parse_not)
       end
       left
     end
@@ -1045,13 +1048,14 @@ module TrashPandaDB::SQL
         return AST::AlterRenameColumn.new(old_col, new_col)
       end
 
-      raise "expected ADD, DROP, or RENAME after ALTER TABLE #{peek.value}"
+      raise DB::Error.new("expected ADD, DROP, or RENAME after ALTER TABLE #{peek.value}")
     end
 
     # ── ROLLBACK / SAVEPOINT ──────────────────────────────────────────────────
 
     private def parse_rollback : AST::Stmt
       consume(TokenKind::KwRollback)
+      advance if peek.kind == TokenKind::Ident && peek.value.upcase == "TRANSACTION"
       if peek.kind == TokenKind::KwTo
         advance
         # optional SAVEPOINT keyword
@@ -1090,13 +1094,22 @@ module TrashPandaDB::SQL
     end
 
     private def parse_and : AST::Expr
-      left = parse_comparison
+      left = parse_not
       while peek.kind == TokenKind::KwAnd
         advance
-        right = parse_comparison
+        right = parse_not
         left = AST::BinOp.new(AST::BinOp::Op::And, left, right)
       end
       left
+    end
+
+    private def parse_not : AST::Expr
+      if peek.kind == TokenKind::KwNot
+        advance
+        AST::UnaryNot.new(parse_not)
+      else
+        parse_comparison
+      end
     end
 
     # ── Arithmetic (additive / multiplicative / unary) ──────────────────────
@@ -1193,9 +1206,6 @@ module TrashPandaDB::SQL
 
     private def parse_unary : AST::Expr
       case peek.kind
-      when TokenKind::KwNot
-        advance
-        AST::UnaryNot.new(parse_unary)
       when TokenKind::Minus
         advance
         if peek.kind == TokenKind::IntLit && peek.value == "9223372036854775808"
@@ -1331,6 +1341,10 @@ module TrashPandaDB::SQL
         consume(TokenKind::RParen)
         return AST::InExpr.new(left, [] of AST::Expr, sub, negated)
       end
+      if peek.kind == TokenKind::RParen
+        consume(TokenKind::RParen)
+        return AST::InExpr.new(left, [] of AST::Expr, nil, negated)
+      end
       values = [parse_expr] of AST::Expr
       while peek.kind == TokenKind::Comma
         advance
@@ -1366,6 +1380,7 @@ module TrashPandaDB::SQL
         name = peek.value
         advance
         if peek.kind == TokenKind::Dot
+          advance
           col = consume_ident
           return AST::ColRef.new(name, col, false)
         end
@@ -1400,10 +1415,11 @@ module TrashPandaDB::SQL
         elsif v = tok.value.to_i64?
           AST::Lit.new(v.as(Value))
         else
-          AST::Lit.new(tok.value.to_f64.as(Value))
+          AST::Lit.new((tok.value.to_f64? || Float64::INFINITY).as(Value))
         end
       when TokenKind::FloatLit
-        tok = advance; AST::Lit.new(tok.value.to_f64.as(Value))
+        tok = advance
+        AST::Lit.new((tok.value.to_f64? || Float64::INFINITY).as(Value))
       when TokenKind::HexBlob
         tok = advance; AST::Lit.new(tok.value.to_slice.as(Value))
       when TokenKind::StrLit
@@ -1429,13 +1445,14 @@ module TrashPandaDB::SQL
           parse_fn_call_args(name, allow_subquery: true)
         elsif peek.kind == TokenKind::Dot
           advance
+          col_quoted = peek.kind == TokenKind::QuotedIdent
           col = consume_ident
-          AST::ColRef.new(name, col, quoted)
+          AST::ColRef.new(name, col, col_quoted)
         else
           AST::ColRef.new(nil, name, quoted)
         end
       else
-        raise "unexpected token '#{peek.value}' (#{peek.kind}) while parsing expression"
+        raise DB::Error.new("unexpected token '#{peek.value}' (#{peek.kind}) while parsing expression")
       end
     end
 
@@ -1452,7 +1469,7 @@ module TrashPandaDB::SQL
         consume_kw(TokenKind::KwThen)
         whens << {cond, parse_expr}
       end
-      raise "CASE expression requires at least one WHEN" if whens.empty?
+      raise DB::Error.new("CASE expression requires at least one WHEN") if whens.empty?
       else_expr : AST::Expr? = nil
       if peek.kind == TokenKind::KwElse
         advance
@@ -1572,15 +1589,14 @@ module TrashPandaDB::SQL
         advance if peek.kind == TokenKind::Ident && peek.value.upcase == "ROW"
         return AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
       end
-      sign = 1.0
       if peek.kind == TokenKind::Minus
-        advance
-        sign = -1.0
+        raise DB::Error.new("window frame offset must be non-negative")
       elsif peek.kind == TokenKind::Plus
         advance
       end
       n = if peek.kind == TokenKind::IntLit || peek.kind == TokenKind::FloatLit
-            advance.value.to_f64 * sign
+            text = advance.value
+            text.to_f64? || Float64::INFINITY
           else
             0.0
           end
@@ -1606,7 +1622,7 @@ module TrashPandaDB::SQL
 
     private def consume(kind : TokenKind) : Token
       tok = peek
-      raise "expected #{kind} got #{tok.kind} ('#{tok.value}')" unless tok.kind == kind
+      raise DB::Error.new("expected #{kind} got #{tok.kind} ('#{tok.value}')") unless tok.kind == kind
       advance
     end
 
@@ -1621,7 +1637,7 @@ module TrashPandaDB::SQL
         advance
         tok.value
       else
-        raise "expected identifier, got #{tok.kind} ('#{tok.value}')"
+        raise DB::Error.new("expected identifier, got #{tok.kind} ('#{tok.value}')")
       end
     end
 
@@ -1660,19 +1676,22 @@ module TrashPandaDB::SQL
       elsif keyword_as_ident?(tok.kind) && tok.value.upcase == word
         advance
       else
-        raise "expected '#{word}', got '#{tok.value}'"
+        raise DB::Error.new("expected '#{word}', got '#{tok.value}'")
       end
     end
 
     # Consumes "AS type" after the expression inside CAST(expr AS type).
     # Returns the uppercased type name, or nil if the syntax is absent.
     private def consume_cast_as : String?
-      return nil unless peek.kind == TokenKind::KwAs
+      raise DB::Error.new("CAST requires AS <type>") unless peek.kind == TokenKind::KwAs
       advance
       if peek.kind == TokenKind::Ident || keyword_as_ident?(peek.kind)
         type_name = peek.value.upcase
         advance
+        skip_paren_group if peek.kind == TokenKind::LParen
         type_name
+      else
+        raise DB::Error.new("expected type name after CAST AS")
       end
     end
 

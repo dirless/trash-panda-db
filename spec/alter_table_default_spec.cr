@@ -184,7 +184,7 @@ class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
           i INTEGER DEFAULT -3+1,
           j INTEGER DEFAULT ~0
         )
-      SQL
+        SQL
     end
     with_db_no_delete do |db|
       db.exec "INSERT INTO d (id) VALUES (1)"
@@ -214,7 +214,7 @@ class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
           f INTEGER DEFAULT NULL IS NULL,
           g INTEGER DEFAULT NULL IS NOT NULL
         )
-      SQL
+        SQL
     end
     with_db_no_delete do |db|
       db.exec "INSERT INTO d (id) VALUES (1)"

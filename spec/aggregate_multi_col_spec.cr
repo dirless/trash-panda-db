@@ -32,7 +32,7 @@ class AggregateMultiColTest < TPDBTest
       rows = db.query_all("SELECT v, COUNT(*) FROM t", as: {Int64, Int64})
       assert_equal 1, rows.size
       assert_equal 2_i64, rows[0][1]
-      assert rows[0][0] == 10_i64 || rows[0][0] == 20_i64
+      assert(rows[0][0] == 10_i64 || rows[0][0] == 20_i64)
     end
   end
 

@@ -2697,20 +2697,18 @@ module TrashPandaDB::Replication
       end
       return if already
       spawn do
-        begin
-          infos = Socket::Addrinfo.resolve(host, port, type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
-          info = infos.find { |i| !i.ip_address.address.includes?(':') } || infos.first?
-          if info
-            @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host] = info.ip_address.address }
-          end
-        rescue
-          # Unresolvable right now (dead peer's DNS name, NXDOMAIN during
-          # rollout, ...). The host leaves @resolving_peers below, so the
-          # next dial retries; elections meanwhile proceed on cached
-          # peers / majority without this one.
-        ensure
-          @resolving_peers_mu.synchronize { @resolving_peers.delete(host) }
+        infos = Socket::Addrinfo.resolve(host, port, type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
+        info = infos.find { |i| !i.ip_address.address.includes?(':') } || infos.first?
+        if info
+          @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host] = info.ip_address.address }
         end
+      rescue
+        # Unresolvable right now (dead peer's DNS name, NXDOMAIN during
+        # rollout, ...). The host leaves @resolving_peers below, so the
+        # next dial retries; elections meanwhile proceed on cached
+        # peers / majority without this one.
+      ensure
+        @resolving_peers_mu.synchronize { @resolving_peers.delete(host) }
       end
     end
 
