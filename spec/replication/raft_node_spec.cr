@@ -63,10 +63,32 @@ private def wait_role(node : RaftNode, role : Role, timeout_ms : Int32 = 2000) :
   false
 end
 
+# Poll the block until it returns true, or the generous deadline expires.
+# Exceptions are swallowed while polling (e.g. a table that replication
+# has not created yet) so callers can simply assert on the returned Bool.
+private def wait_until(timeout_ms : Int32 = 6000, &block : -> Bool) : Bool
+  deadline = Time.instant + timeout_ms.milliseconds
+  while Time.instant < deadline
+    begin
+      return true if block.call
+    rescue
+    end
+    sleep 25.milliseconds
+  end
+  false
+end
+
 class RaftNodeSingleNodeNoPeersTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
   def test_immediately_becomes_leader_with_no_peers
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
     node.start
     assert wait_role(node, Role::Leader, 5000)
     node.stop
@@ -75,6 +97,7 @@ class RaftNodeSingleNodeNoPeersTest < TPDBTest
   def test_can_propose_a_write_and_query_the_result
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
     node.start
     assert wait_role(node, Role::Leader, 5000)
 
@@ -110,9 +133,16 @@ class RaftNodeErrorHandlingTest < TPDBTest
 end
 
 class RaftNodeInlineArgsValueCoercionTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
   def test_inlines_all_sql_value_types_into_sql_text
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
     node.start
     wait_role(node, Role::Leader, 5000)
 
@@ -142,9 +172,16 @@ class RaftNodeInlineArgsValueCoercionTest < TPDBTest
 end
 
 class RaftNodeMultipleSequentialProposalsTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
   def test_commits_all_proposals_in_order
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
     node.start
     wait_role(node, Role::Leader, 5000)
 
@@ -159,6 +196,12 @@ class RaftNodeMultipleSequentialProposalsTest < TPDBTest
 end
 
 class RaftNodeVacuumTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+    system("rm -rf /tmp/raft_vacuum_#{Process.pid}") rescue nil
+  end
   def test_proposing_vacuum_on_a_file_backed_single_node_cluster_shrinks_the_file_and_keeps_data_queryable
     dd = "/tmp/raft_vacuum_#{Process.pid}"
     system("rm -rf #{dd}") rescue nil
@@ -167,6 +210,7 @@ class RaftNodeVacuumTest < TPDBTest
 
     db   = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(db_path))
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, data_dir: dd)
+    @node = node
     node.start
     wait_role(node, Role::Leader, 5000)
 
@@ -190,7 +234,14 @@ class RaftNodeVacuumTest < TPDBTest
 end
 
 class RaftNode3NodeClusterTest < TPDBTest
+  @setups : Array(NodeSetup) = [] of NodeSetup
+  @setups2 : Array(NodeSetup) = [] of NodeSetup
+  @extra_node : RaftNode?
+
   def teardown
+    @setups.each { |s| s.node.stop rescue nil }
+    @setups2.each { |s| s.node.stop rescue nil }
+    @extra_node.try &.stop rescue nil
     tmp_dirs.each { |d| system("rm -rf #{d}") rescue nil }
   end
 
@@ -200,6 +251,7 @@ class RaftNode3NodeClusterTest < TPDBTest
 
   def test_elects_exactly_one_leader
     setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
     setups.each { |s| s.node.start }
 
     leader_setup = wait_for_leader(setups, 6000)
@@ -213,6 +265,7 @@ class RaftNode3NodeClusterTest < TPDBTest
 
   def test_replicates_a_write_to_all_nodes
     setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
     setups.each { |s| s.node.start }
 
     leader_setup = wait_for_leader(setups, 6000)
@@ -223,7 +276,12 @@ class RaftNode3NodeClusterTest < TPDBTest
     leader.propose("INSERT INTO kv VALUES ('hello', 'world')")
 
     # Give followers time to apply
-    sleep 200.milliseconds
+    assert(wait_until(6000) do
+      setups.all? do |s|
+        r = s.db.execute("SELECT v FROM kv WHERE k = 'hello'", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == "world"
+      end
+    end)
 
     setups.each do |s|
       result = s.db.execute("SELECT v FROM kv WHERE k = 'hello'", [] of TrashPandaDB::SQL::Value)
@@ -236,6 +294,7 @@ class RaftNode3NodeClusterTest < TPDBTest
 
   def test_leader_steps_down_when_it_receives_a_higher_term_requestvote
     setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
     setups.each { |s| s.node.start }
 
     leader_setup = wait_for_leader(setups, 6000)
@@ -254,7 +313,7 @@ class RaftNode3NodeClusterTest < TPDBTest
     sock.close
 
     # Leader should have stepped down to Follower with updated term.
-    sleep 100.milliseconds
+    assert wait_until(6000) { leader.role == Role::Follower && leader.current_term == high_term }
     assert_equal Role::Follower, leader.role
     assert_equal high_term, leader.current_term
 
@@ -263,6 +322,7 @@ class RaftNode3NodeClusterTest < TPDBTest
 
   def test_slow_follower_catches_up_after_lag
     setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
     setups.each { |s| s.node.start }
 
     leader_setup = wait_for_leader(setups, 6000)
@@ -276,7 +336,12 @@ class RaftNode3NodeClusterTest < TPDBTest
     # Write while laggard is offline (majority = leader + other follower).
     leader.propose("CREATE TABLE catchup (n INTEGER)")
     5.times { |i| leader.propose("INSERT INTO catchup VALUES (#{i})") }
-    sleep 200.milliseconds
+    assert(wait_until(6000) do
+      setups.reject { |s| s == laggard }.all? do |s|
+        r = s.db.execute("SELECT COUNT(*) FROM catchup", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == 5_i64
+      end
+    end)
 
     # Restart the laggard — it should catch up via AppendEntries.
     ports = setups.map(&.port)
@@ -289,8 +354,13 @@ class RaftNode3NodeClusterTest < TPDBTest
       peers:       peer_specs.reject { |s| s.starts_with?("n#{laggard_i + 1}=") },
       sql_db:      new_db
     )
+    @extra_node = new_node
     new_node.start
-    sleep 600.milliseconds  # wait for heartbeats to replicate all entries
+    # Wait for heartbeats to replicate all entries
+    assert(wait_until(6000) do
+      r = new_db.execute("SELECT COUNT(*) FROM catchup", [] of TrashPandaDB::SQL::Value)
+      r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == 5_i64
+    end)
 
     r = new_db.execute("SELECT COUNT(*) FROM catchup", [] of TrashPandaDB::SQL::Value)
     count = r.as(TrashPandaDB::SQL::QueryResult).rows.first.first
@@ -303,6 +373,7 @@ class RaftNode3NodeClusterTest < TPDBTest
   def test_persists_state_and_recovers_after_restart
     dirs = tmp_dirs
     setups = build_cluster(3, dirs)
+    @setups = setups
     setups.each { |s| s.node.start }
 
     leader_setup = wait_for_leader(setups, 6000)
@@ -312,7 +383,12 @@ class RaftNode3NodeClusterTest < TPDBTest
     leader.propose("CREATE TABLE persist_test (id INTEGER PRIMARY KEY, val TEXT)")
     leader.propose("INSERT INTO persist_test VALUES (1, 'survived')")
 
-    sleep 200.milliseconds
+    assert(wait_until(6000) do
+      setups.all? do |s|
+        r = s.db.execute("SELECT val FROM persist_test WHERE id = 1", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == "survived"
+      end
+    end)
     setups.each { |s| s.node.stop }
 
     # Rebuild cluster from same data dirs
@@ -332,12 +408,18 @@ class RaftNode3NodeClusterTest < TPDBTest
       NodeSetup.new(node, db, ports[i])
     end
 
+    @setups2 = setups2
     setups2.each { |s| s.node.start }
     refute_nil wait_for_leader(setups2, 6000)
 
     # Reapply committed log entries to the new DBs via the new leader
     leader2 = setups2.find { |s| s.node.role == Role::Leader }.not_nil!.node
-    sleep 300.milliseconds
+    assert(wait_until(6000) do
+      setups2.all? do |s|
+        r = s.db.execute("SELECT val FROM persist_test WHERE id = 1", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == "survived"
+      end
+    end)
 
     setups2.each do |s|
       result = s.db.execute("SELECT val FROM persist_test WHERE id = 1", [] of TrashPandaDB::SQL::Value)
@@ -350,6 +432,11 @@ class RaftNode3NodeClusterTest < TPDBTest
 end
 
 class RaftNodeClusterMembershipChangesTest < TPDBTest
+  @tracked_nodes : Array(RaftNode) = [] of RaftNode
+
+  def teardown
+    @tracked_nodes.each { |n| n.stop rescue nil }
+  end
   def test_propose_add_node_raises_when_not_leader
     db   = TrashPandaDB::SQL::Database.new
     node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
@@ -362,6 +449,7 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
     db   = TrashPandaDB::SQL::Database.new
     port = find_free_port
     node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @tracked_nodes << node
     node.start
     assert wait_role(node, Role::Leader, 5000)
     assert_raises_matching(DB::Error, /already a cluster member/) do
@@ -375,6 +463,7 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
     db1    = TrashPandaDB::SQL::Database.new
     port1  = find_free_port
     node1  = RaftNode.new("n1", "127.0.0.1:#{port1}", [] of String, sql_db: db1)
+    @tracked_nodes << node1
     node1.start
     assert wait_role(node1, Role::Leader, 5000)
 
@@ -391,6 +480,7 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
       sql_db:      db2,
       joining:     true
     )
+    @tracked_nodes << node2
     node2.start
 
     # Leader admits n2.
@@ -400,7 +490,10 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
     node2.finish_joining
 
     # Give n2 time to catch up via heartbeats.
-    sleep 300.milliseconds
+    assert(wait_until(6000) do
+      r = db2.execute("SELECT id FROM t", [] of TrashPandaDB::SQL::Value)
+      r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == 1_i64
+    end)
 
     result = db2.execute("SELECT id FROM t", [] of TrashPandaDB::SQL::Value)
     rows = result.as(TrashPandaDB::SQL::QueryResult).rows
@@ -414,10 +507,16 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
 end
 
 class RaftNodeEncryptedClusterChaCha20Poly1305Test < TPDBTest
+  @setups : Array(NodeSetup) = [] of NodeSetup
+
+  def teardown
+    @setups.each { |s| s.node.stop rescue nil }
+  end
   def test_proposes_and_queries_across_all_nodes_with_a_shared_key
     key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
     cipher = Cipher.new(key)
     nodes = build_cluster(3, [nil, nil, nil], cipher)
+    @setups = nodes
     nodes.each(&.node.start)
 
     leader_setup = wait_for_leader(nodes)
@@ -428,7 +527,12 @@ class RaftNodeEncryptedClusterChaCha20Poly1305Test < TPDBTest
     leader.propose("INSERT INTO enc_test VALUES (1, 'hello')")
     leader.propose("INSERT INTO enc_test VALUES (2, 'world')")
 
-    sleep 150.milliseconds
+    assert(wait_until(6000) do
+      nodes.all? do |ns|
+        r = ns.db.execute("SELECT COUNT(*) FROM enc_test", [] of TrashPandaDB::SQL::Value)
+        r.as(TrashPandaDB::SQL::QueryResult).rows.first.first == 2_i64
+      end
+    end)
 
     result = leader.query("SELECT val FROM enc_test ORDER BY id")
     assert_equal 2, result.rows.size
