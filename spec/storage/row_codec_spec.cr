@@ -375,9 +375,9 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   def test_index_key_round_trips_rowid_for_int_and_text
     int_key = RC.encode_index_key(42_i64.as(TrashPandaDB::SQL::Value), 7_i64)
     assert_equal 7_i64, RC.decode_index_rowid(int_key)
-    assert_equal 16, int_key.size
-    assert_equal RC.encode_index_prefix(42_i64.as(TrashPandaDB::SQL::Value)).to_a, int_key[0, 8].to_a
-    assert_equal RC.encode_key(7_i64).to_a, int_key[8, 8].to_a
+    assert_equal 17, int_key.size
+    assert_equal RC.encode_index_prefix(42_i64.as(TrashPandaDB::SQL::Value)).to_a, int_key[0, 9].to_a
+    assert_equal RC.encode_key(7_i64).to_a, int_key[9, 8].to_a
 
     text_key = RC.encode_index_key("abc".as(TrashPandaDB::SQL::Value), -3_i64)
     assert_equal(-3_i64, RC.decode_index_rowid(text_key))
@@ -395,16 +395,67 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
     assert_equal 8, empty_key.size
   end
 
-  def test_index_key_rejects_unsupported_value_types
-    assert_raises_matching(DB::Error, /unsupported index column type/) do
-      RC.encode_index_key(3.14_f64.as(TrashPandaDB::SQL::Value), 1_i64)
-    end
-    assert_raises_matching(DB::Error, /unsupported index column type/) do
-      RC.encode_index_key(nil.as(TrashPandaDB::SQL::Value), 1_i64)
-    end
-    assert_raises_matching(DB::Error, /unsupported index column type/) do
-      RC.encode_index_key(Bytes[1_u8].as(TrashPandaDB::SQL::Value), 1_i64)
-    end
+  def test_index_key_supports_float_null_and_blob
+    float_key = RC.encode_index_key(3.14_f64.as(TrashPandaDB::SQL::Value), 1_i64)
+    assert_equal 1_i64, RC.decode_index_rowid(float_key)
+    assert_equal RC.encode_index_prefix(3.14_f64.as(TrashPandaDB::SQL::Value)) + RC.encode_key(1_i64), float_key
+
+    null_key = RC.encode_index_key(nil.as(TrashPandaDB::SQL::Value), 1_i64)
+    assert_equal 1_i64, RC.decode_index_rowid(null_key)
+    assert_equal Bytes[0_u8], RC.encode_index_prefix(nil.as(TrashPandaDB::SQL::Value))
+
+    blob_key = RC.encode_index_key(Bytes[1_u8].as(TrashPandaDB::SQL::Value), 1_i64)
+    assert_equal 1_i64, RC.decode_index_rowid(blob_key)
+    assert_equal RC.encode_index_prefix(Bytes[1_u8].as(TrashPandaDB::SQL::Value)) + RC.encode_key(1_i64), blob_key
+
+    bool_key = RC.encode_index_key(true.as(TrashPandaDB::SQL::Value), 9_i64)
+    assert_equal 9_i64, RC.decode_index_rowid(bool_key)
+    assert_equal RC.encode_index_key(1_i64.as(TrashPandaDB::SQL::Value), 9_i64), bool_key
+  end
+
+  def test_index_key_orders_across_storage_classes
+    prefix = ->(v : TrashPandaDB::SQL::Value) { RC.encode_index_prefix(v) }
+    null_p = prefix.call(nil.as(TrashPandaDB::SQL::Value))
+    assert null_p < prefix.call((-1_i64).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((-1_i64).as(TrashPandaDB::SQL::Value)) < prefix.call((0_i64).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((-1.5_f64).as(TrashPandaDB::SQL::Value)) < prefix.call((0_i64).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((0_i64).as(TrashPandaDB::SQL::Value)) < prefix.call((2_i64).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((2_i64).as(TrashPandaDB::SQL::Value)) < prefix.call(2.5_f64.as(TrashPandaDB::SQL::Value))
+    assert prefix.call(2.5_f64.as(TrashPandaDB::SQL::Value)) < prefix.call((3_i64).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((3_i64).as(TrashPandaDB::SQL::Value)) < prefix.call("a".as(TrashPandaDB::SQL::Value))
+    assert prefix.call("a".as(TrashPandaDB::SQL::Value)) < prefix.call("b".as(TrashPandaDB::SQL::Value))
+    assert prefix.call("b".as(TrashPandaDB::SQL::Value)) < prefix.call(Bytes[0_u8].as(TrashPandaDB::SQL::Value))
+    assert_equal prefix.call((2_i64).as(TrashPandaDB::SQL::Value)), prefix.call(2.0_f64.as(TrashPandaDB::SQL::Value))
+    assert_equal prefix.call(false.as(TrashPandaDB::SQL::Value)), prefix.call((0_i64).as(TrashPandaDB::SQL::Value))
+    assert_equal prefix.call(Float64::INFINITY.as(TrashPandaDB::SQL::Value)), prefix.call(Float64::NAN.as(TrashPandaDB::SQL::Value))
+    assert prefix.call((-Float64::INFINITY).as(TrashPandaDB::SQL::Value)) < prefix.call((Int64::MIN).as(TrashPandaDB::SQL::Value))
+    assert prefix.call((Int64::MAX).as(TrashPandaDB::SQL::Value)) < prefix.call(Float64::INFINITY.as(TrashPandaDB::SQL::Value))
+  end
+
+  def test_index_key_escapes_embedded_nuls_without_terminator_collision
+    a = RC.encode_index_prefix("a\u0000".as(TrashPandaDB::SQL::Value))
+    b = RC.encode_index_prefix("a\u0000b".as(TrashPandaDB::SQL::Value))
+    c = RC.encode_index_prefix("a".as(TrashPandaDB::SQL::Value))
+    assert c < a
+    assert a < b
+    refute_equal a, b
+    blob_a = RC.encode_index_prefix(Bytes[0_u8, 0_u8].as(TrashPandaDB::SQL::Value))
+    blob_b = RC.encode_index_prefix(Bytes[0_u8].as(TrashPandaDB::SQL::Value))
+    assert blob_b < blob_a
+  end
+
+  def test_index_key_legacy_untagged_layout_is_distinguishable_after_migration
+    # Pre-v6 keys were raw big-endian Int64 / raw text bytes with a raw
+    # two's-complement rowid suffix; the tagged encoding must not collide
+    # with either or reuse their order.
+    legacy_int = IO::Memory.new.tap { |io| io.write_bytes(42_i64, IO::ByteFormat::BigEndian); io.write_bytes(7_i64, IO::ByteFormat::BigEndian) }.to_slice
+    new_int = RC.encode_index_key(42_i64.as(TrashPandaDB::SQL::Value), 7_i64)
+    refute_equal legacy_int, new_int
+    assert_equal RC.encode_key(7_i64).to_a, new_int[new_int.size - 8, 8].to_a
+    # The legacy suffix decodes via decode_key_legacy, which is what makes
+    # the open-time index rebuild (not a decode migration) sufficient.
+    assert_equal 7_i64, RC.decode_key_legacy(legacy_int[8, 8])
+    assert_equal 7_i64, RC.decode_index_rowid(new_int)
   end
 
   def test_decode_index_rowid_rejects_short_key

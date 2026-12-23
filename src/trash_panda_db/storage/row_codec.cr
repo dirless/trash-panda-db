@@ -215,16 +215,106 @@ module TrashPandaDB::Storage
       io.to_slice
     end
 
+    # Index-key value encoding (DB_VERSION 6+).
+    #
+    # Every value starts with a storage-class tag so binary key order matches
+    # compare_values' SQLite ordering (NULL < numeric < text < blob), and
+    # numerics share one order-preserving payload so Int64, Float64, and
+    # Bool (as 0/1) interleave by value instead of grouping by type:
+    #
+    #   tag 0x00 NULL   (no payload)
+    #   tag 0x10 numeric (see encode_ordered_number)
+    #   tag 0x20 text   (UTF-8 bytes, 0x00 escaped as 0x00 0xFF, then 0x00 0x00 terminator)
+    #   tag 0x30 blob   (same escaping/terminator as text)
+    #
+    # The pre-v6 format had no tags: Int64 was raw big-endian and Text was
+    # raw bytes + 0x00.  Those keys cannot be distinguished from the new
+    # format by content alone, which is why the version bump is paired with
+    # an index rebuild on open (see Database#rebuild_legacy_indexes and
+    # Pager#stamped_version) rather than a try-to-decode migration.
+    IDX_TAG_NULL    = 0x00_u8
+    IDX_TAG_NUMBER  = 0x10_u8
+    IDX_TAG_TEXT    = 0x20_u8
+    IDX_TAG_BLOB    = 0x30_u8
+
     private def self.encode_index_val(io : IO, val : SQL::Value) : Nil
       case val
+      when Nil
+        io.write_byte(IDX_TAG_NULL)
+      when Bool
+        encode_ordered_number(io, val ? 1_i64 : 0_i64)
       when Int64
-        io.write_bytes(val, IO::ByteFormat::BigEndian)
+        encode_ordered_number(io, val)
+      when Float64
+        encode_ordered_float(io, val)
       when String
-        io.write(val.to_slice)
-        io.write_byte(0_u8)
+        io.write_byte(IDX_TAG_TEXT)
+        write_escaped(io, val.to_slice)
+      when Bytes
+        io.write_byte(IDX_TAG_BLOB)
+        write_escaped(io, val)
       else
         raise DB::Error.new("unsupported index column type: #{val.class}")
       end
+    end
+
+    # Escape 0x00 as 0x00 0xFF and terminate with 0x00 0x00, so embedded
+    # NULs cannot be confused with the end of the value and lexicographic
+    # byte order matches the decoded value's byte order.
+    private def self.write_escaped(io : IO, bytes : Bytes) : Nil
+      bytes.each do |b|
+        if b == 0_u8
+          io.write_byte(0_u8)
+          io.write_byte(0xFF_u8)
+        else
+          io.write_byte(b)
+        end
+      end
+      io.write_byte(0_u8)
+      io.write_byte(0_u8)
+    end
+
+    # All numerics share one payload: the order-preserving transform of the
+    # value's Float64 bits (flip sign bit for non-negative, flip all bits
+    # for negative), written big-endian.  Int64 and Bool convert through
+    # Float64 first, so 2, 2.0, and true-as-1 encode identically and mixed
+    # INTEGER/REAL columns interleave by value under range scans, matching
+    # compare_numeric's Float64 comparison.  The cost is precision beyond
+    # 2^53 for very large Int64s: distinct integers there can share a key
+    # prefix (and compare equal), but they still sort by their rounded
+    # value and SQLite itself compares INTEGER vs REAL through Float64, so
+    # this only mirrors the engine's own comparison semantics.  Equality
+    # probes always re-check the full WHERE against the fetched row, so a
+    # shared prefix can over-match, never under-match.  NaN would sort
+    # after +Inf via its bits; it is normalized to +Inf so it cannot alias
+    # a distinct real key in an unbounded way.
+    private def self.encode_ordered_number(io : IO, val : Int64) : Nil
+      io.write_byte(IDX_TAG_NUMBER)
+      write_ordered_bits(io, val.to_f64)
+    end
+
+    private def self.encode_ordered_float(io : IO, val : Float64) : Nil
+      io.write_byte(IDX_TAG_NUMBER)
+      write_ordered_bits(io, val.nan? ? Float64::INFINITY : val)
+    end
+
+    private def self.write_ordered_bits(io : IO, val : Float64) : Nil
+      # Big-endian IEEE-754 bytes compare in double order once the sign bit
+      # is flipped for non-negative values and every bit flipped for
+      # negative ones (sign-magnitude doubles).  Bytes are transformed
+      # in place so no Float64 bit-cast is needed.
+      buf_io = IO::Memory.new
+      buf_io.write_bytes(val, IO::ByteFormat::BigEndian)
+      buf = buf_io.to_slice.dup
+      if (buf[0] & 0x80_u8) != 0
+        # Negative doubles are sign-magnitude: complementing every bit
+        # reverses magnitude order back into ascending order, and the
+        # complemented sign bit (now 0) keeps negatives below positives.
+        buf.each_with_index { |b, i| buf[i] = b ^ 0xFF_u8 }
+      else
+        buf[0] |= 0x80_u8
+      end
+      io.write(buf)
     end
 
     # Extract the rowid from the last 8 bytes of an index key.

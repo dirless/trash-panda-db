@@ -11,7 +11,7 @@ module TrashPandaDB::Storage
   PAGE_CACHE_MAX_PAGES = 1024_u32
   DB_MAGIC             = "TPANDADB"
   WAL_MAGIC    = "TPANDAWL"
-  DB_VERSION   = 5_u32
+  DB_VERSION   = 6_u32
 
   # DB file header layout (64 bytes total):
   #   0..7   magic (8 bytes)
@@ -102,6 +102,7 @@ module TrashPandaDB::Storage
   DB_VERSION_OVERFLOW = 3_u32   # B+ tree format with overflow page support
   DB_VERSION_WAL_CRC  = 4_u32   # same pages as v3; WAL frames gain a CRC32
   DB_VERSION_KEY_ORDER = 5_u32  # rowid/index keys flip sign bit (order-preserving)
+  DB_VERSION_INDEXKEY  = 6_u32   # tagged index keys (NULL/numeric/text/blob storage classes)
 
   # ── B+ tree page header sizes ────────────────────────────────────────────────
   LEAF_HEADER_SIZE     = 16_u32

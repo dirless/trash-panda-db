@@ -246,6 +246,44 @@ module TrashPandaDB::SQL
       @stmt_savepoint_seq = 0_i64
       @mutex = Mutex.new(:reentrant)
       load_catalog
+      rebuild_legacy_indexes if @pager.stamped_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
+    end
+
+    # Pre-v6 files hold untagged index keys (raw big-endian Int64, raw text);
+    # the v6 tagged encoding cannot be told apart from them by content, so
+    # each index btree is rebuilt from its table in the new encoding.  The
+    # rebuild goes through the WAL and the next header write restamps
+    # DB_VERSION, so a crash mid-rebuild replays the old header and simply
+    # rebuilds again on the next open; tables and rows are never touched.
+    # Runs under the pager commit in initialize, before any transaction.
+    private def rebuild_legacy_indexes : Nil
+      codec = Storage::RowCodec
+      @indexes.each do |idx_name, meta|
+        tbl_schema = @tables[meta.table]?.try(&.schema) || next
+        bt_main = @btrees[meta.table]? || next
+        col_is = meta.cols.map { |cn| tbl_schema.cols.index { |c| c.name == cn } }
+        next if col_is.any?(Nil)
+        col_is_nn = col_is.map(&.not_nil!)
+        old_bt = @index_btrees[idx_name]? || next
+        old_bt.free_tree
+        new_root = Storage::BTree.create(@pager)
+        bt_new = Storage::BTree.new(@pager, new_root)
+        bt_main.scan do |k, v|
+          row = codec.decode(v)
+          rowid = codec.decode_key(k)
+          vals = col_is_nn.map { |i| row[i] }
+          next if vals.any?(Nil)
+          bt_new.insert(codec.encode_index_key(vals, rowid), Bytes.new(0))
+        end
+        @index_btrees[idx_name] = bt_new
+        meta.root_page = new_root
+      end
+      save_catalog(count_schema_change: false)
+      @pager.commit
+      # Checkpoint so the header restamps DB_VERSION now, not only at the
+      # next unrelated checkpoint; otherwise a reopen would rebuild again
+      # (idempotent but wasteful) and stamped_version would stay legacy.
+      @pager.checkpoint
     end
 
     private def load_catalog : Nil
@@ -315,7 +353,14 @@ module TrashPandaDB::SQL
       end
       save_catalog(count_schema_change: false)
       @pager.commit
-      @pager.checkpoint
+      # Checkpoint restamps the header to DB_VERSION.  When this build also
+      # owes a tagged-index-key rebuild (stamped < INDEXKEY), defer the
+      # checkpoint to that rebuild: stamping v6 here would mark untagged
+      # index prefixes as migrated and strand them.  The WAL frames from
+      # this commit are replayable, and @stamped_version still records the
+      # pre-migration stamp, so a crash before the v6 rebuild simply
+      # re-runs both migrations on the next open.
+      @pager.checkpoint if @pager.stamped_version >= Storage::DB_VERSION_INDEXKEY
     end
 
 
@@ -1525,7 +1570,7 @@ module TrashPandaDB::SQL
       @indexes.each do |idx_name, meta|
         next unless meta.table == tbl && meta.cols.size == idxs.size
         next unless (0...idxs.size).all? { |i| schema.cols[idxs[i]].name == meta.cols[i] }
-        next if vals.any?(Nil) || vals.any? { |v| v.nil? || !(v.is_a?(Int64) || v.is_a?(String)) }
+        next if vals.any?(Nil) || vals.any? { |v| v.nil? || !(v.is_a?(Int64) || v.is_a?(String) || v.is_a?(Float64) || v.is_a?(Bool) || v.is_a?(Bytes)) }
         idx_bt = @index_btrees[idx_name]? || next
         prefix = Storage::RowCodec.encode_index_prefix(vals.map { |cv| conflict_canonical(cv).as(Value) }.as(Array(SQL::Value)))
         found : Int64? = nil
@@ -2156,7 +2201,7 @@ module TrashPandaDB::SQL
       idx_bt = @index_btrees[idx_names.first]? || return nil
       val = eval_expr(val_expr, [] of Value, schema, binder)
       return nil if val.nil?
-      return nil unless val.is_a?(Int64) || val.is_a?(String)
+      return nil unless val.is_a?(Int64) || val.is_a?(String) || val.is_a?(Float64) || val.is_a?(Bool) || val.is_a?(Bytes)
       prefix = Storage::RowCodec.encode_index_prefix(val.as(SQL::Value))
       {idx_bt, prefix}
     end
@@ -2194,7 +2239,7 @@ module TrashPandaDB::SQL
 
       val = eval_expr(val_expr, [] of Value, schema, binder)
       return nil if val.nil?
-      return nil unless val.is_a?(Int64) || val.is_a?(String)
+      return nil unless val.is_a?(Int64) || val.is_a?(String) || val.is_a?(Float64) || val.is_a?(Bool) || val.is_a?(Bytes)
 
       prefix = Storage::RowCodec.encode_index_prefix(val.as(SQL::Value))
       {idx_bt, prefix, effective_op}
@@ -2222,7 +2267,7 @@ module TrashPandaDB::SQL
 
       lo_val = eval_expr(lo_b.right, [] of Value, schema, binder)
       hi_val = eval_expr(hi_b.right, [] of Value, schema, binder)
-      return nil unless (lo_val.is_a?(Int64) || lo_val.is_a?(String)) && (hi_val.is_a?(Int64) || hi_val.is_a?(String))
+      return nil unless (lo_val.is_a?(Int64) || lo_val.is_a?(String) || lo_val.is_a?(Float64) || lo_val.is_a?(Bool) || lo_val.is_a?(Bytes)) && (hi_val.is_a?(Int64) || hi_val.is_a?(String) || hi_val.is_a?(Float64) || hi_val.is_a?(Bool) || hi_val.is_a?(Bytes))
 
       lo_prefix = Storage::RowCodec.encode_index_prefix(lo_val.as(SQL::Value))
       hi_prefix = Storage::RowCodec.encode_index_prefix(hi_val.as(SQL::Value))
