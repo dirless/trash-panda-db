@@ -193,6 +193,7 @@ module TrashPandaDB::SQL
     @journal_mode : String
     @synchronous : String
     @busy_timeout : Int64
+    @like_pattern_cache : Hash(String, Regex)
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -219,6 +220,7 @@ module TrashPandaDB::SQL
       @journal_mode = "delete"
       @synchronous = "full"
       @busy_timeout = 0_i64
+      @like_pattern_cache = Hash(String, Regex).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
       @user_version = @pager.user_version
@@ -3110,23 +3112,43 @@ module TrashPandaDB::SQL
       (expr.negated ? !val.nil? : val.nil?).as(Value)
     end
 
+    # Bound on compiled LIKE pattern cache entries. SQL literals repeat a
+    # handful of patterns; clearing wholesale at the cap keeps a stream of
+    # distinct bound-parameter patterns from growing it without bound while
+    # still avoiding a fresh Regex compile on every row for common patterns.
+    LIKE_PATTERN_CACHE_MAX = 128
+
     # SQL LIKE matching. % matches any sequence; _ matches any single character.
     # Case-insensitive for ASCII letters (matches SQLite behaviour).
     private def like_match(str : String, pattern : String) : Bool
-      # Build a regex from the LIKE pattern.
-      re_src = String::Builder.new
-      re_src << "\\A"
-      pattern.each_char do |c|
-        case c
-        when '%' then re_src << ".*"
-        when '_' then re_src << "."
-        else          re_src << Regex.escape(c.to_s)
-        end
+      like_regex(pattern).matches?(str)
+    end
+
+    private def like_regex(pattern : String) : Regex
+      if cached = @like_pattern_cache[pattern]?
+        return cached
       end
-      re_src << "\\z"
-      Regex.new(re_src.to_s, Regex::CompileOptions::IGNORE_CASE).matches?(str)
-    rescue
-      false
+      @like_pattern_cache.clear if @like_pattern_cache.size >= LIKE_PATTERN_CACHE_MAX
+      begin
+        # Build a regex from the LIKE pattern.
+        re_src = String::Builder.new
+        re_src << "\\A"
+        pattern.each_char do |c|
+          case c
+          when '%' then re_src << ".*"
+          when '_' then re_src << "."
+          else          re_src << Regex.escape(c.to_s)
+          end
+        end
+        re_src << "\\z"
+        re = Regex.new(re_src.to_s, Regex::CompileOptions::IGNORE_CASE)
+      rescue ex : Regex::Error
+        raise DB::Error.new("invalid LIKE pattern #{pattern.inspect}: #{ex.message}")
+      rescue ex : ArgumentError
+        raise DB::Error.new("invalid LIKE pattern #{pattern.inspect}: #{ex.message}")
+      end
+      @like_pattern_cache[pattern] = re
+      re
     end
 
     private def eval_fn_call(expr : AST::FnCall, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value

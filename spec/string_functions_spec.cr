@@ -357,4 +357,56 @@ class SqlStringAndScalarFunctionsLikeTest < TPDBTest
       assert_equal ["abc", "dirless"], rows
     end
   end
+
+  def test_treats_regex_metacharacters_as_literals
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a.c')"
+      db.exec "INSERT INTO t VALUES ('abc')"
+      db.exec "INSERT INTO t VALUES ('a+c')"
+      rows = db.query_all "SELECT s FROM t WHERE s LIKE 'a.c'", as: String
+      assert_equal ["a.c"], rows
+      assert_equal ["a+c"], db.query_all("SELECT s FROM t WHERE s LIKE 'a+c'", as: String)
+    end
+  end
+
+  def test_matches_empty_string_against_percent
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('')"
+      db.exec "INSERT INTO t VALUES ('x')"
+      rows = db.query_all "SELECT s FROM t WHERE s LIKE '%'", as: String
+      assert_equal ["", "x"], rows.sort
+      assert_empty db.query_all("SELECT s FROM t WHERE s LIKE '_'", as: String).select { |s| s.empty? }
+    end
+  end
+
+  def test_raises_db_error_for_invalid_like_pattern
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('foo')"
+      oversized = "%" * 40_000
+      assert_raises_matching(DB::Error, /invalid LIKE pattern/) do
+        db.query_all("SELECT s FROM t WHERE s LIKE ?", oversized, as: String)
+      end
+    end
+  end
+
+  def test_many_distinct_bound_patterns_stay_correct
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('needle0')"
+      db.exec "INSERT INTO t VALUES ('other')"
+      # More distinct patterns than the compiled-pattern cache capacity:
+      # results must stay correct even as the cache clears and refills.
+      (0...300).each do |i|
+        pat = i.zero? ? "needle%" : "nomatch#{i}%"
+        rows = db.query_all("SELECT s FROM t WHERE s LIKE ?", pat, as: String)
+        assert_equal(i.zero? ? ["needle0"] : [] of String, rows, "pattern #{i}")
+      end
+      # And a repeated pattern still resolves after the churn.
+      rows = db.query_all("SELECT s FROM t WHERE s LIKE ?", "NEEDLE%", as: String)
+      assert_equal ["needle0"], rows
+    end
+  end
 end
