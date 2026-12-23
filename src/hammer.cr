@@ -165,7 +165,6 @@ if using_podman
     peer_args        = my_peers.map { |s| "--peer #{s}" }.join(" ")
     client_peer_args = my_client_peers.map { |s| "--client-peer #{s}" }.join(" ")
     volume_args = ""
-    env_args    = ""
     extra_args  = ""
     if persistent
       data_dir = "/tmp/raft-data-#{suffix}-n#{i + 1}"
