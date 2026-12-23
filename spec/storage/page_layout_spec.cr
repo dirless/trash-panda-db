@@ -8,6 +8,39 @@ private def fresh_leaf : Bytes
   page
 end
 
+class TrashPandaDBStoragePageLayoutNeedsOverflowTest < TPDBTest
+  # Usable leaf space for one cell on an empty page: 4096 - 16 (header) - 2
+  # (cell pointer) = 4078. Inline cells are capped at a third of that, and
+  # the cap applies to the whole footprint: 2 (pointer) + 6 (cell header) +
+  # key + value. So overflow trips exactly when key + value exceeds
+  # 4078/3 - 8 = 1359 - 8 = 1351 bytes.
+  def test_boundary_is_key_plus_value_against_usable_third
+    usable_third = (PAGE_SIZE.to_i - LEAF_HEADER_SIZE.to_i - CELL_PTR_SIZE.to_i) // 3
+    assert_equal 1359, usable_third
+    refute PageLayout.needs_overflow?(Bytes.new(8), Bytes.new(1343))
+    assert PageLayout.needs_overflow?(Bytes.new(8), Bytes.new(1344))
+  end
+
+  def test_long_key_counts_toward_the_cap_not_just_the_value
+    # A 1351-byte key with an empty value is the largest inline cell; one
+    # more key byte (or any value byte on top) must overflow even though
+    # the value alone is far below the old value-only bound.
+    refute PageLayout.needs_overflow?(Bytes.new(1351), Bytes.new(0))
+    assert PageLayout.needs_overflow?(Bytes.new(1352), Bytes.new(0))
+    assert PageLayout.needs_overflow?(Bytes.new(1351), Bytes.new(1))
+    assert PageLayout.needs_overflow?(Bytes.new(2000), Bytes.new(100))
+  end
+
+  def test_near_max_value_with_a_long_key_overflows
+    # Regression for the old value-size-only check: 1250-byte value under a
+    # short key was inline, but the same value under a 200-byte key exceeds
+    # the usable/3 footprint cap once key and overhead are counted.
+    refute PageLayout.needs_overflow?(Bytes.new(8), Bytes.new(1250))
+    assert PageLayout.needs_overflow?(Bytes.new(200), Bytes.new(1250))
+    assert PageLayout.needs_overflow?(Bytes.new(3000), Bytes.new(1000))
+  end
+end
+
 class TrashPandaDBStoragePageLayoutLeafRemoveAtTest < TPDBTest
   def test_resets_free_end_to_page_size_when_the_last_cell_is_removed
     page = fresh_leaf
