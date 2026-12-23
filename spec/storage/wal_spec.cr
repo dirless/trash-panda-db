@@ -241,7 +241,7 @@ class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
       wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
       wal2.write_page(1_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x77_u8))
       wal2.commit
-      wal2.checkpoint(db_file, 1_u32)
+      wal2.checkpoint(db_file)
       db_file.close
       wal2.close
       assert_equal expected, File.read(wal_path).to_slice
