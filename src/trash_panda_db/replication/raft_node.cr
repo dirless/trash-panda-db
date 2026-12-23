@@ -192,15 +192,27 @@ module TrashPandaDB::Replication
     # limit+2 bytes, raises LineTooLong past the cap, and returns a line
     # without its trailing newline (and CR) otherwise.
     private def read_bounded_line(io : IO, limit : Int32) : String?
-      raw = io.gets(limit + 2, chomp: false)
-      return nil if raw.nil?
-      if raw.ends_with?("\n")
-        content = raw[0...-1]
-        raise LineTooLong.new(limit) if content.bytesize > limit
-        return content.chomp('\r')
+      buffer = IO::Memory.new
+      saw_any = false
+      loop do
+        byte = io.read_byte
+        if byte.nil?
+          return nil unless saw_any
+          raise LineTooLong.new(limit) if buffer.size > limit
+          return String.new(buffer.to_slice)
+        end
+        saw_any = true
+        break if byte == '\n'.ord
+        buffer.write_byte(byte)
+        raise LineTooLong.new(limit) if buffer.size > limit + 1
+        if buffer.size == limit + 1 && byte != '\r'.ord
+          raise LineTooLong.new(limit)
+        end
       end
-      raise LineTooLong.new(limit) if raw.bytesize > limit
-      raw
+      content = String.new(buffer.to_slice)
+      content = content.byte_slice(0, content.bytesize - 1) if content.ends_with?('\r')
+      raise LineTooLong.new(limit) if content.bytesize > limit
+      content
     end
 
     getter node_id : String
@@ -719,9 +731,12 @@ module TrashPandaDB::Replication
       false
     end
 
-    # Returns the client address for write forwarding, or nil if unknown.
+    # Returns the client address for write forwarding, or nil if unknown or
+    # if it would point back at this node (which must never forward to itself).
     def client_addr_for(id : String) : String?
-      @client_peers[id]?
+      return nil if id == @node_id
+      addr = @client_peers[id]?
+      addr.nil? || addr.empty? ? nil : addr
     end
 
     # Returns current cluster members: node_id => {raft, client}.

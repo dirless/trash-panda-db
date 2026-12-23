@@ -11,6 +11,33 @@ private def cleanup_persist
   File.delete("#{PERSIST_DB}-wal") rescue nil
 end
 
+class ReturningPersistenceTest < TPDBTest
+  def test_dml_returning_commits_before_close
+    path = File.join(Dir.tempdir, "tpdb_returning_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}.tpdb")
+    pager1 = TrashPandaDB::Storage::Pager.new(path)
+    pager2 : TrashPandaDB::Storage::Pager? = nil
+    begin
+      db1 = TrashPandaDB::SQL::Database.new(pager1)
+      empty = [] of TrashPandaDB::SQL::Value
+      db1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", empty)
+      qr = db1.execute("INSERT INTO t (v) VALUES ('returning') RETURNING id", empty)
+      assert_equal 1_i64, qr.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+
+      # Simulate a crash: read the WAL back through a fresh pager without
+      # closing the first one. Uncommitted dirty frames are not replayed.
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      db2 = TrashPandaDB::SQL::Database.new(pager2)
+      count = db2.execute("SELECT COUNT(*) FROM t", empty).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+      assert_equal 1_i64, count
+    ensure
+      pager2.try(&.close) rescue nil
+      pager1.close rescue nil
+      File.delete(path) rescue nil
+      File.delete("#{path}-wal") rescue nil
+    end
+  end
+end
+
 class PersistenceTest < TPDBTest
   def setup
     cleanup_persist

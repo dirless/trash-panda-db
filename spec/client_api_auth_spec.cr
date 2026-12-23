@@ -166,6 +166,17 @@ class ClientApiAuthTest < TPDBTest
     end
   end
 
+  def test_query_sql_error_on_leader_is_not_forwarded_to_itself
+    with_client_api(client_peers: {"n1" => "127.0.0.1:1"}) do |node, port|
+      assert wait_for_client_api_leader(node)
+      reply = client_api_request(port, "query",
+        {"sql" => "SELECT * FROM no_such_table_anywhere"})
+      assert_equal false, reply["ok"].as_bool
+      assert_includes reply["error"].as_s, "no such table: no_such_table_anywhere"
+      refute_includes reply["error"].as_s, "forward failed"
+    end
+  end
+
   def test_an_empty_token_env_var_leaves_the_client_port_open
     with_client_api(token: "") do |node, port|
       assert wait_for_client_api_leader(node)
@@ -197,6 +208,8 @@ class ClientApiReplyWriteTimeoutTest < TPDBTest
   def test_forward_timeout_chain_is_aligned
     assert RaftNodeServer::CLIENT_READ_TIMEOUT > 0.seconds
     assert RaftNodeServer::FORWARD_TIMEOUT > 0.seconds
+    assert RaftNodeServer::FORWARD_TIMEOUT >= 30.seconds,
+           "forwarding wait must cover the leader's 30s proposal timeout"
     assert_equal RaftNodeServer::CLIENT_READ_TIMEOUT +
                    RaftNodeServer::FORWARD_TIMEOUT +
                    RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT,
@@ -447,6 +460,12 @@ class ClientApiJoinReplyActionTest < TPDBTest
   def test_transient_errors_retry
     assert_equal :retry, action(false, "membership change in progress, retry in a moment")
     assert_equal :retry, action(false, "not the leader (leader=n1)")
+    assert_equal :retry, action(false, "forward failed: connection refused")
+  end
+
+  def test_same_address_prefix_does_not_match_longer_port
+    assert_equal :fatal, action(false, "'n2' is already a member with raft=10.0.0.2:9001 client=10.0.0.2:90020")
+    assert_equal :fatal, action(false, "'n2' is already a member with raft=10.0.0.2:90010 client=10.0.0.2:9002")
   end
 
   def test_other_errors_are_fatal
@@ -466,5 +485,27 @@ class ClientApiAnnounceAddrTest < TPDBTest
 
   def test_keeps_a_wildcard_address_when_no_reachable_host_is_known
     assert_equal "0.0.0.0:9001", RaftNodeServer.announce_addr("0.0.0.0:9001", nil)
+  end
+end
+
+
+class ClientApiExposurePolicyTest < TPDBTest
+  def test_loopback_hosts_are_recognised
+    assert RaftNodeServer.loopback_host?("127.0.0.1")
+    assert RaftNodeServer.loopback_host?("127.0.0.42")
+    assert RaftNodeServer.loopback_host?("localhost")
+    assert RaftNodeServer.loopback_host?("::1")
+    refute RaftNodeServer.loopback_host?("0.0.0.0")
+    refute RaftNodeServer.loopback_host?("::")
+    refute RaftNodeServer.loopback_host?("10.0.0.1")
+  end
+
+  def test_unauthenticated_listener_only_allowed_on_loopback
+    refute RaftNodeServer.unauthenticated_client_bind?("127.0.0.1:9002", nil)
+    refute RaftNodeServer.unauthenticated_client_bind?("[::1]:9002", nil)
+    assert RaftNodeServer.unauthenticated_client_bind?("0.0.0.0:9002", nil)
+    assert RaftNodeServer.unauthenticated_client_bind?("[::]:9002", nil)
+    assert RaftNodeServer.unauthenticated_client_bind?("10.0.0.2:9002", nil)
+    refute RaftNodeServer.unauthenticated_client_bind?("0.0.0.0:9002", "secret")
   end
 end

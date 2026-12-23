@@ -71,7 +71,7 @@ jobs:
         run: crystal run spec/replication/podman_spec.cr --no-color
 
   binary:
-    needs: test
+    needs: [test, podman]
     name: Binary (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -101,7 +101,7 @@ jobs:
 
   rpm:
     name: RPM (${{ matrix.arch }})
-    needs: test
+    needs: [test, podman]
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:

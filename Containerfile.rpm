@@ -26,8 +26,10 @@ RUN test -n "$VERSION" \
     && echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
     || { echo "invalid VERSION: $VERSION (expected X.Y.Z)"; exit 1; }
 COPY --from=builder /build/trashpandadb /tmp/trashpandadb
+COPY LICENSE README.md /tmp/
 COPY package/ /tmp/package/
 RUN mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SRPMS,BUILDROOT,SPECS} \
+    && cp /tmp/LICENSE /tmp/README.md /root/rpmbuild/BUILD/ \
     && rpmbuild -bb --define "version ${VERSION}" /tmp/package/trash-panda-db.spec
 
 # ── Artifact stage — contains only the RPM ───────────────────────────────────

@@ -177,6 +177,15 @@ class RaftNodeServerBuildPeerConfigPeerSpecFormatTest < TPDBTest
     assert_equal "192.168.1.10=192.168.1.10:7001", specs.first
     assert_equal "192.168.1.10:7002", client_map["192.168.1.10"]
   end
+
+  def test_brackets_ipv6_addresses_in_specs_and_client_map
+    ips = ["2001:db8::2", "2001:db8::3"]
+    specs, client_map, _ = RaftNodeServer.build_peer_config(ips, nil, 9001, 9002, 2)
+    assert_includes specs, "2001:db8::2=[2001:db8::2]:9001"
+    assert_includes specs, "2001:db8::3=[2001:db8::3]:9001"
+    assert_equal "[2001:db8::2]:9002", client_map["2001:db8::2"]
+    assert_equal "[2001:db8::3]:9002", client_map["2001:db8::3"]
+  end
 end
 
 class RaftNodeServerBuildPeerConfigSingleNodeClusterTest < TPDBTest

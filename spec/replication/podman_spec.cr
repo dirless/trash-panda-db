@@ -1,6 +1,7 @@
 require "../spec_helper"
 require "socket"
 require "json"
+require "random/secure"
 
 # Podman integration test for Raft replication.
 #
@@ -21,6 +22,7 @@ require "json"
 private RAFT_IMAGE    = "trash-panda-raft-test"
 private RAFT_PORT     = 9001  # inter-node RPC (internal)
 private CLIENT_PORT   = 9002  # JSON client API (published)
+private CLIENT_TOKEN  = Random::Secure.hex(32)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -86,6 +88,7 @@ private def rpc(host : String, port : Int32, action : String, sql : String? = ni
     j.object do
       j.field "action", action
       j.field "sql", sql if sql
+      j.field "token", CLIENT_TOKEN
     end
   end
   sock.puts(req)
@@ -239,6 +242,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
       "--network #{NET_NAME}",
       "-p #{host_ports[i]}:#{CLIENT_PORT}",
       "-v #{data_dir_for(i)}:/data:Z",
+      "-e TPDB_CLIENT_TOKEN=#{CLIENT_TOKEN}",
       IMAGE_TAG,
       "--node-id #{node_id}",
       "--raft 0.0.0.0:#{RAFT_PORT}",

@@ -508,6 +508,10 @@ module TrashPandaDB::SQL
       tx_depth > 0
     end
 
+    def transaction_owner_fiber : Fiber?
+      @mutex.synchronize { @tx_owner_fiber || @raw_tx_fiber }
+    end
+
     private def slow_query_ms : Int64
       ENV["TPDB_SLOW_QUERY_MS"]?.try(&.to_i64?) || 100_i64
     end
@@ -784,10 +788,10 @@ module TrashPandaDB::SQL
       end
     end
 
-    def rollback_transaction : Nil
+    def rollback_transaction(force : Bool = false) : Nil
       @mutex.synchronize do
         raise DB::Error.new("cannot rollback - no transaction is active") if @tx_stack.empty?
-        check_tx_owner!
+        check_tx_owner! unless force
         if snap = @tx_stack.first?
           @tables = snap.tables
           @last_insert_rowid = snap.last_insert_rowid
@@ -2271,6 +2275,7 @@ module TrashPandaDB::SQL
       save_catalog if @btrees[stmt.tbl]?
       if (ret_cols = stmt.returning) && (rrows = returning_rows)
         col_names, out_rows = project_cols(ret_cols, rrows, schema, binder)
+        begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
         return QueryResult.new(col_names, out_rows)
       end
       ExecResult.new(rows_affected, @last_insert_rowid)
@@ -2841,6 +2846,7 @@ module TrashPandaDB::SQL
       save_catalog if @btrees[stmt.tbl]?
       if (ret_cols = stmt.returning) && (rrows = returning_rows)
         col_names, out_rows = project_cols(ret_cols, rrows, schema, binder)
+        begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
         return QueryResult.new(col_names, out_rows)
       end
       ExecResult.new(rows_affected, @last_insert_rowid)
@@ -2944,6 +2950,7 @@ module TrashPandaDB::SQL
       save_catalog if @btrees[stmt.tbl]?
       if (ret_cols = stmt.returning) && (rrows = returning_rows)
         col_names, out_rows = project_cols(ret_cols, rrows, schema, binder)
+        begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
         return QueryResult.new(col_names, out_rows)
       end
       ExecResult.new(rows_affected, @last_insert_rowid)

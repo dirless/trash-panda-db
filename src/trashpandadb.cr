@@ -111,7 +111,7 @@ module RaftNodeServer
   # keeps making progress.
   CLIENT_READ_TIMEOUT = 5.seconds
   CLIENT_REPLY_WRITE_TIMEOUT = 10.seconds
-  FORWARD_TIMEOUT = 20.seconds
+  FORWARD_TIMEOUT = 30.seconds
   CLIENT_LINE_DEADLINE = 5.seconds
   MAX_CLIENT_HANDLERS = 512
 
@@ -130,28 +130,56 @@ module RaftNodeServer
     end
   end
 
-  # Reads one line or raises LineTooLong after buffering at most limit+2
-  # bytes: gets(limit+2) returns limit+1 bytes without a newline, or
-  # limit+2 bytes ending in a newline, only when the line is over the cap.
-  # A shorter return without a newline is EOF, matching plain gets.
+  # Reads one line (terminated by \n or EOF) or raises LineTooLong once the
+  # content exceeds limit bytes, counting bytes rather than UTF-8 characters.
+  # A trailing \r before \n is stripped before the limit check, so a CRLF line
+  # of exactly limit bytes is accepted. When deadline is given the remaining
+  # wall-clock budget is applied before every socket read, so a slow client
+  # trickling bytes cannot extend the read beyond the deadline.
   def self.read_bounded_line(io : IO, limit : Int32, deadline : Time::Instant? = nil) : String?
-    if deadline
-      remaining = deadline - Time.instant
-      raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
-      if io.is_a?(TCPSocket)
-        io.read_timeout = remaining
+    buffer = IO::Memory.new
+    saw_any = false
+    loop do
+      if deadline
+        remaining = deadline - Time.instant
+        raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
+        io.read_timeout = remaining if io.is_a?(TCPSocket)
+      end
+      byte = io.read_byte
+      if byte.nil?
+        return nil unless saw_any
+        raise LineTooLong.new(limit) if buffer.size > limit
+        return String.new(buffer.to_slice)
+      end
+      saw_any = true
+      break if byte == '\n'.ord
+      buffer.write_byte(byte)
+      raise LineTooLong.new(limit) if buffer.size > limit + 1
+      if buffer.size == limit + 1 && byte != '\r'.ord
+        raise LineTooLong.new(limit)
       end
     end
-    raw = io.gets(limit + 2, chomp: false)
-    return nil if raw.nil?
-    if raw.ends_with?("\n")
-      return nil if raw.size == limit + 2 && !raw[0...-1].ends_with?("\n") && raw.bytesize > limit + 1
-      content = raw[0...-1]
-      raise LineTooLong.new(limit) if content.bytesize > limit
-      return content.chomp('\r')
-    end
-    raise LineTooLong.new(limit) if raw.bytesize > limit
-    raw
+    content = String.new(buffer.to_slice)
+    content = content.byte_slice(0, content.bytesize - 1) if content.ends_with?('\r')
+    raise LineTooLong.new(limit) if content.bytesize > limit
+    content
+  end
+
+  # Client-port forwarding must terminate even during leadership churn; each
+  # forwarded line carries an internal hop counter that bounds the chain.
+  MAX_FORWARD_HOPS = 4
+
+  def self.next_forward_wire(wire : String) : String?
+    parsed = JSON.parse(wire)
+    obj = parsed.as_h? || return wire
+    hops = obj["_forward_hops"]?.try(&.as_i64?) || 0_i64
+    hops = 0_i64 if hops < 0_i64
+    return nil if hops >= MAX_FORWARD_HOPS
+    forward = obj.dup
+    forward["_forward_hops"] = JSON::Any.new(hops + 1_i64)
+    forward.to_json
+  rescue JSON::ParseException
+    wire
   end
 
   # Full server-side handling budget for a forwarded request, from the
@@ -185,6 +213,23 @@ module RaftNodeServer
     diff = 0_u8
     a.size.times { |i| diff |= (a[i] ^ b[i]) }
     diff == 0
+  end
+
+  def self.loopback_host?(host : String) : Bool
+    h = host.downcase
+    h == "localhost" || h == "::1" || h.starts_with?("127.")
+  end
+
+  def self.client_bind_is_exposed?(addr : String) : Bool
+    parsed = split_host_port(addr) || return true
+    !loopback_host?(parsed[0])
+  end
+
+  # The client port can execute arbitrary SQL and alter membership, so an
+  # unauthenticated listener may only bind loopback; exposing it on any other
+  # address requires TPDB_CLIENT_TOKEN.
+  def self.unauthenticated_client_bind?(addr : String, token : String?) : Bool
+    token.nil? && client_bind_is_exposed?(addr)
   end
 
   # Parses HOST:PORT, accepting a bracketed IPv6 literal ([::1]:9001).
@@ -281,7 +326,7 @@ module RaftNodeServer
     elsif err.includes?("retry in a moment") || err.includes?("not the leader") || err.includes?("forward failed")
       :retry
     elsif err.starts_with?("'#{node_id}' is already a member with")
-      (err.includes?("raft=#{raft_addr}") && err.includes?("client=#{client_addr}")) ? :finish : :fatal
+      err == "'#{node_id}' is already a member with raft=#{raft_addr} client=#{client_addr}" ? :finish : :fatal
     elsif err.includes?("already a cluster member")
       :finish
     else
@@ -355,12 +400,18 @@ module RaftNodeServer
       # (against the address it sees, not this follower's) and validation on the
       # forwarded line. Other errors (config change in progress, a racing
       # membership commit) are the joiner's to retry or interpret.
-      if leader && (leader_addr = node.client_addr_for(leader)) && err.includes?("not the leader")
+      if err.includes?("not the leader") && leader && leader != node.node_id &&
+         (leader_addr = node.client_addr_for(leader))
         forward_to(leader_addr, line)
       else
         join_reply(false, err)
       end
     end
+  end
+
+  # Brackets IPv6 literals so peer specs keep host:port unambiguous.
+  def self.format_host_port(host : String, port : Int32) : String
+    host.includes?(':') ? "[#{host}]:#{port}" : "#{host}:#{port}"
   end
 
   # Pure peer-config builder — no DNS, no I/O, raises on bad input.
@@ -385,9 +436,9 @@ module RaftNodeServer
     end
 
     peer_ips   = own_ip ? ips.reject { |ip| ip == own_ip } : ips
-    raft_specs = peer_ips.map { |ip| "#{ip}=#{ip}:#{raft_port}" }
+    raft_specs = peer_ips.map { |ip| "#{ip}=#{format_host_port(ip, raft_port)}" }
     client_map = peer_ips.each_with_object(Hash(String, String).new) do |ip, h|
-      h[ip] = "#{ip}:#{client_port}"
+      h[ip] = format_host_port(ip, client_port)
     end
 
     {raft_specs, client_map, own_ip}
@@ -429,6 +480,10 @@ module RaftNodeServer
 
   # Proxy a raw wire line to another node's client port; return the raw reply.
   private def self.forward_to(addr : String, wire : String) : String
+    forwarded = next_forward_wire(wire)
+    unless forwarded
+      return JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forwarding hop limit exceeded" } }
+    end
     parsed = split_host_port(addr) || return %({"ok":false,"error":"forward failed: invalid address"})
     host, port = parsed
     fwd : TCPSocket? = nil
@@ -436,8 +491,9 @@ module RaftNodeServer
       fwd = TCPSocket.new(host, port, connect_timeout: 2.seconds, dns_timeout: 2.seconds)
       fwd.read_timeout  = FORWARD_TIMEOUT
       fwd.write_timeout = 2.seconds
-      fwd.puts(wire)
-      read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE) || %({"ok":false,"error":"no reply from leader"})
+      fwd.puts(forwarded)
+      read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE, Time.instant + FORWARD_TIMEOUT) ||
+        %({"ok":false,"error":"no reply from leader"})
     rescue ex
       JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed: #{ex.message}" } }
     ensure
@@ -496,6 +552,18 @@ module RaftNodeServer
     end
   rescue
     false
+  end
+
+  # Clients cap reply lines at MAX_CLIENT_REPLY_SIZE; reject an oversized
+  # response instead of writing a line the client will discard or refuse.
+  def self.bounded_reply(response : String) : String
+    return response if response.bytesize <= MAX_CLIENT_REPLY_SIZE
+    JSON.build do |j|
+      j.object do
+        j.field "ok", false
+        j.field "error", "reply exceeds #{MAX_CLIENT_REPLY_SIZE} byte limit"
+      end
+    end
   end
 
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
@@ -623,8 +691,9 @@ module RaftNodeServer
 
       when "query"
         sql = req["sql"].as_s
+        args = parse_params(req)
         begin
-          result = node.query(sql, parse_params(req))
+          result = node.query(sql, args)
           rows_json = result.rows.map { |row| row.map { |v| value_to_json(v) } }
           JSON.build do |j|
             j.object do
@@ -634,17 +703,18 @@ module RaftNodeServer
             end
           end
         rescue ex : DB::Error
-          # Not the leader — same forwarding as propose/join. local_query is
-          # the action that deliberately stays local (stale reads allowed);
-          # query is documented as leader-only, so a follower that knows the
-          # leader's client address proxies the verbatim line instead of
-          # failing the client. If the leader is unknown/down the original
-          # "not the leader" error stands.
+          # Not the leader — same forwarding as propose/join, once and only
+          # to a known other node. local_query is the action that deliberately
+          # stays local (stale reads allowed); query is documented as
+          # leader-only, so a follower that knows the leader's client address
+          # proxies the verbatim line instead of failing the client.
+          err = ex.message || "db error"
           leader = node.leader_id
-          if leader && (leader_addr = node.client_addr_for(leader))
+          if err.includes?("not the leader") && leader && leader != node.node_id &&
+             (leader_addr = node.client_addr_for(leader))
             forward_to(leader_addr, line.strip)
           else
-            JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "db error" } }
+            JSON.build { |j| j.object { j.field "ok", false; j.field "error", err } }
           end
         end
 
@@ -694,7 +764,7 @@ module RaftNodeServer
       JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "error" } }
     end
 
-    sock.puts(response)
+    sock.puts(bounded_reply(response))
     rescue ex
       log_connection_error(sock.remote_address, action, ex)
     ensure
@@ -786,6 +856,15 @@ module RaftNodeServer
     0
   end
 
+  def self.parse_int_option(flag : String, value : String, min : Int32? = nil, max : Int32? = nil) : Int32
+    parsed = value.to_i?
+    if parsed.nil? || (min && parsed < min) || (max && parsed > max)
+      range = min && max ? " between #{min} and #{max}" : ""
+      raise OptionParser::InvalidOption.new("#{flag} expects an integer#{range}, got #{value.inspect}")
+    end
+    parsed
+  end
+
   def self.parse_config(argv : Array(String), resolve_dns : (String, String, Int32, Int32, Int32) -> {Array(String), Hash(String, String), String?} = ->(h : String, rh : String, rp : Int32, cp : Int32, m : Int32) { resolve_dns_peers(h, rh, rp, cp, m) }) : Config
     node_id         = env_or("NODE_ID", "")
     raft_addr       = "0.0.0.0:#{env_int("RAFT_PORT", 9001)}"
@@ -808,11 +887,11 @@ module RaftNodeServer
       opts.on("--peer SPEC",           "Explicit Raft peer: ID=HOST:PORT (repeatable)")       { |v| peers << v }
       opts.on("--client-peer SPEC",    "Explicit client peer: ID=HOST:PORT (repeatable)") { |v| client_peer_specs << v }
       opts.on("--dns-peers HOSTNAME",  "DNS hostname whose A records are the peer IPs")      { |v| dns_peers_host  = v }
-      opts.on("--dns-raft-port PORT",  "Raft port for DNS-discovered peers (default 9001)")  { |v| dns_raft_port   = v.to_i }
-      opts.on("--dns-client-port PORT","Client port for DNS-discovered peers (default 9002)") { |v| dns_client_port = v.to_i }
+      opts.on("--dns-raft-port PORT",  "Raft port for DNS-discovered peers (default 9001)")  { |v| dns_raft_port   = parse_int_option("--dns-raft-port", v, 1, 65535) }
+      opts.on("--dns-client-port PORT","Client port for DNS-discovered peers (default 9002)") { |v| dns_client_port = parse_int_option("--dns-client-port", v, 1, 65535) }
       opts.on("--dns-minimum-cluster-size N",
               "Minimum node count required from DNS (default 3); refuses to start if the " \
-              "A record resolves to fewer IPs")                                               { |v| dns_min_cluster_size = v.to_i }
+              "A record resolves to fewer IPs")                                               { |v| dns_min_cluster_size = parse_int_option("--dns-minimum-cluster-size", v, 1) }
       opts.on("--join ADDR",           "Join an existing cluster via its client API address") { |v| join_addr = v }
       opts.on("--data-dir DIR",        "Persistent data directory")                           { |v| data_dir = v }
       opts.on("-h", "--help",          "Show help")                                           { puts opts; exit }
@@ -820,7 +899,7 @@ module RaftNodeServer
 
     # DNS peer discovery — resolve once at startup.
     if dns_host = dns_peers_host
-      raft_host = raft_addr.split(":").first
+      raft_host = split_host_port(raft_addr).try(&.[0]) || raft_addr.split(":").first
       dns_peers, dns_client_map, own_ip = resolve_dns.call(dns_host, raft_host, dns_raft_port, dns_client_port, dns_min_cluster_size)
       peers.concat(dns_peers)
       dns_client_map.each { |k, v| client_peers[k] = v }
@@ -859,7 +938,12 @@ module RaftNodeServer
   end
 
   def self.run(argv : Array(String))
-    config = parse_config(argv)
+    config = begin
+      parse_config(argv)
+    rescue e : OptionParser::Exception
+      STDERR.puts "ERROR: #{e.message}"
+      exit 1
+    end
     node_id = config.node_id
     raft_addr = config.raft_addr
     client_addr = config.client_addr
@@ -868,6 +952,11 @@ module RaftNodeServer
     data_dir = config.data_dir
     join_addr = config.join_addr
     joining = config.joining?
+    if unauthenticated_client_bind?(client_addr, client_token)
+      STDERR.puts "ERROR: refusing to expose the unauthenticated client API on #{client_addr}; " \
+                  "set #{CLIENT_TOKEN_ENV} or bind a loopback --client address"
+      exit 1
+    end
     STDERR.puts "[#{node_id}] raft=#{raft_addr} client=#{client_addr} peers=#{peers} " \
                 "join=#{join_addr || "none"} data=#{data_dir || "memory"}"
 
@@ -988,10 +1077,32 @@ module RaftNodeServer
 
     STDERR.puts "[#{node_id}] ready"
 
-    Signal::TERM.trap { node.stop; client_server.close; exit 0 }
-    Signal::INT.trap  { node.stop; client_server.close; exit 0 }
+    shutdown_requested = Atomic(Int32).new(0)
+    Signal::TERM.trap { shutdown_requested.set(1) }
+    Signal::INT.trap  { shutdown_requested.set(1) }
 
-    sleep
+    until shutdown_requested.get != 0
+      sleep 50.milliseconds
+    end
+
+    STDERR.puts "[#{node_id}] shutting down"
+    client_server.close rescue nil
+    drain_deadline = Time.instant + CLIENT_HANDLING_BUDGET
+    while Time.instant < drain_deadline
+      break if handlers_mu.synchronize { active_handlers == 0 }
+      sleep 20.milliseconds
+    end
+    begin
+      node.stop
+    rescue
+    end
+    begin
+      db.flush_and_checkpoint
+      db.pager.close
+    rescue ex
+      STDERR.puts "[#{node_id}] shutdown flush failed: #{ex.message}"
+    end
+    exit 0
   end
 end
 

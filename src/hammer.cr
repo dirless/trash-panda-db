@@ -49,16 +49,33 @@ CLIENT_PORT = 9002
 # TrashPandaDB::RaftDriver::MAX_REPLY_LINE_SIZE.
 MAX_REPLY_LINE_SIZE = 16 * 1024 * 1024
 
-def read_bounded_line(io : IO, limit : Int32) : String?
-  raw = io.gets(limit + 2, chomp: false)
-  return nil if raw.nil?
-  if raw.ends_with?("\n")
-    content = raw[0...-1]
-    raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
-    return content.chomp('\r')
+def read_bounded_line(io : IO, limit : Int32, deadline : Time::Instant? = nil) : String?
+  buffer = IO::Memory.new
+  saw_any = false
+  loop do
+    if deadline
+      remaining = deadline - Time.instant
+      raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
+      io.read_timeout = remaining if io.is_a?(TCPSocket)
+    end
+    byte = io.read_byte
+    if byte.nil?
+      return nil unless saw_any
+      raise "reply line exceeds #{limit} byte limit" if buffer.size > limit
+      return String.new(buffer.to_slice)
+    end
+    saw_any = true
+    break if byte == '\n'.ord
+    buffer.write_byte(byte)
+    raise "reply line exceeds #{limit} byte limit" if buffer.size > limit + 1
+    if buffer.size == limit + 1 && byte != '\r'.ord
+      raise "reply line exceeds #{limit} byte limit"
+    end
   end
-  raise "reply line exceeds #{limit} byte limit" if raw.bytesize > limit
-  raw
+  content = String.new(buffer.to_slice)
+  content = content.byte_slice(0, content.bytesize - 1) if content.ends_with?('\r')
+  raise "reply line exceeds #{limit} byte limit" if content.bytesize > limit
+  content
 end
 
 # ── RPC ───────────────────────────────────────────────────────────────────────
@@ -86,7 +103,7 @@ def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSO
       end
     end
     sock.puts req
-    JSON.parse(read_bounded_line(sock, MAX_REPLY_LINE_SIZE).not_nil!)
+    JSON.parse(read_bounded_line(sock, MAX_REPLY_LINE_SIZE, Time.instant + 45.seconds).not_nil!)
   ensure
     sock.close rescue nil
   end
@@ -164,6 +181,18 @@ if using_podman
     abort "Image build failed" unless system("podman build -t #{image} -f Containerfile . > /dev/null 2>&1")
   end
 
+  # The server refuses an unauthenticated client listener on a non-loopback
+  # address; generate a token for the cluster when the caller did not supply
+  # one, and pass it through to every container.
+  client_token = ENV["TPDB_CLIENT_TOKEN"]?
+  if client_token.nil? || client_token.empty?
+    client_token = Random::Secure.hex(32)
+    ENV["TPDB_CLIENT_TOKEN"] = client_token
+  end
+  env_entries = [] of String
+  env_entries << "TPDB_REPLICATION_KEY=#{replication_key}" if replication_key
+  env_entries << "TPDB_CLIENT_TOKEN=#{client_token}" unless client_token.empty?
+
   env_file = "/tmp/tpdb-hammer-#{suffix}.env"
 
   at_exit do
@@ -178,10 +207,12 @@ if using_podman
   end
 
   puts "► Starting #{node_count}-node cluster (image: #{image})"
-  if replication_key
-    puts "  encryption enabled (ChaCha20-Poly1305)"
+  env_file_written = false
+  unless env_entries.empty?
+    puts "  encryption enabled (ChaCha20-Poly1305)" if replication_key
     FileUtils.rm_f(env_file)
-    File.open(env_file, "w", perm: 0o600) { |f| f.puts "TPDB_REPLICATION_KEY=#{replication_key}" }
+    File.open(env_file, "w", perm: 0o600) { |f| env_entries.each { |entry| f.puts entry } }
+    env_file_written = true
   end
   system("podman network create #{net_name} > /dev/null 2>&1")
 
@@ -199,10 +230,10 @@ if using_podman
       data_dir = "/tmp/raft-data-#{suffix}-n#{i + 1}"
       Dir.mkdir_p(data_dir)
       data_dirs[i] = data_dir
-      volume_args = "-v #{data_dir}:/data"
+      volume_args = "-v #{data_dir}:/data:Z"
       extra_args  = "--data-dir /data"
     end
-    env_args = replication_key ? "--env-file #{env_file}" : ""
+    env_args = env_file_written ? "--env-file #{env_file}" : ""
     cmd = "podman run -d --name #{cname} --hostname #{cname} " \
           "--network #{net_name} -p #{hports[i]}:#{CLIENT_PORT} " \
           "#{volume_args} #{env_args} #{image} --node-id #{node_id} " \
@@ -451,7 +482,10 @@ end
 puts ""
 
 unique_counts = counts.values.uniq!
-if unique_counts.size > 1
+if unique_counts.empty?
+  nodes_ok = false
+  puts "✗  Could not query any node for row count."
+elsif unique_counts.size > 1
   nodes_ok = false
   puts "✗  Nodes disagree on row count: #{counts.map { |a, c| "#{node_label(addrs, a)}=#{c}" }.join(", ")}"
   puts "   Fetching full ID lists to diff..."
@@ -462,14 +496,18 @@ if unique_counts.size > 1
       id_sets[addr] = r["rows"].as_a.map { |row| row.as_a.first.as_s }
     end
   end
-  ref_addr, ref_ids = id_sets.first
-  id_sets.each do |addr, ids|
-    next if addr == ref_addr
-    missing = ref_ids - ids
-    extra   = ids - ref_ids
-    label   = node_label(addrs, addr)
-    puts "  #{label} vs #{node_label(addrs, ref_addr)}: missing=#{missing.size} extra=#{extra.size}"
-    puts "    first missing: #{missing.first(5).join(", ")}" unless missing.empty?
+  if id_sets.empty?
+    puts "   Could not fetch ID lists from any node."
+  else
+    ref_addr, ref_ids = id_sets.first
+    id_sets.each do |addr, ids|
+      next if addr == ref_addr
+      missing = ref_ids - ids
+      extra   = ids - ref_ids
+      label   = node_label(addrs, addr)
+      puts "  #{label} vs #{node_label(addrs, ref_addr)}: missing=#{missing.size} extra=#{extra.size}"
+      puts "    first missing: #{missing.first(5).join(", ")}" unless missing.empty?
+    end
   end
 else
   got = unique_counts.first

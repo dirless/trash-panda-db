@@ -651,6 +651,7 @@ class CheckSnapshotTest < TPDBTest
       db.execute("CREATE TABLE hammer (id INTEGER)", empty)
       db.execute("INSERT INTO hammer VALUES (7)", empty)
     end
+    db.flush_and_checkpoint
     pager.close
     File.write(File.join(dir, "raft_snapshot.json"),
       %({"last_included_index":42,"last_included_term":3,"node_id":"n1"}))
@@ -677,19 +678,20 @@ class CheckSnapshotTest < TPDBTest
     assert_includes output_text, "idx=41"
     assert_includes output_text, "idx=43"
     assert_includes output_text, "=== Opening snapshot DB ==="
-    # check_snapshot.cr looks up tables in __tpdb_catalog, which current DB
-    # files do not expose as a SQL table, so it reports the error instead of
-    # a table list. Assert the section ran and the error was surfaced.
-    assert_includes output_text, "Error opening snapshot"
+    assert_includes output_text, "Tables: hammer, widgets"
+    assert_includes output_text, "hammer rows: 1"
+    assert_includes output_text, "widgets rows: 2"
   end
 
-  def test_missing_hammer_table_is_reported_not_fatal
+  def test_tables_other_than_hammer_are_reported
     dir = fixture_dir
     write_snapshot_db(dir, with_hammer: false)
 
     ok, output_text = check_snapshot_run(dir)
     assert ok, "check_snapshot failed: #{output_text}"
-    assert_includes output_text, "Error opening snapshot"
+    assert_includes output_text, "Tables: widgets"
+    assert_includes output_text, "widgets rows: 2"
+    refute_includes output_text, "hammer"
   end
 
   def test_does_not_mutate_live_snapshot_files

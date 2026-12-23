@@ -1672,7 +1672,12 @@ class RaftNodeConnectionErrorLoggingTest < TPDBTest
     sock.write_timeout = 5.seconds
     # No newline: the legacy path reads its first byte, then the bounded
     # remainder read must reject at the cap instead of buffering forever.
-    sock.print("x" * (5 * 1024 * 1024))
+    begin
+      sock.print("x" * (5 * 1024 * 1024))
+      sock.flush
+    rescue IO::Error
+      # The server may reject and close the socket before the write drains.
+    end
     begin
       assert_nil sock.gets
     rescue IO::Error

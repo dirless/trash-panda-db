@@ -5,6 +5,7 @@ class TrashPandaDB::Connection < DB::Connection
   getter sql_db : SQL::Database
   getter pager : Storage::Pager?
   @tx_depth : Int32 = 0
+  @savepoints : Array(String?) = [] of String?
   @shared_close : Proc(Nil)?
   @shared_closed : Bool = false
   # The fiber that began this connection's current outermost transaction
@@ -33,6 +34,17 @@ class TrashPandaDB::Connection < DB::Connection
   end
 
   def do_close
+    active = @tx_depth > 0 ||
+      (@sql_db.in_transaction? && @sql_db.transaction_owner_fiber == Fiber.current)
+    if active
+      begin
+        @sql_db.rollback_transaction(force: true)
+      rescue
+      end
+      @savepoints.clear
+      @tx_depth = 0
+      @tx_owner_fiber = nil
+    end
     super
     unless @shared_closed
       @shared_closed = true
@@ -59,7 +71,7 @@ class TrashPandaDB::Connection < DB::Connection
   # best, a bystander (raw-SQL BEGIN on another connection) -- never the
   # owner -- which is exactly the distinction check_tx_ownership! needs.
   private def tx_owner? : Bool
-    return true if @tx_depth > 0
+    return false unless @tx_depth > 0
     owner = @tx_owner_fiber
     owner.is_a?(Fiber) && Fiber.current.same?(owner)
   end
@@ -83,41 +95,51 @@ class TrashPandaDB::Connection < DB::Connection
     check_tx_ownership!("begin transaction")
     @sql_db.begin_transaction
     @tx_owner_fiber = Fiber.current if @tx_depth == 0
+    @savepoints << nil
     @tx_depth += 1
   end
 
   def perform_commit_transaction
     check_tx_ownership!("commit transaction")
     @sql_db.commit_transaction
-    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
-    @tx_owner_fiber = nil if @tx_depth == 0
+    @savepoints.clear
+    @tx_depth = 0
+    @tx_owner_fiber = nil
   end
 
   def perform_rollback_transaction
     check_tx_ownership!("rollback transaction")
     @sql_db.rollback_transaction
-    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
-    @tx_owner_fiber = nil if @tx_depth == 0
+    @savepoints.clear
+    @tx_depth = 0
+    @tx_owner_fiber = nil
   end
 
   def perform_create_savepoint(name)
     check_tx_ownership!("create savepoint")
     @sql_db.create_savepoint(name)
     @tx_owner_fiber = Fiber.current if @tx_depth == 0 && @sql_db.in_transaction?
+    @savepoints << name
     @tx_depth += 1
   end
 
   def perform_release_savepoint(name)
     check_tx_ownership!("release savepoint")
     @sql_db.release_savepoint(name)
-    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
+    if idx = @savepoints.rindex(name)
+      @savepoints = @savepoints[0...idx]
+    end
+    @tx_depth = @savepoints.size
     @tx_owner_fiber = nil if @tx_depth == 0 && !@sql_db.in_transaction?
   end
 
   def perform_rollback_savepoint(name)
     check_tx_ownership!("rollback to savepoint")
     @sql_db.rollback_to_savepoint(name)
-    @tx_depth = @tx_depth > 0 ? @tx_depth - 1 : 0
+    if idx = @savepoints.rindex(name)
+      @savepoints = @savepoints[0..idx]
+    end
+    @tx_depth = @savepoints.size
     @tx_owner_fiber = nil if @tx_depth == 0 && !@sql_db.in_transaction?
   end
 end

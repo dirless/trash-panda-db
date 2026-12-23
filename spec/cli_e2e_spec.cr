@@ -243,6 +243,7 @@ class CheckSnapshotEdgeTest < TPDBTest
     assert ok, "check_snapshot failed: #{output_text}"
     assert_includes output_text, "entries: 1"
     assert_includes output_text, "idx=5"
+    refute_includes output_text, "[-1]"
   end
 
   def test_log_sql_is_truncated_to_80_chars

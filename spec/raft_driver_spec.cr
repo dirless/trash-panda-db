@@ -345,7 +345,7 @@ class RaftDriverCoercionTest < TPDBTest
       assert_equal 10_i64, params[5].as_i64
       assert_equal 11_i64, params[6].as_i64
       assert_in_delta 1.5, params[7].as_f, 0.0001
-      assert_equal ts.to_rfc3339, params[8].as_s
+      assert_equal ts.to_s(TrashPandaDB::DATE_FORMAT_SUBSECOND_Z), params[8].as_s
       assert_equal "blob", params[9]["type"].as_s
       assert_equal "de", params[9]["hex"].as_s
     end
@@ -371,7 +371,7 @@ class RaftDriverCoercionTest < TPDBTest
         db.exec "INSERT INTO coerced VALUES (?, ?, ?)", 2_i64, time, 3.5_f64
         assert_equal "one", db.query_one("SELECT v FROM coerced WHERE id = ?", 1_i32, as: String)
         assert_in_delta 2.5, db.query_one("SELECT f FROM coerced WHERE id = 1", as: Float64), 0.0001
-        assert_equal time.to_rfc3339, db.query_one("SELECT v FROM coerced WHERE id = 2", as: String)
+        assert_equal time.to_s(TrashPandaDB::DATE_FORMAT_SUBSECOND_Z), db.query_one("SELECT v FROM coerced WHERE id = 2", as: String)
         # Bool and Bytes coerce the same way the embedded driver does.
         db.exec "CREATE TABLE flags (id INTEGER PRIMARY KEY, b BLOB)"
         db.exec "INSERT INTO flags VALUES (?, ?)", true, Bytes[0xAB_u8, 0xCD_u8]
@@ -380,6 +380,108 @@ class RaftDriverCoercionTest < TPDBTest
           assert_equal 1_i64, rs.read(Int64)
           assert_equal "abcd", rs.read(String).downcase
         end
+      end
+    end
+  end
+end
+
+class RaftDriverJsonDecodingRobustnessTest < TPDBTest
+  include RaftDriverSpecHelpers
+
+  def test_null_error_and_null_or_wrong_shape_fields_do_not_raise_type_cast
+    with_fake_raft_driver(%({"ok":true,"cols":null,"rows":null})) do |db, _|
+      db.query("SELECT 1") do |rs|
+        assert_equal 0, rs.column_count
+        refute rs.move_next
+      end
+    end
+
+    with_fake_raft_driver(%({"ok":true,"rows_affected":null,"last_id":null})) do |db, _|
+      res = db.exec("INSERT INTO t VALUES (1)")
+      assert_equal 0_i64, res.rows_affected
+      assert_equal 0_i64, res.last_insert_id
+    end
+
+    with_fake_raft_driver(%({"ok":false,"error":null})) do |db, _|
+      ex = assert_raises(DB::Error) { db.exec("INSERT INTO t VALUES (1)") }
+      assert_match /Raft propose failed/, ex.to_s
+    end
+
+    with_fake_raft_driver(%([1, 2])) do |db, _|
+      assert_raises(DB::Error) { db.query("SELECT 1") { |rs| rs.move_next } }
+    end
+    with_fake_raft_driver(%(null)) do |db, _|
+      assert_raises(DB::Error) { db.exec("INSERT INTO t VALUES (1)") }
+    end
+  end
+
+  def test_wrong_typed_response_fields_fallback_instead_of_raising
+    with_fake_raft_driver(%({"ok":true,"cols":"oops","rows":"oops"})) do |db, _|
+      db.query("SELECT 1") do |rs|
+        assert_equal 0, rs.column_count
+        refute rs.move_next
+      end
+    end
+
+    with_fake_raft_driver(%({"ok":true,"cols":["a"],"rows":[[1],null,"bad",[2]]})) do |db, _|
+      vals = [] of Int64
+      db.query("SELECT a FROM t") do |rs|
+        rs.each { vals << rs.read(Int64) }
+      end
+      assert_equal [1_i64, 2_i64], vals
+    end
+  end
+
+  def test_invalid_blob_hex_in_reply_raises_db_error
+    with_fake_raft_driver(%({"ok":true,"cols":["b"],"rows":[[{"type":"blob","hex":"zz"}]]})) do |db, _|
+      assert_raises_matching DB::Error, /blob/ do
+        db.query("SELECT b FROM t") { |rs| rs.move_next }
+      end
+    end
+    with_fake_raft_driver(%({"ok":true,"cols":["b"],"rows":[[{"type":"blob","hex":null}]]})) do |db, _|
+      assert_raises_matching DB::Error, /blob/ do
+        db.query("SELECT b FROM t") { |rs| rs.move_next }
+      end
+    end
+  end
+
+  def test_valid_blob_reply_decodes_to_bytes
+    with_fake_raft_driver(%({"ok":true,"cols":["b"],"rows":[[{"type":"blob","hex":"deadbeef"}]]})) do |db, _|
+      db.query("SELECT b FROM t") do |rs|
+        assert rs.move_next
+        assert_equal Bytes[0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8], rs.read(Bytes)
+      end
+    end
+  end
+
+  def test_token_is_read_from_uri_query_then_env
+    with_fake_raft_driver(%({"ok":true,"cols":[],"rows":[]})) do |db, server|
+      db.query("SELECT 1") { |rs| rs.move_next }
+      assert_nil server.recorded.first["token"]?
+    end
+
+    server = RaftDriverFakeServer.new(%({"ok":true,"cols":[],"rows":[]}))
+    begin
+      DB.open "trashpandaraft://127.0.0.1:#{server.port}?token=uritok" do |db|
+        db.query("SELECT 1") { |rs| rs.move_next }
+      end
+      assert_equal "uritok", server.recorded.first["token"].as_s
+    ensure
+      server.close
+    end
+
+    previous = ENV["TPDB_CLIENT_TOKEN"]?
+    ENV["TPDB_CLIENT_TOKEN"] = "envtok"
+    begin
+      with_fake_raft_driver(%({"ok":true,"cols":[],"rows":[]})) do |db, env_server|
+        db.query("SELECT 1") { |rs| rs.move_next }
+        assert_equal "envtok", env_server.recorded.first["token"].as_s
+      end
+    ensure
+      if previous
+        ENV["TPDB_CLIENT_TOKEN"] = previous
+      else
+        ENV.delete("TPDB_CLIENT_TOKEN")
       end
     end
   end

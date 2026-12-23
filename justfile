@@ -41,9 +41,9 @@ build-hammer:
     crystal build {{src_ham}} -o {{hammer}} --release --no-debug
     strip --strip-all {{hammer}}
 
-# Release build and install to /usr/local/bin (requires sudo)
+# Release build and install to /usr/bin (requires sudo; matches the systemd unit)
 install: build
-    sudo install -m 755 {{bin}} /usr/local/bin/trashpandadb
+    sudo install -m 755 {{bin}} /usr/bin/trashpandadb
 
 # Build the container image
 build-image:
