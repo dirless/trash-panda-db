@@ -147,11 +147,8 @@ module TrashPandaDB::Storage
 
       if f = @file
         f.truncate(WAL_HEADER_SIZE.to_i64)
-        f.seek(0)
         @checksummed = true
         write_wal_header(f)
-        f.flush
-        f.fsync
       end
     end
 
@@ -176,13 +173,12 @@ module TrashPandaDB::Storage
     private def create_new(path : String) : Nil
       f = File.open(path, "w+b")
       write_wal_header(f)
-      f.flush
       # A commit fdatasyncs the frame bytes, but that says nothing about the
       # directory entry naming the WAL.  If the entry is lost in a crash the
       # file becomes unreachable and every committed frame not yet
-      # checkpointed into the DB vanishes with it, so sync the header and the
-      # parent dir while we still know the WAL is brand new.
-      f.fsync
+      # checkpointed into the DB vanishes with it, so sync the parent dir
+      # while we still know the WAL is brand new (write_wal_header fsyncs
+      # the header itself).
       Durability.fsync_dir(path)
       @file = f
     end
@@ -228,8 +224,6 @@ module TrashPandaDB::Storage
       # replay would skip.  Without this, silent data loss follows.
       f.truncate(WAL_HEADER_SIZE.to_i64)
       write_wal_header(f)
-      f.flush
-      f.fsync
     end
 
     # Replay committed frames from an existing WAL into @committed.
@@ -341,16 +335,18 @@ module TrashPandaDB::Storage
       IO::ByteFormat::BigEndian.decode(UInt32, crc.final)
     end
 
+    # Build the full header in memory and write it with a single write, so a
+    # crash cannot leave a partially overwritten magic (e.g. DB_MAGIC on a WAL
+    # file) that recovery might mistake for a different file type. Callers rely
+    # on this for durability, so flush+fsync here rather than at each site.
     private def write_wal_header(f : File) : Nil
+      buf = Bytes.new(WAL_HEADER_SIZE.to_i)
+      WAL_MAGIC.to_slice.copy_to(buf[0, 8])
+      IO::ByteFormat::LittleEndian.encode(DB_VERSION, buf[8, 4])
       f.seek(0)
-      f.write(DB_MAGIC.to_slice)  # reuse constant for magic template
-      # Actually write WAL_MAGIC
-      f.seek(0)
-      f.write(WAL_MAGIC.to_slice)
-      ver_buf = Bytes.new(4)
-      IO::ByteFormat::LittleEndian.encode(DB_VERSION, ver_buf)
-      f.write(ver_buf)
-      f.write(Bytes.new(WAL_HEADER_SIZE.to_i - 12))  # reserved
+      f.write(buf)
+      f.flush
+      f.fsync
     end
 
     private def write_frame(f : File, page_no : UInt32, flags : UInt32, data : Bytes) : Nil
