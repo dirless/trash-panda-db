@@ -240,7 +240,7 @@ module TrashPandaDB::Storage
         @wal.committed.each do |page_no, data|
           cache_insert(page_no, data) if @cache.has_key?(page_no)
         end
-        @wal.checkpoint(f, @page_count)
+        @wal.checkpoint(f)
         f.flush
       else
         # In-memory: committed pages have no file backing, so they must never
