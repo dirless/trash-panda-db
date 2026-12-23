@@ -119,7 +119,7 @@ Build the binary on the host (requires Crystal ≥ 1.20):
 crystal build src/trashpandadb.cr -o bin/trashpandadb
 ```
 
-Build the container image (binary must exist first):
+Build the container image:
 
 ```bash
 podman build -t trash-panda-raft -f Containerfile .
