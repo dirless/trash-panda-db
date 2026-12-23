@@ -125,12 +125,6 @@ module TrashPandaDB::Storage
 
     # ── Free space check ─────────────────────────────────────────────────────
 
-    # Returns bytes of free space available for a new cell + its pointer
-    def self.free_space(page : Bytes, cell_count : Int32, free_end : UInt16) : Int32
-      content_start = ptr_array_bytes(cell_count)
-      free_end.to_i - content_start
-    end
-
     # Returns true if the page has enough room for a cell of the given content size.
     # content_size = key_size + val_size + 6 (leaf) or key_size + 6 (internal)
     def self.leaf_has_room?(page : Bytes, content_size : Int32) : Bool
@@ -240,16 +234,14 @@ module TrashPandaDB::Storage
     # ── Remove cell from leaf ─────────────────────────────────────────────────
     # Removes the cell pointer at index i, shifts remaining pointers left,
     # and compacts cell content so free_end accurately reflects available space.
-    def self.leaf_remove_at(page : Bytes, i : Int32) : Bytes
+    def self.leaf_remove_at(page : Bytes, i : Int32) : Nil
       cc = leaf_cell_count(page).to_i
-      key, _ = read_leaf_cell(page, cell_ptr(page, i).to_i)
       (i + 1...cc).each do |j|
         set_cell_ptr(page, j - 1, cell_ptr(page, j))
       end
       new_cc = cc - 1
       leaf_set_cell_count(page, new_cc.to_u16)
       compact_leaf(page, new_cc)
-      key
     end
 
     # Repacks all remaining cells to the end of the page and updates free_end.
