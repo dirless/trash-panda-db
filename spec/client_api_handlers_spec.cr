@@ -523,6 +523,19 @@ class ClientApiTwoNodeForwardingTest < TPDBTest
     assert_equal true, reply["ok"].as_bool
     assert_equal "via follower", reply["rows"].as_a.first.as_a.first.as_s
 
+    # A write the leader itself rejects (bad SQL) must come back verbatim,
+    # once: forwarding on any DB::Error would bounce it leader -> follower
+    # -> leader, re-appending/re-applying the entry until it times out
+    # instead of returning the leader's error.
+    reply = client_api_handlers_request2(follower_port.not_nil!, "propose",
+      {"sql" => "INSERT INTO missing_table VALUES (1)"})
+    assert_equal false, reply["ok"].as_bool
+    assert_includes reply["error"].as_s, "no such table: missing_table"
+    leader_reply = client_api_handlers_request2(leader_port.not_nil!, "propose",
+      {"sql" => "INSERT INTO missing_table VALUES (1)"})
+    assert_equal false, leader_reply["ok"].as_bool
+    assert_equal leader_reply["error"].as_s, reply["error"].as_s
+
     # Followers forward joins to the leader, which re-runs the checks.
     # The joiner must be a real listening node for the leader to reach a
     # majority (2 of 3) and commit the membership change.
@@ -551,6 +564,42 @@ class ClientApiTwoNodeForwardingTest < TPDBTest
       joiner.stop rescue nil
       Dir.glob(File.join(join_dir, "*")).each { |f| File.delete(f) rescue nil }
       Dir.delete(join_dir) rescue nil
+    end
+  end
+
+  def test_propose_to_follower_with_unknown_leader_errors_cleanly
+    # A follower that has never heard of a leader has nowhere to forward:
+    # propose must fail promptly with its not-leader error, not hang,
+    # forward to itself, or fabricate a success.
+    dir = client_api_handlers_tmp_dir
+    db = TrashPandaDB::SQL::Database.new(
+      TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db"))
+    )
+    follower = TrashPandaDB::Replication::RaftNode.new(
+      node_id: "lonely",
+      listen_addr: "127.0.0.1:#{client_api_handlers_free_port}",
+      peers: [] of String,
+      client_peers: Hash(String, String).new,
+      sql_db: db,
+      data_dir: dir
+    )
+    server = TCPServer.new("127.0.0.1", 0)
+    spawn do
+      loop do
+        sock = server.accept? || break
+        spawn RaftNodeServer.handle_client(sock, follower, db)
+      end
+    end
+    begin
+      assert_nil follower.leader_id
+      reply = client_api_handlers_request2(server.local_address.port, "propose",
+        {"sql" => "CREATE TABLE t (id INTEGER)"})
+      assert_equal false, reply["ok"].as_bool
+      assert_includes reply["error"].as_s, "not the leader"
+    ensure
+      server.close rescue nil
+      Dir.glob(File.join(dir, "*")).each { |f| File.delete(f) rescue nil }
+      Dir.delete(dir) rescue nil
     end
   end
 end

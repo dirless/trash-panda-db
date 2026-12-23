@@ -508,12 +508,19 @@ module RaftNodeServer
             JSON.build { |j| j.object { j.field "ok", true; j.field "rows_affected", 0; j.field "last_id", 0 } }
           end
         rescue ex : DB::Error
-          # Not the leader — proxy to leader if its client address is known.
+          err = ex.message || "db error"
           leader = node.leader_id
-          if leader && (leader_addr = node.client_addr_for(leader))
+          # Only a not-leader refusal is forwarded, at most once: forwarding on
+          # any DB::Error lets the leader's own SQL errors bounce back and
+          # re-execute (or loop until the forward timeout) instead of
+          # surfacing once. Require a known leader that is not this node, so a
+          # follower can never be routed to itself, directly or via a
+          # self-referential leader_id.
+          if err.includes?("not the leader") && leader && leader != node.node_id &&
+             (leader_addr = node.client_addr_for(leader))
             forward_to(leader_addr, line.strip)
           else
-            JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "db error" } }
+            JSON.build { |j| j.object { j.field "ok", false; j.field "error", err } }
           end
         end
 
