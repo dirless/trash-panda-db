@@ -83,14 +83,14 @@ module TrashPandaDB::SQL
     class InExpr < Expr
       getter expr : Expr
       getter values : Array(Expr)  # empty when subquery is set
-      getter subquery : Select?
+      getter subquery : SelectStmt?
       getter negated : Bool
-      def initialize(@expr : Expr, @values : Array(Expr), @subquery : Select?, @negated : Bool); end
+      def initialize(@expr : Expr, @values : Array(Expr), @subquery : SelectStmt?, @negated : Bool); end
     end
 
     class Subquery < Expr
-      getter stmt : Select
-      def initialize(@stmt : Select); end
+      getter stmt : SelectStmt
+      def initialize(@stmt : SelectStmt); end
     end
 
     # ── Window functions ───────────────────────────────────────────────────────
@@ -171,12 +171,14 @@ module TrashPandaDB::SQL
       getter on_conflict_where : Expr?
       getter on_conflict_nothing : Bool
       getter returning : Array(SelCol)?
+      getter select_stmt : SelectStmt?
       def initialize(@conflict, @tbl, @col_names, @value_rows,
                      @on_conflict_cols = [] of String,
                      @on_conflict_updates = [] of Tuple(String, Expr),
                      @on_conflict_where = nil,
                      @on_conflict_nothing = false,
-                     @returning = nil); end
+                     @returning = nil,
+                     @select_stmt = nil); end
     end
 
     record SelCol, expr : Expr, alias_name : String?
@@ -190,12 +192,14 @@ module TrashPandaDB::SQL
       def initialize(@join_type : Type, @tbl : String, @alias_name : String?, @on_expr : Expr?); end
     end
 
-    class Select < Stmt
+    abstract class SelectStmt < Stmt; end
+
+    class Select < SelectStmt
       getter sel_cols : Array(SelCol)
       getter distinct : Bool
       getter from_tbl : String?
       getter from_alias : String?
-      getter from_subquery : Select?
+      getter from_subquery : SelectStmt?
       getter joins : Array(JoinClause)
       getter where_expr : Expr?
       getter group_by : Array(Expr)
@@ -204,6 +208,39 @@ module TrashPandaDB::SQL
       getter limit_expr : Expr?
       getter offset_expr : Expr?
       def initialize(@sel_cols, @distinct, @from_tbl, @from_alias, @from_subquery, @joins, @where_expr, @group_by, @having_expr, @order_by, @limit_expr, @offset_expr); end
+    end
+
+    enum CompoundOp; Union; UnionAll; Intersect; Except; end
+
+    class CompoundSelect < SelectStmt
+      getter left : SelectStmt
+      getter op : CompoundOp
+      getter right : SelectStmt
+      getter order_by : Array(OrderItem)
+      getter limit_expr : Expr?
+      getter offset_expr : Expr?
+      def initialize(@left, @op, @right, @order_by = [] of OrderItem, @limit_expr = nil, @offset_expr = nil); end
+    end
+
+    struct CteDef
+      getter name : String
+      getter cols : Array(String)
+      getter query : SelectStmt
+      def initialize(@name, @cols, @query); end
+    end
+
+    class With < Stmt
+      getter ctes : Array(CteDef)
+      getter recursive : Bool
+      getter stmt : Stmt
+      def initialize(@ctes, @recursive, @stmt); end
+    end
+
+    class WithSelect < SelectStmt
+      getter ctes : Array(CteDef)
+      getter recursive : Bool
+      getter stmt : SelectStmt
+      def initialize(@ctes, @recursive, @stmt); end
     end
 
     class Update < Stmt
@@ -282,8 +319,8 @@ module TrashPandaDB::SQL
     end
 
     class Explain < Stmt
-      getter stmt : Select
-      def initialize(@stmt : Select); end
+      getter stmt : SelectStmt
+      def initialize(@stmt : SelectStmt); end
     end
 
     class Begin < Stmt; end

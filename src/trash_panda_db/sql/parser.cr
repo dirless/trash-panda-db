@@ -18,6 +18,7 @@ module TrashPandaDB::SQL
 
     private def parse_stmt : AST::Stmt
       case peek.kind
+      when TokenKind::KwWith     then parse_with
       when TokenKind::KwCreate   then parse_create
       when TokenKind::KwAlter    then parse_alter
       when TokenKind::KwInsert   then parse_insert
@@ -58,6 +59,44 @@ module TrashPandaDB::SQL
     end
 
     # PRAGMA <name>; PRAGMA <name> = <value>; PRAGMA <name>(<value>); PRAGMA <name> = '<value>'
+    private def parse_with : AST::With
+      consume(TokenKind::KwWith)
+      recursive = false
+      if peek.kind == TokenKind::Ident && peek.value.upcase == "RECURSIVE"
+        advance
+        recursive = true
+      end
+      ctes = Array(AST::CteDef).new
+      loop do
+        name = consume_ident
+        cols = [] of String
+        if peek.kind == TokenKind::LParen
+          advance
+          cols << consume_ident
+          while peek.kind == TokenKind::Comma
+            advance
+            cols << consume_ident
+          end
+          consume(TokenKind::RParen)
+        end
+        expect_ident("AS")
+        consume(TokenKind::LParen)
+        query = parse_select
+        consume(TokenKind::RParen)
+        ctes << AST::CteDef.new(name, cols, query)
+        break if peek.kind != TokenKind::Comma
+        advance
+      end
+      inner = case peek.kind
+              when TokenKind::KwSelect then parse_select
+              when TokenKind::KwInsert then parse_insert
+              when TokenKind::KwUpdate then parse_update
+              when TokenKind::KwDelete then parse_delete
+              else raise "expected SELECT, INSERT, UPDATE or DELETE after WITH clause, got '#{peek.value}'"
+              end
+      AST::With.new(ctes, recursive, inner)
+    end
+
     private def parse_pragma : AST::Pragma
       raise "expected pragma name after PRAGMA" unless peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
       name = consume_ident.downcase
@@ -282,6 +321,11 @@ module TrashPandaDB::SQL
         consume(TokenKind::RParen)
       end
 
+      if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
+        sel_stmt = (peek.kind == TokenKind::KwWith) ? parse_select_or_with : parse_select
+        return AST::Insert.new(conflict, tbl, col_names, [] of Array(AST::Expr), [] of String, [] of Tuple(String, AST::Expr), nil, false, nil, sel_stmt)
+      end
+
       expect_ident("VALUES")
 
       value_rows = Array(Array(AST::Expr)).new
@@ -342,7 +386,81 @@ module TrashPandaDB::SQL
 
     # ── SELECT ────────────────────────────────────────────────────────────────
 
-    private def parse_select : AST::Select
+    private def parse_select : AST::SelectStmt
+      left = parse_simple_select(no_order_limit: true)
+      loop do
+        op = case peek.kind
+             when TokenKind::KwUnion
+               advance
+               if peek.kind == TokenKind::KwAll
+                 advance
+                 AST::CompoundOp::UnionAll
+               else
+                 AST::CompoundOp::Union
+               end
+             when TokenKind::KwIntersect then advance; AST::CompoundOp::Intersect
+             when TokenKind::KwExcept    then advance; AST::CompoundOp::Except
+             else break
+             end
+        right = parse_simple_select(no_order_limit: true)
+        left = AST::CompoundSelect.new(left, op, right)
+      end
+      if left.is_a?(AST::CompoundSelect)
+        if peek.kind == TokenKind::KwOrder || peek.kind == TokenKind::KwLimit
+          order_by = parse_trailing_order_by
+          limit_expr, offset_expr = parse_trailing_limit
+          left = AST::CompoundSelect.new(left.left, left.op, left.right, order_by, limit_expr, offset_expr)
+        end
+      elsif sel = left.as?(AST::Select)
+        if peek.kind == TokenKind::KwOrder || peek.kind == TokenKind::KwLimit
+          order_by = parse_trailing_order_by
+          limit_expr, offset_expr = parse_trailing_limit
+          left = AST::Select.new(sel.sel_cols, sel.distinct, sel.from_tbl, sel.from_alias, sel.from_subquery, sel.joins, sel.where_expr, sel.group_by, sel.having_expr, order_by, limit_expr, offset_expr)
+        end
+      end
+      left
+    end
+
+    private def parse_select_or_with : AST::SelectStmt
+      return parse_select unless peek.kind == TokenKind::KwWith
+      w = parse_with
+      sel = w.stmt.as?(AST::SelectStmt) || raise "WITH clause in subquery must end with SELECT"
+      AST::WithSelect.new(w.ctes, w.recursive, sel)
+    end
+
+    private def parse_trailing_order_by : Array(AST::OrderItem)
+      return [] of AST::OrderItem unless peek.kind == TokenKind::KwOrder
+      left_order_by
+    end
+
+    private def left_order_by : Array(AST::OrderItem)
+      advance
+      consume_kw(TokenKind::KwBy)
+      items = [parse_order_item]
+      while peek.kind == TokenKind::Comma
+        advance
+        items << parse_order_item
+      end
+      items
+    end
+
+    private def parse_trailing_limit : Tuple(AST::Expr?, AST::Expr?)
+      return {nil, nil} unless peek.kind == TokenKind::KwLimit
+      advance
+      limit_expr = parse_expr
+      offset_expr : AST::Expr? = nil
+      if peek.kind == TokenKind::Comma
+        advance
+        offset_expr = limit_expr
+        limit_expr = parse_expr
+      elsif peek.kind == TokenKind::KwOffset
+        advance
+        offset_expr = parse_expr
+      end
+      {limit_expr, offset_expr}
+    end
+
+    private def parse_simple_select(no_order_limit : Bool = false) : AST::Select
       consume(TokenKind::KwSelect)
 
       distinct = false
@@ -362,10 +480,15 @@ module TrashPandaDB::SQL
         if peek.kind == TokenKind::LParen
           # Sub-select in FROM: (SELECT ...) AS alias
           advance
-          from_subquery = parse_select
+          from_subquery = (peek.kind == TokenKind::KwWith) ? parse_select_or_with : parse_select
           consume(TokenKind::RParen)
-          advance if peek.kind == TokenKind::KwAs
-          from_alias = consume_ident
+          if peek.kind == TokenKind::KwAs
+            advance
+            from_alias = consume_ident
+          elsif peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
+            from_alias = advance.value
+          end
+          joins = parse_join_clauses
         else
           from_tbl = consume_ident
           from_alias = parse_table_alias
@@ -397,7 +520,7 @@ module TrashPandaDB::SQL
       end
 
       order_by = Array(AST::OrderItem).new
-      if peek.kind == TokenKind::KwOrder
+      if !no_order_limit && peek.kind == TokenKind::KwOrder
         advance
         consume_kw(TokenKind::KwBy)
         order_by << parse_order_item
@@ -409,7 +532,7 @@ module TrashPandaDB::SQL
 
       limit_expr = nil
       offset_expr = nil
-      if peek.kind == TokenKind::KwLimit
+      if !no_order_limit && peek.kind == TokenKind::KwLimit
         advance
         limit_expr = parse_expr
         if peek.kind == TokenKind::Comma
@@ -1203,8 +1326,8 @@ module TrashPandaDB::SQL
 
     private def parse_in_rhs(left : AST::Expr, negated : Bool) : AST::InExpr
       consume(TokenKind::LParen)
-      if peek.kind == TokenKind::KwSelect
-        sub = parse_select
+      if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
+        sub = parse_select_or_with
         consume(TokenKind::RParen)
         return AST::InExpr.new(left, [] of AST::Expr, sub, negated)
       end
@@ -1287,9 +1410,9 @@ module TrashPandaDB::SQL
         tok = advance; AST::Lit.new(tok.value.as(Value))
       when TokenKind::LParen
         advance
-        if peek.kind == TokenKind::KwSelect
+        if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
           # Scalar subquery: (SELECT ...) used as an expression value
-          sub = parse_select
+          sub = parse_select_or_with
           consume(TokenKind::RParen)
           AST::Subquery.new(sub).as(AST::Expr)
         else
@@ -1343,8 +1466,8 @@ module TrashPandaDB::SQL
       args = Array(AST::Expr).new
       if peek.kind == TokenKind::Star
         advance; args << AST::Star.new
-      elsif allow_subquery && peek.kind == TokenKind::KwSelect
-        sub = parse_select
+      elsif allow_subquery && (peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith)
+        sub = parse_select_or_with
         consume(TokenKind::RParen)
         return AST::FnCall.new(name.upcase, [AST::Subquery.new(sub).as(AST::Expr)])
       elsif peek.kind != TokenKind::RParen

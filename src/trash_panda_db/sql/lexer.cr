@@ -15,6 +15,7 @@ module TrashPandaDB::SQL
     KwLike; KwGlob; KwRegexp; KwEscape; KwTrue; KwFalse; KwCase; KwWhen; KwThen; KwElse; KwEnd
     KwRelease; KwReplace; KwRollback; KwSavepoint; KwSelect; KwSet
     KwTable; KwTo; KwUpdate; KwVacuum; KwValues; KwWhere
+    KwUnion; KwIntersect; KwExcept; KwWith; KwAll
     Eof
   end
 
@@ -89,6 +90,11 @@ module TrashPandaDB::SQL
       "FALSE"     => TokenKind::KwFalse,
       "VALUES"    => TokenKind::KwValues,
       "WHERE"     => TokenKind::KwWhere,
+      "UNION"     => TokenKind::KwUnion,
+      "INTERSECT" => TokenKind::KwIntersect,
+      "EXCEPT"    => TokenKind::KwExcept,
+      "WITH"      => TokenKind::KwWith,
+      "ALL"       => TokenKind::KwAll,
     }
 
     def initialize(@sql : String)

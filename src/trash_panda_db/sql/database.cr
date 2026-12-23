@@ -275,6 +275,7 @@ module TrashPandaDB::SQL
     @stmt_savepoint_seq : Int64
     @subquery_cache : Hash(String, ExecuteResult)
     @subquery_exec_count : Atomic(Int64)
+    @cte_bindings : Hash(String, Tuple(TableSchema, Array(Row)))
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -312,6 +313,7 @@ module TrashPandaDB::SQL
       @regexp_pattern_cache = Hash(String, Regex).new
       @stmt_savepoint_seq = 0_i64
       @subquery_cache = Hash(String, ExecuteResult).new
+      @cte_bindings = Hash(String, Tuple(TableSchema, Array(Row))).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
       rebuild_legacy_indexes if @pager.stamped_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
@@ -746,13 +748,182 @@ module TrashPandaDB::SQL
       end
     end
 
+    private def exec_with_ctes(ctes : Array(AST::CteDef), recursive : Bool, binder : ParamBinder, committed_only : Bool = false, & : -> ExecuteResult) : ExecuteResult
+      saved = @cte_bindings.dup
+      begin
+        ctes.each do |cte|
+          if recursive && (csq = cte.query.as?(AST::CompoundSelect)) && csq.op.union_all?
+            base_q = query_result_of(csq.left, binder, committed_only)
+            col_names = cte.cols.empty? ? base_q.col_names : cte.cols
+            result_rows = base_q.rows.map { |r| r.map { |v| v } }
+            seen = Set(String).new
+            result_rows.each { |r| seen.add(canonical_key(r)) }
+            cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
+            working = result_rows
+            iter = 0
+            while iter < 10000
+              iter += 1
+              schema_tmp = TableSchema.new(cte.name, cols, [] of String)
+              @cte_bindings[cte.name] = {schema_tmp, working.dup}
+              rec2 = query_result_of(csq.right, binder, committed_only)
+              new_rows = [] of Row
+              rec2.rows.each do |r|
+                k = canonical_key(r)
+                next if seen.includes?(k)
+                seen.add(k)
+                new_rows << r
+              end
+              break if new_rows.empty?
+              result_rows.concat(new_rows)
+              working = new_rows
+            end
+            schema = TableSchema.new(cte.name, cols, [] of String)
+            @cte_bindings[cte.name] = {schema, result_rows}
+          else
+            qr = query_result_of(cte.query, binder, committed_only)
+            col_names = cte.cols.empty? ? qr.col_names : cte.cols
+            cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
+            schema = TableSchema.new(cte.name, cols, [] of String)
+            @cte_bindings[cte.name] = {schema, qr.rows}
+          end
+        end
+        yield
+      ensure
+        @cte_bindings = saved
+      end
+    end
+
+    private def query_result_of(q : AST::SelectStmt, binder : ParamBinder, committed_only : Bool = false) : QueryResult
+      r = exec_select_stmt(q, binder, committed_only)
+      r.as?(QueryResult) || raise DB::Error.new("subquery failed")
+    end
+
+    private def cte_source(name : String) : Tuple(TableSchema, Array(Row))?
+      bound = @cte_bindings[name]?
+      return nil unless bound
+      schema, rows = bound
+      {schema, rows}
+    end
+
+    private def run_generic_joins(left_alias : String, left_schema : TableSchema, left_rows : Array(Row), joins : Array(AST::JoinClause), binder : ParamBinder) : Tuple(Array(Row), TableSchema)
+      parts = Array(Tuple(String, TableSchema)).new
+      parts << {left_alias, left_schema}
+      right_entries = Array(Array({key: Bytes, row: Row})).new
+      joins.each do |join|
+        j_alias = join.alias_name || join.tbl
+        if src = cte_source(join.tbl)
+          j_schema, j_rows = src
+          parts << {j_alias, j_schema}
+          right_entries << j_rows.map { |r| {key: Bytes.empty, row: r} }
+        else
+          j_table = @tables[join.tbl]? || raise DB::Error.new("no such table: #{join.tbl}")
+          j_bt = @btrees[join.tbl]? || raise DB::Error.new("no btree for table: #{join.tbl}")
+          parts << {j_alias, j_table.schema}
+          entries = [] of {key: Bytes, row: Row}
+          codec = Storage::RowCodec
+          j_bt.scan { |k, v| entries << {key: k.dup, row: codec.decode(v)} }
+          right_entries << entries
+        end
+      end
+      partials = (0...parts.size).map { |i| build_joined_schema(parts[0..i]) }
+      joined_schema = partials.last
+      current_rows = left_rows.map { |r| r.map { |v| v } }
+      joins.each_with_index do |join, i|
+        j_cols = parts[i + 1][1].cols.size
+        right_preserved = join.join_type == AST::JoinClause::Type::Right || join.join_type == AST::JoinClause::Type::Full
+        left_preserved = join.join_type == AST::JoinClause::Type::Left || join.join_type == AST::JoinClause::Type::Full
+        entries = right_entries[i].map { |e| JoinEntry.new(e[:key], e[:row]) }
+        current_rows = join_step(join, current_rows, entries, j_cols, partials[i + 1], binder, left_preserved, right_preserved)
+      end
+      {current_rows, joined_schema}
+    end
+
+    private def exec_select_stmt(q : AST::SelectStmt, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
+      case q
+      when AST::Select         then exec_select(q, binder, committed_only)
+      when AST::CompoundSelect then exec_compound(q, binder, committed_only)
+      when AST::WithSelect     then exec_with_ctes(q.ctes, q.recursive, binder, committed_only) { exec_select_stmt(q.stmt, binder, committed_only) }
+      else raise DB::Error.new("unsupported select #{q.class}")
+      end
+    end
+
+    private def exec_compound(stmt : AST::CompoundSelect, binder : ParamBinder, committed_only : Bool = false) : QueryResult
+      lq = query_result_of(stmt.left, binder, committed_only)
+      rq = query_result_of(stmt.right, binder, committed_only)
+      if lq.col_names.size != rq.col_names.size
+        raise DB::Error.new("all SELECTs to the left and right of #{stmt.op} do not have the same number of result columns")
+      end
+      rows = case stmt.op
+             when AST::CompoundOp::UnionAll then lq.rows + rq.rows
+             when AST::CompoundOp::Union    then dedup_rows(lq.rows + rq.rows)
+             when AST::CompoundOp::Intersect
+               rkeys = Set(String).new
+               rq.rows.each { |r| rkeys << canonical_key(r) }
+               seen = Set(String).new
+               lq.rows.select { |r| k = canonical_key(r); rkeys.includes?(k) && seen.add?(k) }
+             when AST::CompoundOp::Except
+               rkeys = Set(String).new
+               rq.rows.each { |r| rkeys << canonical_key(r) }
+               seen = Set(String).new
+               lq.rows.select { |r| k = canonical_key(r); !rkeys.includes?(k) && seen.add?(k) }
+             else raise DB::Error.new("unsupported compound op")
+             end
+      rows = order_compound_rows(rows, stmt.order_by, lq.col_names, binder) unless stmt.order_by.empty?
+      rows = apply_limit_values(rows, stmt.limit_expr, stmt.offset_expr, binder) if stmt.limit_expr
+      QueryResult.new(lq.col_names, rows)
+    end
+
+    private def order_compound_rows(rows : Array(Row), order_by : Array(AST::OrderItem), col_names : Array(String), binder : ParamBinder) : Array(Row)
+      keys = rows.map do |row|
+        order_by.map do |item|
+          if ord = order_expr_ordinal(item.expr)
+            raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > col_names.size
+            row[ord - 1]?
+          elsif (expr = item.expr).is_a?(AST::ColRef)
+            if expr.tbl.nil? && (idx = col_names.index(expr.col))
+              row[idx]?
+            elsif t = expr.tbl
+              if idx = col_names.index("#{t}.#{expr.col}")
+                row[idx]?
+              elsif idx = col_names.index(expr.col)
+                row[idx]?
+              else
+                eval_expr(item.expr, row, compound_schema(col_names), binder)
+              end
+            else
+              eval_expr(item.expr, row, compound_schema(col_names), binder)
+            end
+          else
+            eval_expr(item.expr, row, compound_schema(col_names), binder)
+          end
+        end
+      end
+      stable_sort_indices(keys, order_by).map { |i| rows[i] }
+    end
+
+    private def compound_schema(col_names : Array(String)) : TableSchema
+      TableSchema.new("_compound_", col_names.map { |n| ColSchema.new(n, "TEXT", false) }, [] of String)
+    end
+
+    private def apply_limit_values(rows : Array(Row), limit_e : AST::Expr?, offset_e : AST::Expr?, binder : ParamBinder) : Array(Row)
+      lim = limit_e ? limit_value(eval_expr(limit_e, [] of Value, nil, binder)) : Int64::MAX
+      off = offset_e ? limit_value(eval_expr(offset_e, [] of Value, nil, binder)) : 0_i64
+      off = 0_i64 if off < 0
+      start = off >= rows.size ? rows.size : off.to_i
+      count = lim < 0 ? rows.size - start : Math.min(lim, (rows.size - start).to_i64).to_i
+      rows[start, count]
+    end
+
     private def exec_stmt(stmt : AST::Stmt, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
       case stmt
+      when AST::With            then exec_with_ctes(stmt.ctes, stmt.recursive, binder, committed_only) { exec_stmt(stmt.stmt, binder, committed_only) }
       when AST::CreateTable   then exec_create_table(stmt, binder)
       when AST::CreateIndex   then exec_create_index(stmt)
       when AST::AlterTable    then exec_alter_table(stmt, binder)
       when AST::Insert        then exec_insert(stmt, binder)
       when AST::Select        then exec_select(stmt, binder, committed_only)
+      when AST::CompoundSelect then exec_compound(stmt, binder, committed_only)
+      when AST::WithSelect    then exec_select_stmt(stmt, binder, committed_only)
       when AST::Update        then exec_update(stmt, binder)
       when AST::Delete        then exec_delete(stmt, binder)
       when AST::DropTable     then exec_drop_table(stmt, binder)
@@ -833,7 +1004,10 @@ module TrashPandaDB::SQL
     end
 
     private def exec_explain(stmt : AST::Explain, binder : ParamBinder) : QueryResult
-      sel = stmt.stmt
+      sel = stmt.stmt.as?(AST::Select)
+      unless sel
+        return QueryResult.new(["QUERY PLAN"], [["Scan: compound select".as(Value)]])
+      end
       from_tbl = sel.from_tbl
       unless from_tbl
         return QueryResult.new(["QUERY PLAN"], [["Scan: no FROM clause".as(Value)]])
@@ -1502,7 +1676,86 @@ module TrashPandaDB::SQL
         end
       end
 
-      stmt.value_rows.each do |val_exprs|
+      effective_rows : Array(Array(AST::Expr)) = stmt.value_rows
+      literal_rows : Array(Row)? = nil
+      if sel_stmt = stmt.select_stmt
+        qr = query_result_of(sel_stmt, binder)
+        literal_rows = qr.rows
+        effective_rows = [] of Array(AST::Expr)
+      end
+
+      if lit = literal_rows
+        lit.each do |lit_row|
+          row = Array(Value).new(schema.cols.size, nil.as(Value))
+          if stmt.col_names.empty?
+            if lit_row.size != schema.cols.size
+              raise DB::Error.new("#{lit_row.size} values for #{schema.cols.size} columns")
+            end
+            lit_row.each_with_index { |v, i| row[i] = v }
+          else
+            if lit_row.size != stmt.col_names.size
+              raise DB::Error.new("#{lit_row.size} values for #{stmt.col_names.size} columns")
+            end
+            stmt.col_names.each_with_index { |col_name, i| row[schema.col_index(col_name)] = lit_row[i] }
+          end
+          if pk_idx = schema.pk_idx
+            if schema.auto_pk && row[pk_idx].nil?
+              row[pk_idx] = table.next_rowid
+              table.next_rowid += 1
+            end
+          end
+          schema.cols.each_with_index do |col, i|
+            if row[i].nil? && (default_ast = col.default_ast)
+              row[i] = eval_expr(default_ast, row, schema, binder)
+            end
+          end
+          schema.cols.each_with_index do |col, i|
+            raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && row[i].nil?
+          end
+          enforce_checks(schema, row, binder)
+          enforce_fk_on_write(schema, row)
+          bt = @btrees[stmt.tbl]? || raise DB::Error.new("no btree for table: #{stmt.tbl}")
+          rowid = if pk_idx = schema.pk_idx
+            v = row[pk_idx]
+            v.is_a?(Int64) ? v : table.next_rowid
+          else
+            table.next_rowid
+          end
+          if pk_idx = schema.pk_idx
+            if schema.auto_pk
+              pk_val = row[pk_idx]
+              if pk_val.is_a?(Int64) && pk_val >= table.next_rowid
+                table.next_rowid = pk_val + 1
+              end
+            end
+          else
+            table.next_rowid += 1
+          end
+          key = codec.encode_key(rowid)
+          if bt.search(key)
+            case stmt.conflict
+            when AST::Insert::Conflict::Ignore then next
+            when AST::Insert::Conflict::Replace then bt.delete(key)
+            else raise DB::Error.new("UNIQUE constraint failed: #{schema.name}")
+            end
+          end
+          bt.insert(key, codec.encode(row))
+          insert_index_entries(stmt.tbl, schema, row, rowid)
+          table.bump_est_rows(1_i64)
+          rows_affected += 1
+          @last_insert_rowid = rowid
+          returning_rows.try(&.<< row)
+        end
+        save_catalog
+        @pager.commit unless in_transaction?
+        if (ret_cols = stmt.returning) && (rrows = returning_rows)
+          col_names, out_rows = project_cols(ret_cols, rrows, schema, binder)
+          return QueryResult.new(col_names, out_rows)
+        end
+        return ExecResult.new(rows_affected, @last_insert_rowid)
+      end
+
+      effective_rows.each do |val_exprs|
         row = Array(Value).new(schema.cols.size, nil.as(Value))
 
         if stmt.col_names.empty?
@@ -1726,18 +1979,18 @@ module TrashPandaDB::SQL
     # the binder arguments, so a node re-evaluated against different params
     # (e.g. a DEFAULT-expression subquery evaluated with a fresh empty
     # binder) never reuses a result computed with other params.
-    private def exec_subquery(stmt : AST::Select, binder : ParamBinder) : ExecuteResult
+    private def exec_subquery(stmt : AST::SelectStmt, binder : ParamBinder) : ExecuteResult
       key = subquery_cache_key(stmt, binder)
       if cached = @subquery_cache[key]?
         return cached
       end
       @subquery_exec_count.add(1)
-      result = exec_select(stmt, binder)
+      result = exec_select_stmt(stmt, binder)
       @subquery_cache[key] = result
       result
     end
 
-    private def subquery_cache_key(stmt : AST::Select, binder : ParamBinder) : String
+    private def subquery_cache_key(stmt : AST::SelectStmt, binder : ParamBinder) : String
       String.build do |io|
         io << stmt.object_id << ':'
         binder.args.each do |arg|
@@ -1783,14 +2036,22 @@ module TrashPandaDB::SQL
 
       # ── Sub-select in FROM ──────────────────────────────────────────────────
       if from_subq = stmt.from_subquery
-        raise DB::Error.new("JOINs on subquery in FROM not yet supported") if stmt.joins.present?
         alias_name = stmt.from_alias || "_sub_"
-        inner = exec_select(from_subq, binder, committed_only)
-        inner_qr = inner.as?(QueryResult) || raise DB::Error.new("subquery failed")
+        inner_qr = query_result_of(from_subq, binder, committed_only)
         sub_cols = inner_qr.col_names.map { |n| ColSchema.new("#{alias_name}.#{n}", "TEXT", false) }
         sub_schema = TableSchema.new("_sub_", sub_cols, [] of String)
         sub_rows = inner_qr.rows
-
+        if stmt.joins.present?
+          joined_rows, joined_schema = run_generic_joins(alias_name, sub_schema, sub_rows, stmt.joins, binder)
+          if where = stmt.where_expr
+            joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
+          end
+          return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.present?
+          if aggregate_query?(stmt)
+            return exec_implicit_aggregate(stmt, joined_rows, joined_schema, binder)
+          end
+          return finish_select(stmt, joined_rows, joined_schema, binder)
+        end
         if where = stmt.where_expr
           sub_rows = sub_rows.select { |row| truthy?(eval_expr(where, row, sub_schema, binder)) }
         end
@@ -1801,6 +2062,33 @@ module TrashPandaDB::SQL
         return finish_select(stmt, sub_rows, sub_schema, binder)
       end
       # ── end sub-select ──────────────────────────────────────────────────────
+
+      if from_tbl && (cd = cte_source(from_tbl))
+        cte_schema, cte_rows = cd
+        alias_name = stmt.from_alias || from_tbl
+        cols = cte_schema.cols.map { |c| ColSchema.new("#{alias_name}.#{c.name}", c.type_str, c.not_null) }
+        material_schema = TableSchema.new(cte_schema.name, cols, [] of String)
+        rows2 = cte_rows
+        if stmt.joins.present?
+          joined_rows, joined_schema = run_generic_joins(alias_name, material_schema, rows2, stmt.joins, binder)
+          if where = stmt.where_expr
+            joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
+          end
+          return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.present?
+          if aggregate_query?(stmt)
+            return exec_implicit_aggregate(stmt, joined_rows, joined_schema, binder)
+          end
+          return finish_select(stmt, joined_rows, joined_schema, binder)
+        end
+        if where = stmt.where_expr
+          rows2 = rows2.select { |row| truthy?(eval_expr(where, row, material_schema, binder)) }
+        end
+        return exec_group_by(stmt, rows2, material_schema, binder) if stmt.group_by.present?
+        if aggregate_query?(stmt)
+          return exec_implicit_aggregate(stmt, rows2, material_schema, binder)
+        end
+        return finish_select(stmt, rows2, material_schema, binder)
+      end
 
       if from_tbl.nil? && stmt.sel_cols.size == 1
         col = stmt.sel_cols[0]
@@ -1829,6 +2117,19 @@ module TrashPandaDB::SQL
         # ── JOIN path ──────────────────────────────────────────────────────────
         if stmt.joins.present?
           left_alias = stmt.from_alias || from_tbl
+          if stmt.joins.any? { |j| cte_source(j.tbl) }
+            current0 = [] of Row
+            bt.scan { |_, v| current0 << Storage::RowCodec.decode(v) }
+            joined_rows, joined_schema = run_generic_joins(left_alias, schema, current0, stmt.joins, binder)
+            if where = stmt.where_expr
+              joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
+            end
+            return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.present?
+            if aggregate_query?(stmt)
+              return exec_implicit_aggregate(stmt, joined_rows, joined_schema, binder)
+            end
+            return finish_select(stmt, joined_rows, joined_schema, binder)
+          end
 
           # Collect all (alias, schema, btree) triples
           join_parts = Array(Tuple(String, TableSchema, Storage::BTree)).new
@@ -4971,7 +5272,32 @@ module TrashPandaDB::SQL
       "\"#{name.gsub("\"", "\"\"")}\""
     end
 
-    private def select_to_sql(sel : AST::Select) : String
+    private def select_to_sql(sel : AST::SelectStmt) : String
+      case sel
+      when AST::CompoundSelect
+        op_sql = case sel.op
+                 when AST::CompoundOp::Union then "UNION"
+                 when AST::CompoundOp::UnionAll then "UNION ALL"
+                 when AST::CompoundOp::Intersect then "INTERSECT"
+                 when AST::CompoundOp::Except then "EXCEPT"
+                 else "UNION"
+                 end
+        sql = "#{select_to_sql(sel.left)} #{op_sql} #{select_to_sql(sel.right)}"
+        unless sel.order_by.empty?
+          sql += " ORDER BY #{sel.order_by.map { |oi| s = expr_to_sql(oi.expr); s += oi.asc ? " ASC" : " DESC"; s += oi.nulls_first ? " NULLS FIRST" : (oi.nulls_first == false ? " NULLS LAST" : ""); s }.join(", ")}"
+        end
+        sql += " LIMIT #{expr_to_sql(sel.limit_expr.not_nil!)}" if sel.limit_expr
+        sql += " OFFSET #{expr_to_sql(sel.offset_expr.not_nil!)}" if sel.offset_expr
+        return sql
+      when AST::WithSelect
+        cte_sql = sel.ctes.map do |c|
+          cols = c.cols.empty? ? "" : "(#{c.cols.join(",")})"
+          "#{quote_ident(c.name)}#{cols} AS (#{select_to_sql(c.query)})"
+        end.join(", ")
+        rec = sel.recursive ? " RECURSIVE" : ""
+        return "WITH#{rec} #{cte_sql} #{select_to_sql(sel.stmt)}"
+      end
+      sel = sel.as(AST::Select)
       sql = String.build { |io|
         io << "SELECT"
         io << " DISTINCT" if sel.distinct
