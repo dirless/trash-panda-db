@@ -208,6 +208,45 @@ module RaftNodeServer
     "#{tcp_host}:#{port}"
   end
 
+  # Leader-side counterpart of the joiner-side substitution in `run`: a joiner
+  # built before announce_addr (or one whose source-host probe failed) still
+  # sends its wildcard bind address verbatim. The receiving node substitutes
+  # the connection's remote IP -- the address it actually sees the joiner at --
+  # so the wildcard is never stored as a reachable member address. A routable
+  # announced address is kept verbatim.
+  def self.substituted_join_addrs(raft_addr : String, client_addr : String,
+                                  remote_host : String?) : {String, String}
+    {announce_addr(raft_addr, remote_host), announce_addr(client_addr, remote_host)}
+  end
+
+  # Classifies a join reply for the joining node's retry loop: :finish means
+  # admission is committed (call finish_joining), :retry means transient
+  # (not leader / config change in progress), :fatal means permanent.
+  #
+  # An idempotent retry -- admission already committed -- can still surface as
+  # an "already a member" error when it raced the commit (propose_add_node's
+  # membership check, or the leader's conflict reply echoing the stored
+  # addresses). Same addresses: finish. Conflicting addresses, or a node_id
+  # that belongs to the receiving node itself: fatal -- finishing there would
+  # enable elections under an identity the cluster admitted differently (or
+  # not at all).
+  def self.join_reply_action(reply : JSON::Any, node_id : String,
+                             raft_addr : String, client_addr : String) : Symbol
+    return :finish if reply["ok"]?.try(&.as_bool?)
+    err = reply["error"]?.try(&.as_s?) || ""
+    if err.includes?("receiving this join")
+      :fatal
+    elsif err.includes?("retry in a moment") || err.includes?("not the leader")
+      :retry
+    elsif err.starts_with?("'#{node_id}' is already a member with")
+      (err.includes?("raft=#{raft_addr}") && err.includes?("client=#{client_addr}")) ? :finish : :fatal
+    elsif err.includes?("already a cluster member")
+      :finish
+    else
+      :fatal
+    end
+  end
+
   private def self.source_host_towards(addr : String) : String?
     host, port = split_host_port(addr) || return nil
     sock = TCPSocket.new(host, port, connect_timeout: 2.seconds)
@@ -234,14 +273,16 @@ module RaftNodeServer
   # follower forwards the original line so the leader re-runs the same checks
   # (and the token gate) rather than trusting the proxy.
   private def self.handle_join(line : String, req : JSON::Any,
-                               node : TrashPandaDB::Replication::RaftNode) : String
+                               node : TrashPandaDB::Replication::RaftNode,
+                               remote_host : String? = nil) : String
     new_id          = req["node_id"]?.try(&.as_s?) || ""
     new_raft_addr   = req["raft_addr"]?.try(&.as_s?) || ""
     new_client_addr = req["client_addr"]?.try(&.as_s?) || ""
+    new_raft_addr, new_client_addr = substituted_join_addrs(new_raft_addr, new_client_addr, remote_host)
     validate_join_params(new_id, new_raft_addr, new_client_addr)
 
     if new_id == node.node_id
-      return join_reply(false, "'#{new_id}' is already a cluster member")
+      return join_reply(false, "'#{new_id}' is already a member receiving this join")
     end
     if existing = node.members[new_id]?
       # Same identity, same addresses: a joining node retrying an admission that
@@ -257,10 +298,25 @@ module RaftNodeServer
       join_reply(true)
     rescue ex : DB::Error
       leader = node.leader_id
-      if leader && (leader_addr = node.client_addr_for(leader))
+      err = ex.message || "not the leader"
+      # propose_add_node checks membership under the leader's lock; a retry of
+      # an admission that committed just before this attempt lands here. Same
+      # addresses is the idempotent success case, not a failure.
+      if err.includes?("already a cluster member") && (existing = node.members[new_id]?)
+        if existing[:raft] == new_raft_addr && existing[:client] == new_client_addr
+          return join_reply(true)
+        end
+        return join_reply(false, "'#{new_id}' is already a member with raft=#{existing[:raft]} " \
+                                 "client=#{existing[:client]}")
+      end
+      # Only a not-leader refusal is forwarded: the leader re-runs substitution
+      # (against the address it sees, not this follower's) and validation on the
+      # forwarded line. Other errors (config change in progress, a racing
+      # membership commit) are the joiner's to retry or interpret.
+      if leader && (leader_addr = node.client_addr_for(leader)) && err.includes?("not the leader")
         forward_to(leader_addr, line)
       else
-        join_reply(false, ex.message || "not leader")
+        join_reply(false, err)
       end
     end
   end
@@ -430,7 +486,9 @@ module RaftNodeServer
 
       when "join"
         # A new node requests admission. node_id, raft_addr, client_addr are required.
-        handle_join(line.strip, req, node)
+        remote = sock.remote_address
+        remote_host = remote.is_a?(Socket::IPAddress) ? remote.address : nil
+        handle_join(line.strip, req, node, remote_host)
 
       when "propose"
         sql = req["sql"].as_s
@@ -694,6 +752,17 @@ module RaftNodeServer
         STDERR.puts "[#{node_id}] announcing raft=#{announced_raft} client=#{announced_client}"
       end
 
+      # The source-host probe can come up empty (e.g. --join names the cluster
+      # by hostname). A wildcard announcement is then rejected leader-side, so
+      # refuse to enter the retry loop with one: there is nothing to retry.
+      begin
+        validate_join_params(node_id, announced_raft, announced_client)
+      rescue ex : ArgumentError
+        STDERR.puts "[#{node_id}] join failed: #{ex.message}; pass a routable " \
+                    "--raft/--client address when joining"
+        exit 1
+      end
+
       spawn do
         join_payload = JSON.build do |j|
           j.object do
@@ -710,19 +779,24 @@ module RaftNodeServer
         loop do
           reply_raw = forward_to(addr, join_payload)
           reply     = JSON.parse(reply_raw)
-          if reply["ok"]?.try(&.as_bool)
+          case join_reply_action(reply, node_id, announced_raft, announced_client)
+          when :finish
             STDERR.puts "[#{node_id}] joined cluster successfully"
             node.finish_joining
             break
-          else
+          when :retry
             err = reply["error"]?.try(&.as_s) || "unknown error"
-            if err.includes?("retry in a moment") || err.includes?("not leader")
-              STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
-              sleep 1.second
-            else
-              STDERR.puts "[#{node_id}] join failed: #{err}"
-              sleep 2.seconds
-            end
+            STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
+            sleep 1.second
+          else
+            # Permanent refusal (conflicting addresses for a taken node_id,
+            # wildcard announcement, ...): retrying can never succeed, and
+            # staying in joining mode suppresses elections forever. Stop the
+            # node instead of leaving it silently non-electing.
+            err = reply["error"]?.try(&.as_s) || "unknown error"
+            STDERR.puts "[#{node_id}] join failed permanently: #{err}; shutting down"
+            node.stop rescue nil
+            exit 1
           end
         rescue exception
           STDERR.puts "[#{node_id}] join error: #{exception.message}, retrying…"

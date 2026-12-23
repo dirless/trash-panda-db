@@ -343,15 +343,50 @@ class ClientApiJoinValidationTest < TPDBTest
     end
   end
 
-  def test_wildcard_raft_addr_is_rejected_over_the_client_api
-    with_client_api do |node, port|
-      assert wait_for_client_api_leader(node)
-      reply = client_api_request(port, "join",
-        {"node_id" => "n9", "raft_addr" => "0.0.0.0:9001", "client_addr" => "10.0.0.9:9002"})
-      assert_equal false, reply["ok"].as_bool
-      assert_match /wildcard/, reply["error"].as_s
-      assert_nil node.members["n9"]?
+  def test_wildcard_raft_addr_is_substituted_with_the_remote_host_over_the_client_api
+    # A pre-announce_addr joiner (or one whose source-host probe failed) sends
+    # its wildcard bind address verbatim; the leader substitutes the observed
+    # remote IP so the wildcard is never stored as a reachable member address.
+    # The joiner is a real listening node on 127.0.0.1 so the membership change
+    # can commit (the leader needs a majority ack).
+    server = TCPServer.new("127.0.0.1", 0)
+    join_port = server.local_address.port
+    server.close
+    dir = File.join(Dir.tempdir, "tpdb_join_subst_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(dir)
+    join_db = TrashPandaDB::SQL::Database.new(
+      TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db"))
+    )
+    joiner = TrashPandaDB::Replication::RaftNode.new(
+      node_id: "n9", listen_addr: "127.0.0.1:#{join_port}", peers: [] of String,
+      sql_db: join_db, data_dir: dir, joining: true
+    )
+    begin
+      joiner.start
+      with_client_api do |node, port|
+        assert wait_for_client_api_leader(node)
+        reply = client_api_request(port, "join",
+          {"node_id" => "n9", "raft_addr" => "0.0.0.0:#{join_port}", "client_addr" => "[::]:9002"})
+        assert_equal true, reply["ok"].as_bool
+        assert_equal "127.0.0.1:#{join_port}", node.members["n9"][:raft]
+        assert_equal "127.0.0.1:9002", node.members["n9"][:client]
+      end
+    ensure
+      joiner.stop rescue nil
+      Dir.glob(File.join(dir, "*")).each { |f| File.delete(f) rescue nil }
+      Dir.delete(dir) rescue nil
     end
+  end
+
+  def test_wildcard_addr_is_kept_and_rejected_when_no_remote_host_is_known
+    assert_equal({"0.0.0.0:9001", "0.0.0.0:9002"},
+      RaftNodeServer.substituted_join_addrs("0.0.0.0:9001", "0.0.0.0:9002", nil))
+    assert_raises_matching(ArgumentError, /wildcard/) do
+      raft, client = RaftNodeServer.substituted_join_addrs("0.0.0.0:9001", "10.0.0.2:9002", nil)
+      RaftNodeServer.validate_join_params("n2", raft, client)
+    end
+    assert_equal({"10.0.0.9:9001", "10.0.0.2:9002"},
+      RaftNodeServer.substituted_join_addrs("0.0.0.0:9001", "10.0.0.2:9002", "10.0.0.9"))
   end
 
   def test_duplicate_node_id_with_a_conflicting_address_is_rejected
@@ -374,6 +409,48 @@ class ClientApiJoinValidationTest < TPDBTest
         {"node_id" => "n2", "raft_addr" => "127.0.0.1:1", "client_addr" => "127.0.0.1:2"})
       assert_equal true, reply["ok"].as_bool
     end
+  end
+end
+
+class ClientApiJoinReplyActionTest < TPDBTest
+  # The joiner-side classifier behind the --join retry loop: :finish must be
+  # the *only* path to finish_joining, and an already-committed admission
+  # retrying with the same addresses is :finish, never a hard failure.
+  private def action(ok : Bool, error : String?) : Symbol
+    raw = error ? %({"ok":#{ok},"error":#{error.to_json}}) : %({"ok":#{ok}})
+    RaftNodeServer.join_reply_action(JSON.parse(raw), "n2", "10.0.0.2:9001", "10.0.0.2:9002")
+  end
+
+  def test_ok_finishes_joining
+    assert_equal :finish, action(true, nil)
+  end
+
+  def test_idempotent_retry_with_the_same_addresses_finishes
+    assert_equal :finish, action(false, "'n2' is already a member with raft=10.0.0.2:9001 client=10.0.0.2:9002")
+  end
+
+  def test_already_a_cluster_member_finishes
+    # propose_add_node's own membership error surfacing when a retry races the
+    # commit of its first attempt.
+    assert_equal :finish, action(false, "'n2' is already a cluster member")
+  end
+
+  def test_conflicting_addresses_are_fatal
+    assert_equal :fatal, action(false, "'n2' is already a member with raft=10.0.0.99:9001 client=10.0.0.2:9002")
+    assert_equal :fatal, action(false, "'n2' is already a member with raft=10.0.0.2:9001 client=10.0.0.99:9002")
+  end
+
+  def test_joining_as_the_receiving_node_is_fatal
+    assert_equal :fatal, action(false, "'n2' is already a member receiving this join")
+  end
+
+  def test_transient_errors_retry
+    assert_equal :retry, action(false, "membership change in progress, retry in a moment")
+    assert_equal :retry, action(false, "not the leader (leader=n1)")
+  end
+
+  def test_other_errors_are_fatal
+    assert_equal :fatal, action(false, "raft_addr \"0.0.0.0:9001\" uses the wildcard host")
   end
 end
 

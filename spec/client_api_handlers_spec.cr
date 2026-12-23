@@ -341,7 +341,54 @@ class ClientApiJoinHandlerTest < TPDBTest
          "raft_addr"     => "127.0.0.1:#{client_api_handlers_free_port}",
          "client_addr"   => "127.0.0.1:#{client_api_handlers_free_port}"})
       assert_equal false, reply["ok"].as_bool
-      assert_match /already a cluster member/, reply["error"].as_s
+      assert_match /already a member receiving this join/, reply["error"].as_s
+    end
+  end
+
+  def test_idempotent_retry_finishes_joining_end_to_end
+    # The scenario behind #94: a joiner's first admission commits but the reply
+    # is lost, so it retries the identical join. That retry must be a success
+    # the joiner acts on (finish_joining), not a permanent refusal that leaves
+    # the node non-electing. Exercised through the real client API here; the
+    # retry loop's own classification is covered by join_reply_action specs.
+    join_dir = client_api_handlers_tmp_dir
+    join_raft_port = client_api_handlers_free_port
+    join_db = TrashPandaDB::SQL::Database.new(
+      TrashPandaDB::Storage::Pager.new(File.join(join_dir, "data.db"))
+    )
+    joiner = TrashPandaDB::Replication::RaftNode.new(
+      node_id: "n9",
+      listen_addr: "127.0.0.1:#{join_raft_port}",
+      peers: [] of String,
+      sql_db: join_db,
+      data_dir: join_dir,
+      joining: true
+    )
+    begin
+      joiner.start
+      client_api_handlers_with do |node, port|
+        assert client_api_handlers_wait_leader(node)
+        raft_addr   = "127.0.0.1:#{join_raft_port}"
+        client_addr = "127.0.0.1:#{client_api_handlers_free_port}"
+
+        reply = client_api_handlers_request2(port, "join",
+          {"node_id" => "n9", "raft_addr" => raft_addr, "client_addr" => client_addr})
+        assert_equal true, reply["ok"].as_bool
+
+        # Lost-reply retry: same identity, same addresses.
+        assert joiner.joining?
+        reply = client_api_handlers_request2(port, "join",
+          {"node_id" => "n9", "raft_addr" => raft_addr, "client_addr" => client_addr})
+        assert_equal true, reply["ok"].as_bool
+        assert_equal :finish,
+          RaftNodeServer.join_reply_action(reply, "n9", raft_addr, client_addr)
+        joiner.finish_joining
+        refute joiner.joining?
+      end
+    ensure
+      joiner.stop rescue nil
+      Dir.glob(File.join(join_dir, "*")).each { |f| File.delete(f) rescue nil }
+      Dir.delete(join_dir) rescue nil
     end
   end
 end

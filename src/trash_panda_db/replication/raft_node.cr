@@ -375,6 +375,10 @@ module TrashPandaDB::Replication
       end
     end
 
+    def joining? : Bool
+      @mu.synchronize { @joining }
+    end
+
     # Called after a successful join to re-enable elections.
     def finish_joining : Nil
       @mu.synchronize { @joining = false }
