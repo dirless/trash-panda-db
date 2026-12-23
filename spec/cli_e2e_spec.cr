@@ -153,6 +153,49 @@ class HammerFakeClusterTest < TPDBTest
   end
 end
 
+class MigrateCliE2eTest < TPDBTest
+  include CliE2eHelpers
+
+  private def migrate_binary : String
+    File.expand_path("../src/trashpandadb.cr", __DIR__)
+  end
+
+  private def write_v1_fixture(path : String) : Nil
+    json = %({"version":1,"tables":[{"name":"t","col_names":["a"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":-1,"auto_pk":false,"rows":[[1]]}]})
+    header = Bytes.new(64)
+    "TPANDADB".to_slice.copy_to(header[0, 8])
+    IO::ByteFormat::LittleEndian.encode(1_u32, header[8, 4])
+    IO::ByteFormat::LittleEndian.encode(1_u32, header[12, 4])
+    File.open(path, "wb") do |f|
+      f.write(header)
+      page = Bytes.new(4096)
+      json.to_slice.copy_to(page[0, json.bytesize])
+      f.write(page)
+    end
+  end
+
+  def test_migrate_subcommand_succeeds_and_rewrites_header
+    dir = cli_e2e_tmp_dir("tpdb_migrate_e2e")
+    begin
+      path = File.join(dir, "v1.tpdb")
+      write_v1_fixture(path)
+      ok, output_text, _ = cli_e2e_run(migrate_binary, ["migrate", path])
+      assert ok, "trashpandadb migrate failed: #{output_text}"
+      assert_includes output_text, "Migrated"
+      version = IO::ByteFormat::LittleEndian.decode(UInt32, File.read(path).to_slice[8, 4])
+      assert_equal TrashPandaDB::Storage::DB_VERSION, version
+    ensure
+      cli_e2e_cleanup(dir)
+    end
+  end
+
+  def test_migrate_subcommand_without_path_fails_with_usage
+    ok, output_text, _ = cli_e2e_run(migrate_binary, ["migrate"])
+    refute ok
+    assert_includes output_text, "Usage: trashpandadb migrate <path>"
+  end
+end
+
 class CheckSnapshotEdgeTest < TPDBTest
   include CliE2eHelpers
   @dirs = [] of String
