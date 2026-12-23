@@ -16,6 +16,12 @@ module TrashPandaDB::Storage
     getter page_count : UInt32
     getter wal : WAL
     getter path : String?
+    # Head of the free-page chain.  Mirrored in catalog page 1 bytes 9..12
+    # (flagged by byte 13) whenever it changes, so the value is WAL-protected:
+    # a rollback discards the dirty page 1 together with the freed/allocated
+    # pages, and the head can never point at a page the rollback made live
+    # again.  The DB-header copy is rewritten at checkpoint time only.
+    getter free_list_head : UInt32
     # PRAGMA user_version, persisted in reserved DB-header bytes 20..27.
     getter user_version : Int64
     def user_version=(v : Int64); @user_version = v; end
@@ -24,6 +30,12 @@ module TrashPandaDB::Storage
       @path           = path
       @page_count     = 1_u32  # page 1 is reserved for the catalog
       @free_list_head = 0_u32
+      # Page count/head as of the last commit; rollback and savepoint-pops
+      # restore them (page_count also needs it: a rolled-back allocation must
+      # not leave the watermark past pages the header never recorded).
+      @committed_page_count     = 1_u32
+      @committed_free_list_head = 0_u32
+      @savepoint_states = Array(Tuple(String, UInt32, UInt32)).new
       @user_version   = 0_i64
       @cache          = Hash(UInt32, Bytes).new
       @closed         = false
@@ -138,6 +150,7 @@ module TrashPandaDB::Storage
         no = @free_list_head
         page = read_page(no)
         @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, page[1, 4])
+        write_free_list_head_page
         no
       else
         @page_count += 1
@@ -152,17 +165,29 @@ module TrashPandaDB::Storage
       IO::ByteFormat::LittleEndian.encode(@free_list_head, page[1, 4])
       write_page(page_no, page)
       @free_list_head = page_no
+      write_free_list_head_page
     end
 
     # Commit the current transaction: flush WAL, optionally checkpoint when WAL grows large.
     def commit : Nil
       @wal.commit
+      @committed_page_count = @page_count
+      @committed_free_list_head = @free_list_head
+      # A commit ends every savepoint scope; stale snapshots would otherwise
+      # resurrect pre-commit allocator state on a later pop.
+      @savepoint_states.clear
       checkpoint if should_checkpoint?
     end
 
-    # Roll back all dirty (uncommitted) writes.
+    # Roll back all dirty (uncommitted) writes, including the allocator state:
+    # the free-list head returns to its committed value so a page freed by the
+    # rolled-back transaction (live again after rollback) is never handed out,
+    # and pages allocated only inside it are forgotten.
     def rollback : Nil
       @wal.rollback
+      @page_count = @committed_page_count
+      @free_list_head = @committed_free_list_head
+      @savepoint_states.clear
     end
 
     # Force WAL → main file and clear the WAL.
@@ -295,7 +320,7 @@ module TrashPandaDB::Storage
 
       @page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @page_count = 1_u32 if @page_count < 1  # page 1 is reserved for the catalog
-      @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[16, 4])
+      @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_FREELIST_OFFSET, 4])
       @user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[20, 8])
 
       # Replay WAL on top of header page count.
@@ -304,6 +329,38 @@ module TrashPandaDB::Storage
       @wal.committed.each_key do |k|
         @page_count = k if k > @page_count
       end
+
+      # The committed page 1 (from the WAL replay above, or the file) is the
+      # authoritative free-list head: it was committed atomically with the
+      # frees/allocations it describes, unlike the header copy, which is
+      # only rewritten at checkpoint and can lag or lead the WAL by one
+      # transaction.  Legacy catalogs (no flag) keep the header value.
+      if @page_count >= 1
+        begin
+          p1 = read_page(1_u32)
+          if p1[FREE_LIST_FLAG_OFFSET] == FREE_LIST_FLAG
+            @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, p1[FREE_LIST_HEAD_OFFSET, 4])
+          end
+        rescue DB::Error
+          # Truncated/corrupt page 1: keep the header head and defer the
+          # error to the first real read, as before this reconciliation.
+        end
+      end
+      @committed_page_count = @page_count
+      @committed_free_list_head = @free_list_head
+    end
+
+    # Mirror @free_list_head into catalog page 1 through the WAL, so the head
+    # commits/rolls back with the very transaction that freed or allocated the
+    # page.  Page 1 is otherwise owned by Catalog.save, which preserves the
+    # head bytes; before the first catalog save the page is all zeros apart
+    # from these fields, which Catalog.load tolerates (type byte is 0, not
+    # BTREE_PAGE_CATALOG, so it reads as an empty database).
+    private def write_free_list_head_page : Nil
+      page = read_page(1_u32)
+      IO::ByteFormat::LittleEndian.encode(@free_list_head, page[FREE_LIST_HEAD_OFFSET, 4])
+      page[FREE_LIST_FLAG_OFFSET] = FREE_LIST_FLAG
+      write_page(1_u32, page)
     end
 
     private def write_header(f : File? = @file) : Nil
@@ -312,7 +369,7 @@ module TrashPandaDB::Storage
       DB_MAGIC.to_slice.copy_to(buf[DB_MAGIC_OFFSET, 8])
       IO::ByteFormat::LittleEndian.encode(DB_VERSION,       buf[DB_VER_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@page_count,     buf[DB_PGCOUNT_OFFSET, 4])
-      IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[16, 4])
+      IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[DB_FREELIST_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@user_version, buf[20, 8])
       f.seek(0)
       f.write(buf)
@@ -334,14 +391,24 @@ module TrashPandaDB::Storage
 
     def push_savepoint(name : String) : Nil
       @wal.push_savepoint(name)
+      @savepoint_states << {name, @page_count, @free_list_head}
     end
 
     def pop_savepoint(name : String) : Nil
+      idx = @savepoint_states.rindex { |n, _, _| n == name }
       @wal.pop_savepoint(name)
+      return unless idx
+      _, pc, head = @savepoint_states[idx]
+      @page_count = pc
+      @free_list_head = head
+      @savepoint_states = @savepoint_states[0..idx]
     end
 
     def release_savepoint(name : String) : Nil
+      idx = @savepoint_states.rindex { |n, _, _| n == name }
       @wal.release_savepoint(name)
+      return unless idx
+      @savepoint_states = @savepoint_states[0...idx]
     end
   end
 end

@@ -410,7 +410,7 @@ module TrashPandaDB::SQL
         @committed_tables = deep_copy_tables if @tx_stack.empty?
         @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name)
         @tx_depth += 1
-        @pager.wal.push_savepoint(name)
+        @pager.push_savepoint(name)
       end
     end
 
@@ -425,7 +425,7 @@ module TrashPandaDB::SQL
           @committed_tables = nil
           @raw_tx_fiber = nil
         end
-        @pager.wal.release_savepoint(name)
+        @pager.release_savepoint(name)
       end
     end
 
@@ -441,7 +441,7 @@ module TrashPandaDB::SQL
         @last_insert_rowid = snap.last_insert_rowid
         @indexes = snap.indexes.dup
         @col_indexes = snap.col_indexes.transform_values(&.dup)
-        @pager.wal.pop_savepoint(name)
+        @pager.pop_savepoint(name)
         load_catalog if @tx_depth == 0
       end
     end

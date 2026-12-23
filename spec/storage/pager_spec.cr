@@ -69,6 +69,94 @@ class TrashPandaDBStoragePagerInMemoryModeNilPathTest < TPDBTest
     assert_equal 0x11_u8, result[0]
   end
 
+  def test_rollback_after_free_page_does_not_hand_out_live_page
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    live = pager.allocate_page
+    pager.write_page(live, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xAB_u8))
+    pager.commit
+
+    pager.free_page(live)
+    pager.rollback
+
+    assert_equal 0xAB_u8, pager.read_page(live)[0]
+    refute_equal live, pager.allocate_page
+  end
+
+  def test_committed_free_page_is_reused_by_allocate_page
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    live = pager.allocate_page
+    pager.write_page(live, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xAB_u8))
+    pager.commit
+
+    pager.free_page(live)
+    pager.commit
+
+    assert_equal live, pager.allocate_page
+  end
+
+  def test_pop_savepoint_after_free_page_does_not_hand_out_live_page
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    live = pager.allocate_page
+    pager.write_page(live, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xCD_u8))
+    pager.commit
+
+    pager.push_savepoint("s")
+    pager.free_page(live)
+    pager.pop_savepoint("s")
+
+    assert_equal 0xCD_u8, pager.read_page(live)[0]
+    refute_equal live, pager.allocate_page
+  end
+
+  def test_rollback_forgets_pages_allocated_inside_transaction
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.allocate_page
+    pager.commit
+    count = pager.page_count
+
+    pager.allocate_page
+    pager.rollback
+
+    assert_equal count, pager.page_count
+    assert_equal count + 1, pager.allocate_page
+  end
+
+  def test_committed_free_list_survives_wal_replay_without_checkpoint
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      live = pager1.allocate_page
+      pager1.write_page(live, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x77_u8))
+      pager1.commit
+      pager1.free_page(live)
+      pager1.commit
+      # No checkpoint: the head must come back from the WAL-committed page 1,
+      # not from the stale DB-header copy.
+      pager1.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal live, pager2.free_list_head
+      assert_equal live, pager2.allocate_page
+      pager2.close
+    end
+  end
+
+  def test_rolled_back_free_page_is_not_in_free_list_after_reopen
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      live = pager1.allocate_page
+      pager1.write_page(live, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x99_u8))
+      pager1.commit
+      pager1.free_page(live)
+      pager1.rollback
+      pager1.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0x99_u8, pager2.read_page(live)[0]
+      refute_equal live, pager2.allocate_page
+      pager2.close
+    end
+  end
+
   def test_multiple_pages_are_isolated
     pager = TrashPandaDB::Storage::Pager.new(nil)
     (1_u32..4_u32).each do |n|

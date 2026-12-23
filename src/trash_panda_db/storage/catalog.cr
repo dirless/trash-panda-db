@@ -23,6 +23,10 @@ module TrashPandaDB::Storage
   #   [1-2]  table_count : UInt16 LE
   #   [3-6]  next_catalog_page : UInt32 LE (0 = none; multi-page catalogue not yet used)
   #   [7-8]  index_count : UInt16 LE
+  #   [9-12] free_list_head : UInt32 LE (only meaningful when byte 13 is
+  #          FREE_LIST_FLAG; legacy catalogs have 0/absent there)
+  #   [13]   free-list flag : 1 = bytes 9..12 hold the free-list head
+  #   [14]   row-count flag; [15] extensions flag (see below)
   #   [9-15] reserved; byte 15 is a catalog-extensions flag: 1 means table
   #          entries carry a per-column extensions block (see encode_entry).
   #          0/absent means legacy v3 layout. Old catalogs load unchanged;
@@ -103,6 +107,17 @@ module TrashPandaDB::Storage
       reserved[5] = 1_u8 # row-count flag (byte 14 overall)
       reserved[6] = 1_u8 # extensions flag (byte 15 overall)
       io1.write(reserved)
+      # Bytes 9..12 held zeros; the free-list head now lives there (page 1
+      # is WAL-protected, the DB header is not). Preserve the pager's
+      # current head: freeing surplus catalog overflow pages above may
+      # already have moved it, and those frees are part of this save.
+      free_head = Bytes.new(4)
+      LE.encode(pager.free_list_head, free_head)
+      io1.seek(FREE_LIST_HEAD_OFFSET.to_i64)
+      io1.write(free_head)
+      io1.seek(FREE_LIST_FLAG_OFFSET.to_i64)
+      io1.write_byte(FREE_LIST_FLAG)
+      io1.seek(16_i64)
       io1.write(chunks[0])
       page1 = Bytes.new(PAGE_SIZE.to_i)
       io1.to_slice.copy_to(page1)

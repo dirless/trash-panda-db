@@ -63,6 +63,27 @@ class TransactionsBasicCommitAndRollbackTest < TPDBTest
     end
   end
 
+  def test_rolled_back_drop_does_not_hand_its_pages_to_later_allocations
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      50.times { |i| db.exec "INSERT INTO t VALUES (?, ?)", i + 1, "row#{i}" }
+
+      db.transaction do |tx|
+        tx.connection.exec "DROP TABLE t"
+        tx.rollback
+      end
+
+      # Force enough allocations (a split/new table) that a stale free-list
+      # head pointing at t's rolled-back pages would be handed out and
+      # overwrite the restored table.
+      db.exec "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT)"
+      200.times { |i| db.exec "INSERT INTO u VALUES (?, ?)", i + 1, "x" * 100 }
+
+      assert_equal 50_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal "row49", db.scalar("SELECT v FROM t WHERE id = 50")
+    end
+  end
+
   def test_rolled_back_deletes_are_not_visible
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"

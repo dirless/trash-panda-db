@@ -18,6 +18,16 @@ module TrashPandaDB::Storage
   DB_MAGIC_OFFSET = 0
   DB_VER_OFFSET   = 8
   DB_PGCOUNT_OFFSET = 12
+  DB_FREELIST_OFFSET = 16
+
+  # Free-list head, mirrored in catalog page 1 (see catalog.cr header layout):
+  # bytes 9..12 hold the head page number and byte 13 flags that encoding, so
+  # the head travels through the WAL with the transaction that changed it and
+  # a rollback discards it along with the freed page itself.  The DB header
+  # copy at offset 16 is only a checkpoint-time cache of the same value.
+  FREE_LIST_HEAD_OFFSET = 9
+  FREE_LIST_FLAG_OFFSET = 13
+  FREE_LIST_FLAG        = 1_u8
 
   # WAL file header layout (32 bytes total):
   #   0..7   magic (8 bytes)
