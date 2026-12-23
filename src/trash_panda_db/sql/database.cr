@@ -1,4 +1,7 @@
 require "../sql/value"
+require "./lexer"
+require "./ast"
+require "./parser"
 require "../storage/pager"
 
 module TrashPandaDB::SQL
@@ -129,10 +132,33 @@ module TrashPandaDB::SQL
     getter ref_table : String?
     getter ref_column : String?
     getter autoincrement : Bool
+    @default_ast_sql : String?
+    @default_ast : AST::Expr?
     def initialize(@name : String, type_str : String, @not_null : Bool, @default_sql : String? = nil,
                    @check_sql : String? = nil, @ref_table : String? = nil,
                    @ref_column : String? = nil, @autoincrement : Bool = false)
       @type_str = type_str.upcase
+      @default_ast_sql = nil
+      @default_ast = nil
+    end
+
+    # Lazily parses default_sql once and caches the AST on this instance,
+    # keyed by the sql text it was parsed from. ColSchema is immutable, so
+    # ALTER paths build a new instance with the new default_sql instead of
+    # mutating this one; the key check still guards against a stale cache
+    # if default_sql were ever changed in place. Returns nil when there is
+    # no default (parse errors propagate, matching the previous behavior
+    # of re-lexing/re-parsing on every use).
+    def default_ast : AST::Expr?
+      dsql = @default_sql
+      return nil if dsql.nil?
+      cached_sql = @default_ast_sql
+      cached_ast = @default_ast
+      return cached_ast if !cached_sql.nil? && !cached_ast.nil? && cached_sql == dsql
+      parsed = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
+      @default_ast_sql = dsql
+      @default_ast = parsed
+      parsed
     end
   end
 
@@ -218,6 +244,11 @@ module TrashPandaDB::SQL
       @args[idx]
     end
   end
+
+  # Immutable empty binder shared by default-value evaluations, which run
+  # with no statement parameters (default expressions never consume ? params;
+  # ParamBinder#get only reads @args, so sharing one instance is safe).
+  EMPTY_BINDER = ParamBinder.new([] of Value)
 
   class Database
     getter tables : Hash(String, Table)
@@ -1207,8 +1238,7 @@ module TrashPandaDB::SQL
 
         # Rewrite every row to include the new column value
         default_val : Value = nil
-        if dsql = new_col.default_sql
-          default_ast = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
+        if default_ast = new_col.default_ast
           empty_row = Array(Value).new(new_cols.size, nil.as(Value))
           default_val = eval_expr(default_ast, empty_row, new_schema, binder)
         end
@@ -1515,8 +1545,7 @@ module TrashPandaDB::SQL
 
         # Apply column DEFAULT expressions for nil columns
         schema.cols.each_with_index do |col, i|
-          if row[i].nil? && (dsql = col.default_sql)
-            default_ast = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
+          if row[i].nil? && (default_ast = col.default_ast)
             row[i] = eval_expr(default_ast, row, schema, binder)
           end
         end
@@ -3785,12 +3814,11 @@ module TrashPandaDB::SQL
               padded = row.dup
               (row.size...schema_size).each do |i|
                 col = schema.cols[i]
-                default_val = if dsql = col.default_sql
-                  default_ast = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
-                  eval_expr(default_ast, [] of Value, nil, ParamBinder.new([] of Value))
-                else
-                  nil.as(Value)
-                end
+                default_val = if default_ast = col.default_ast
+                                eval_expr(default_ast, [] of Value, nil, EMPTY_BINDER)
+                              else
+                                nil.as(Value)
+                              end
                 padded << default_val
               end
               padded
@@ -3929,9 +3957,8 @@ module TrashPandaDB::SQL
       return val unless val.nil? && idx >= row.size
       # Pre-migration row: column was added after this row was stored.
       col = schema.cols[idx]? || return nil
-      dsql = col.default_sql || return nil
-      default_ast = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
-      eval_expr(default_ast, [] of Value, nil, ParamBinder.new([] of Value))
+      default_ast = col.default_ast || return nil
+      eval_expr(default_ast, [] of Value, nil, EMPTY_BINDER)
     end
 
     private def eval_col_ref(expr : AST::ColRef, row : Row, schema : TableSchema?, excluded_row : Row? = nil) : Value

@@ -265,5 +265,59 @@ class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
       assert_equal 1_i64, val
     end
   end
+
+  def test_default_ast_cached_on_col_schema_is_reused
+    col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false, "1+2*3")
+    first = col.default_ast
+    assert first.is_a?(TrashPandaDB::SQL::AST::BinOp)
+    assert_same first, col.default_ast
+  end
+
+  def test_default_ast_nil_without_default_sql
+    col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false)
+    assert_nil col.default_ast
+  end
+
+  def test_default_ast_cache_is_per_instance_so_altered_default_reparses
+    old_col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false, "1+2")
+    new_col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false, "1+2*3")
+    refute_same old_col.default_ast, new_col.default_ast
+    assert_same new_col.default_ast, new_col.default_ast
+  end
+
+  def test_repeated_inserts_apply_cached_expression_default
+    with_mem_db do |db|
+      db.exec "CREATE TABLE d (id INTEGER PRIMARY KEY, x INTEGER DEFAULT 1+2*3, y TEXT DEFAULT 'a'||'b')"
+      3.times { |i| db.exec "INSERT INTO d (id) VALUES (#{i + 1})" }
+      db.query_each("SELECT x, y FROM d ORDER BY id") do |rs|
+        assert_equal 7_i64, rs.read(Int64)
+        assert_equal "ab", rs.read(String)
+      end
+      # Explicit values still win over the default on later inserts.
+      db.exec "INSERT INTO d (id, x, y) VALUES (4, 99, 'z')"
+      row = db.query_one("SELECT x, y FROM d WHERE id = 4", as: {Int64, String})
+      assert_equal 99_i64, row[0]
+      assert_equal "z", row[1]
+    end
+  end
+
+  def test_repeated_reads_of_pre_migration_rows_apply_cached_default
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY)"
+      db.exec "INSERT INTO t VALUES (1)"
+      db.exec "INSERT INTO t VALUES (2)"
+      db.exec "ALTER TABLE t ADD COLUMN x INTEGER NOT NULL DEFAULT 40+2"
+      2.times do
+        rows = [] of Int64
+        db.query_each("SELECT x FROM t ORDER BY id") { |rs| rows << rs.read(Int64) }
+        assert_equal [42_i64, 42_i64], rows
+      end
+      star_rows = [] of Array(Int64)
+      db.query_each("SELECT * FROM t ORDER BY id") do |rs|
+        star_rows << [rs.read(Int64), rs.read(Int64)]
+      end
+      assert_equal [[1_i64, 42_i64], [2_i64, 42_i64]], star_rows
+    end
+  end
 end
 
