@@ -996,3 +996,55 @@ class RaftNodeMatchIndexVerifiedAgreementTest < TPDBTest
     assert state[:next] <= leader.log_last_index + 1
   end
 end
+
+# Issue #105: snapshot meta path must replace only the trailing .db suffix.
+# A data_dir containing ".db" in a path segment corrupts the derived meta
+# path when the first occurrence is replaced, so the meta written during
+# take_snapshot is not the meta read back on restart.
+class RaftNodeSnapshotMetaPathTest < TPDBTest
+  @node : RaftNode?
+  @dir : String = ""
+
+  def setup
+    @dir = File.join(Dir.tempdir, "tpdb_snapmeta.db_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}", "node.db")
+    system("rm -rf #{@dir}/..") rescue nil
+    Dir.mkdir_p(@dir)
+  end
+
+  def teardown
+    @node.try &.stop rescue nil
+    system("rm -rf #{File.dirname(@dir)}") rescue nil
+  end
+
+  def test_snapshot_meta_round_trips_when_dirname_contains_db
+    dir = @dir
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, data_dir: dir)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE snapmeta (n INTEGER)")
+    256.times { |i| node.propose("INSERT INTO snapmeta VALUES (#{i})") }
+
+    assert wait_until(10000) { node.snapshot_last_index >= 256 }, "snapshot never taken"
+    node.stop
+    @node = nil
+
+    meta_path = File.join(dir, "raft_snapshot.json")
+    assert File.exists?(File.join(dir, "raft_snapshot.db")), "snapshot db missing"
+    assert File.exists?(meta_path), "snapshot meta missing at #{meta_path}: #{Dir.glob(File.join(dir, "*")).join(", ")}"
+    meta = SnapshotMetadata.from_json(File.read(meta_path))
+    assert_equal 256_i64, meta.last_included_index
+
+    # Load round trip: a fresh node on the same data_dir finds the meta file
+    # at the same derived path and applies the snapshot.
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node2 = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db2, data_dir: dir)
+    @node = node2
+    assert_equal 256_i64, node2.snapshot_last_index
+    assert_equal 256_i64, db2.execute("SELECT COUNT(*) FROM snapmeta", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    node2.stop
+    @node = nil
+  end
+end

@@ -1322,7 +1322,7 @@ module TrashPandaDB::Replication
     end
 
     private def snapshot_meta_path(snap_path : String) : String
-      snap_path.sub(".db", ".json")
+      snap_path.sub(/\.db\z/, ".json")
     end
 
     private def fsync_dir(path : String) : Nil
