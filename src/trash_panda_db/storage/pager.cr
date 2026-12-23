@@ -104,63 +104,12 @@ module TrashPandaDB::Storage
 
     # Return a copy of page data. Allocates the page if page_no > @page_count.
     def read_page(page_no : UInt32) : Bytes
-      raise ArgumentError.new("invalid page_no 0") if page_no == 0
-
-      if cached = @wal.read_page(page_no)
-        copy = Bytes.new(PAGE_SIZE)
-        cached.copy_to(copy)
-        return copy
-      end
-
-      if cached = cache_lookup(page_no)
-        copy = Bytes.new(PAGE_SIZE)
-        cached.copy_to(copy)
-        return copy
-      end
-
-      if page_no <= @page_count
-        if f = @file
-          if buf = read_page_from_file(f, page_no)
-            cache_insert(page_no, buf)
-            copy = Bytes.new(PAGE_SIZE)
-            buf.copy_to(copy)
-            return copy
-          end
-        end
-      end
-
-      # New / in-memory page — return zeroed buffer.
-      Bytes.new(PAGE_SIZE)
+      read_page_impl(page_no, committed_only: false)
     end
 
     # Read a page skipping dirty WAL — used by concurrent readers during a transaction.
     def read_page_committed(page_no : UInt32) : Bytes
-      raise ArgumentError.new("invalid page_no 0") if page_no == 0
-
-      if cached = @wal.read_committed(page_no)
-        copy = Bytes.new(PAGE_SIZE)
-        cached.copy_to(copy)
-        return copy
-      end
-
-      if cached = cache_lookup(page_no)
-        copy = Bytes.new(PAGE_SIZE)
-        cached.copy_to(copy)
-        return copy
-      end
-
-      if page_no <= @page_count
-        if f = @file
-          if buf = read_page_from_file(f, page_no)
-            cache_insert(page_no, buf)
-            copy = Bytes.new(PAGE_SIZE)
-            buf.copy_to(copy)
-            return copy
-          end
-        end
-      end
-
-      Bytes.new(PAGE_SIZE)
+      read_page_impl(page_no, committed_only: true)
     end
 
     # Stage a dirty write for page_no. If page_no > @page_count, page_count is extended.
@@ -282,6 +231,41 @@ module TrashPandaDB::Storage
         File.delete(stale) rescue nil
       end
       deleted
+    end
+
+    # Shared read path for read_page / read_page_committed. The only difference
+    # is the WAL lookup: dirty+committed vs committed-only. Cache and disk
+    # fallback, copies returned, bounds error, and zero-fill for new or
+    # in-memory pages are identical, as is the LRU promotion in cache_lookup.
+    private def read_page_impl(page_no : UInt32, committed_only : Bool) : Bytes
+      raise ArgumentError.new("invalid page_no 0") if page_no == 0
+
+      wal_page = committed_only ? @wal.read_committed(page_no) : @wal.read_page(page_no)
+      if wal_page
+        copy = Bytes.new(PAGE_SIZE)
+        wal_page.copy_to(copy)
+        return copy
+      end
+
+      if cached = cache_lookup(page_no)
+        copy = Bytes.new(PAGE_SIZE)
+        cached.copy_to(copy)
+        return copy
+      end
+
+      if page_no <= @page_count
+        if f = @file
+          if buf = read_page_from_file(f, page_no)
+            cache_insert(page_no, buf)
+            copy = Bytes.new(PAGE_SIZE)
+            buf.copy_to(copy)
+            return copy
+          end
+        end
+      end
+
+      # New / in-memory page — return zeroed buffer.
+      Bytes.new(PAGE_SIZE)
     end
 
     # Bounded clean-page cache (file-backed pages read from the main file).
