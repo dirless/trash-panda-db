@@ -120,7 +120,10 @@ module TrashPandaDB::SQL
       getter pk : Bool
       getter unique : Bool
       getter default_expr : Expr?
-      def initialize(@name : String, @type_str : String, @not_null : Bool, @pk : Bool, @unique : Bool = false, @default_expr : Expr? = nil); end
+      getter check_expr : Expr?
+      getter references : Tuple(String, String?)?
+      getter autoincrement : Bool
+      def initialize(@name : String, @type_str : String, @not_null : Bool, @pk : Bool, @unique : Bool = false, @default_expr : Expr? = nil, @check_expr : Expr? = nil, @references : Tuple(String, String?)? = nil, @autoincrement : Bool = false); end
     end
 
     class CreateTable < Stmt
@@ -244,7 +247,11 @@ module TrashPandaDB::SQL
     end
 
     class Vacuum < Stmt; end
-    class Pragma < Stmt; end
+    class Pragma < Stmt
+      getter name : String   # lowercased pragma name, e.g. "table_info"
+      getter arg : String?
+      def initialize(@name : String, @arg : String? = nil); end
+    end
 
     class Explain < Stmt
       getter stmt : Select

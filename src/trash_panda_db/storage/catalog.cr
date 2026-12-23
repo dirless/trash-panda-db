@@ -23,7 +23,10 @@ module TrashPandaDB::Storage
   #   [1-2]  table_count : UInt16 LE
   #   [3-6]  next_catalog_page : UInt32 LE (0 = none; multi-page catalogue not yet used)
   #   [7-8]  index_count : UInt16 LE
-  #   [9-15] reserved
+  #   [9-15] reserved; byte 15 is a catalog-extensions flag: 1 means table
+  #          entries carry a per-column extensions block (see encode_entry).
+  #          0/absent means legacy v3 layout. Old catalogs load unchanged;
+  #          new saves always write the extended form and set the flag.
   #   [16..] packed table entries, then packed index entries
   module Catalog
     LE = IO::ByteFormat::LittleEndian
@@ -96,7 +99,9 @@ module TrashPandaDB::Storage
       LE.encode(tables.size.to_u16, io1)
       LE.encode(cont_page_nos.first? || 0_u32, io1)
       LE.encode(indexes.size.to_u16, io1)
-      io1.write(Bytes.new(7))
+      reserved = Bytes.new(7)
+      reserved[6] = 1_u8 # extensions flag (byte 15 overall)
+      io1.write(reserved)
       io1.write(chunks[0])
       page1 = Bytes.new(PAGE_SIZE.to_i)
       io1.to_slice.copy_to(page1)
@@ -141,8 +146,9 @@ module TrashPandaDB::Storage
       end
       content.rewind
 
+      extended = page[15] == 1_u8
       table_count.times do
-        name, schema, next_rowid, root_page = decode_entry(content)
+        name, schema, next_rowid, root_page = decode_entry(content, extended)
         tables[name] = {schema: schema, next_rowid: next_rowid, root_page: root_page}
       end
 
@@ -180,10 +186,34 @@ module TrashPandaDB::Storage
         else
           io.write_byte(0_u8)
         end
+        write_ext_str(io, col.check_sql)
+        write_ext_str(io, col.ref_table)
+        write_ext_str(io, col.ref_column)
+        io.write_byte(col.autoincrement ? 1_u8 : 0_u8)
       end
     end
 
-    private def self.decode_entry(io : IO::Memory) : Tuple(String, SQL::TableSchema, Int64, UInt32)
+    private def self.write_ext_str(io : IO, s : String?) : Nil
+      if s
+        b = s.to_slice
+        io.write_byte(1_u8)
+        LE.encode(b.size.to_u16, io)
+        io.write(b)
+      else
+        io.write_byte(0_u8)
+      end
+    end
+
+    private def self.read_ext_str(io : IO::Memory) : String?
+      if io.read_byte.not_nil! != 0_u8
+        len = decode_io(UInt16, io).to_i
+        buf = Bytes.new(len); io.read_fully(buf); String.new(buf)
+      else
+        nil
+      end
+    end
+
+    private def self.decode_entry(io : IO::Memory, extended : Bool = false) : Tuple(String, SQL::TableSchema, Int64, UInt32)
       name_len = io.read_byte.not_nil!.to_i
       name_buf = Bytes.new(name_len); io.read_fully(name_buf)
       name = String.new(name_buf)
@@ -212,7 +242,15 @@ module TrashPandaDB::Storage
         else
           nil
         end
-        cols << SQL::ColSchema.new(col_name, col_type, not_null, default_sql)
+        if extended
+          check_sql = read_ext_str(io)
+          ref_table = read_ext_str(io)
+          ref_column = read_ext_str(io)
+          autoincrement = io.read_byte.not_nil! != 0_u8
+          cols << SQL::ColSchema.new(col_name, col_type, not_null, default_sql, check_sql, ref_table, ref_column, autoincrement)
+        else
+          cols << SQL::ColSchema.new(col_name, col_type, not_null, default_sql)
+        end
       end
 
       pk_col_names = pk_idx_raw >= 0 ? [cols[pk_idx_raw].name] : [] of String

@@ -16,11 +16,15 @@ module TrashPandaDB::Storage
     getter page_count : UInt32
     getter wal : WAL
     getter path : String?
+    # PRAGMA user_version, persisted in reserved DB-header bytes 20..27.
+    getter user_version : Int64
+    def user_version=(v : Int64); @user_version = v; end
 
     def initialize(path : String?)
       @path           = path
       @page_count     = 1_u32  # page 1 is reserved for the catalog
       @free_list_head = 0_u32
+      @user_version   = 0_i64
       @cache          = Hash(UInt32, Bytes).new
       @closed         = false
 
@@ -292,6 +296,7 @@ module TrashPandaDB::Storage
       @page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @page_count = 1_u32 if @page_count < 1  # page 1 is reserved for the catalog
       @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[16, 4])
+      @user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[20, 8])
 
       # Replay WAL on top of header page count.
       # WAL-committed pages may include pages beyond the header's page_count if we
@@ -308,6 +313,7 @@ module TrashPandaDB::Storage
       IO::ByteFormat::LittleEndian.encode(DB_VERSION,       buf[DB_VER_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@page_count,     buf[DB_PGCOUNT_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[16, 4])
+      IO::ByteFormat::LittleEndian.encode(@user_version, buf[20, 8])
       f.seek(0)
       f.write(buf)
       f.flush

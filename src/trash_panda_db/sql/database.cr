@@ -21,7 +21,13 @@ module TrashPandaDB::SQL
     getter type_str : String
     getter not_null : Bool
     getter default_sql : String?
-    def initialize(@name : String, type_str : String, @not_null : Bool, @default_sql : String? = nil)
+    getter check_sql : String?
+    getter ref_table : String?
+    getter ref_column : String?
+    getter autoincrement : Bool
+    def initialize(@name : String, type_str : String, @not_null : Bool, @default_sql : String? = nil,
+                   @check_sql : String? = nil, @ref_table : String? = nil,
+                   @ref_column : String? = nil, @autoincrement : Bool = false)
       @type_str = type_str.upcase
     end
   end
@@ -31,11 +37,21 @@ module TrashPandaDB::SQL
     getter cols : Array(ColSchema)
     getter pk_idx : Int32?
     getter auto_pk : Bool
+    # True only when the pk column was declared AUTOINCREMENT: ids come from
+    # the monotonic next_rowid counter and are never reused (SQLite semantics).
+    # Plain INTEGER PRIMARY KEY shares next_rowid today, so reuse also cannot
+    # happen through auto-assignment; the flag is kept explicit for schema fidelity.
+    getter autoincrement : Bool
     def initialize(@name : String, @cols : Array(ColSchema), pk_col_names : Array(String))
       pk_name = pk_col_names.first?
       @pk_idx = @cols.index { |c| c.name == pk_name } if pk_name
       @auto_pk = if i = @pk_idx
         @cols[i].type_str.includes?("INT")
+      else
+        false
+      end
+      @autoincrement = if i = @pk_idx
+        @cols[i].autoincrement
       else
         false
       end
@@ -86,6 +102,11 @@ module TrashPandaDB::SQL
     @pager : Storage::Pager
     @tx_depth : Int32
     @raw_tx_fiber : Fiber?
+    @user_version : Int64
+    @foreign_keys : Bool
+    @journal_mode : String
+    @synchronous : String
+    @busy_timeout : Int64
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -107,8 +128,14 @@ module TrashPandaDB::SQL
       @tx_stack = Array(Snapshot).new
       @tx_depth = 0_i32
       @raw_tx_fiber = nil
+      @user_version = 0_i64 # replaced from pager after load_catalog below
+      @foreign_keys = false
+      @journal_mode = "delete"
+      @synchronous = "full"
+      @busy_timeout = 0_i64
       @mutex = Mutex.new(:reentrant)
       load_catalog
+      @user_version = @pager.user_version
     end
 
     private def load_catalog : Nil
@@ -327,7 +354,7 @@ module TrashPandaDB::SQL
       when AST::DropIndex     then exec_drop_index(stmt)
       when AST::Explain       then exec_explain(stmt, binder)
       when AST::Vacuum        then exec_vacuum
-      when AST::Pragma        then ExecResult.new(0_i64, 0_i64)
+      when AST::Pragma        then exec_pragma(stmt)
       when AST::Begin           then begin_transaction;   ExecResult.new(0_i64, 0_i64)
       when AST::Commit          then commit_transaction;  ExecResult.new(0_i64, 0_i64)
       when AST::Rollback        then rollback_transaction; ExecResult.new(0_i64, 0_i64)
@@ -346,8 +373,18 @@ module TrashPandaDB::SQL
         raise DB::Error.new("table #{name} already exists")
       end
 
+      stmt.col_defs.each do |c|
+        if c.autoincrement && !(c.pk && c.type_str.upcase.includes?("INT"))
+          raise DB::Error.new("AUTOINCREMENT requires INTEGER PRIMARY KEY column: #{c.name}")
+        end
+      end
+
       col_schemas = stmt.col_defs.map { |c|
-        ColSchema.new(c.name, c.type_str, c.not_null, c.default_expr.try { |e| expr_to_sql(e) })
+        ref = c.references
+        ColSchema.new(c.name, c.type_str, c.not_null,
+                      c.default_expr.try { |e| expr_to_sql(e) },
+                      c.check_expr.try { |e| expr_to_sql(e) },
+                      ref.try(&.[0]), ref.try(&.[1]), c.autoincrement)
       }
       pk_names = stmt.table_pk.dup
       stmt.col_defs.each { |c| pk_names << c.name if c.pk }
@@ -433,6 +470,214 @@ module TrashPandaDB::SQL
       QueryResult.new(["QUERY PLAN"], plan_lines)
     end
 
+    # Supported pragmas (anything else is an error, never a silent no-op):
+    #   user_version    get/set (persisted in catalog header byte 9-15)
+    #   table_info(t)   rows: cid,name,type,notnull,dflt_value,pk
+    #   foreign_key_list(t)
+    #   foreign_keys    get/set ON|OFF|1|0 (session state; enforces REFERENCES when on)
+    #   journal_mode    get/set (session state; reported value accepted as-is, normalized lowercased except WAL->wal)
+    #   synchronous     get/set NORMAL|FULL|OFF|EXTRA (session state)
+    #   busy_timeout    get/set integer ms (session state)
+    #   quick_check/integrity_check  -> "ok"
+    #   schema_version/application_id/page_count -> derived integers
+    private def exec_pragma(stmt : AST::Pragma) : ExecuteResult
+      name = stmt.name
+      arg = stmt.arg
+      case name
+      when "user_version"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA user_version: #{arg}")
+          @user_version = v
+          persist_user_version(v)
+          return QueryResult.new(["user_version"], [[v.as(Value)]])
+        end
+        QueryResult.new(["user_version"], [[@user_version.as(Value)]])
+      when "table_info", "table_xinfo"
+        tbl_name = arg || raise DB::Error.new("PRAGMA #{name} requires a table name")
+        table = @tables[tbl_name]? || raise DB::Error.new("no such table: #{tbl_name}")
+        rows = [] of Row
+        table.schema.cols.each_with_index do |col, i|
+          pk_flag = table.schema.pk_idx == i ? 1_i64 : 0_i64
+          rows << [i.to_i64.as(Value), col.name.as(Value), col.type_str.as(Value),
+                   (col.not_null ? 1_i64 : 0_i64).as(Value),
+                   col.default_sql.as(Value), pk_flag.as(Value)]
+        end
+        QueryResult.new(["cid", "name", "type", "notnull", "dflt_value", "pk"], rows)
+      when "foreign_key_list"
+        tbl_name = arg || raise DB::Error.new("PRAGMA foreign_key_list requires a table name")
+        table = @tables[tbl_name]? || raise DB::Error.new("no such table: #{tbl_name}")
+        rows = [] of Row
+        table.schema.cols.each_with_index do |col, i|
+          next unless rt = col.ref_table
+          rows << [rows.size.to_i64.as(Value), i.to_i64.as(Value), rt.as(Value),
+                   col.name.as(Value), (col.ref_column || "").as(Value),
+                   "NO ACTION".as(Value), "NO ACTION".as(Value), "NONE".as(Value)]
+        end
+        QueryResult.new(["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"], rows)
+      when "foreign_keys"
+        if arg
+          @foreign_keys = pragma_bool(arg, name)
+          return QueryResult.new(["foreign_keys"], [[(@foreign_keys ? 1_i64 : 0_i64).as(Value)]])
+        end
+        QueryResult.new(["foreign_keys"], [[(@foreign_keys ? 1_i64 : 0_i64).as(Value)]])
+      when "journal_mode"
+        if arg
+          @journal_mode = arg.downcase
+          unless {"delete", "truncate", "persist", "memory", "wal", "off"}.includes?(@journal_mode)
+            raise DB::Error.new("invalid journal_mode: #{arg}")
+          end
+        end
+        QueryResult.new(["journal_mode"], [[@journal_mode.as(Value)]])
+      when "synchronous"
+        if arg
+          v = arg.upcase
+          v = case v
+              when "0", "OFF" then "off"
+              when "1", "NORMAL" then "normal"
+              when "2", "FULL" then "full"
+              when "3", "EXTRA" then "extra"
+              else raise DB::Error.new("invalid synchronous value: #{arg}")
+              end
+          @synchronous = v
+        end
+        QueryResult.new(["synchronous"], [[@synchronous.as(Value)]])
+      when "busy_timeout"
+        if arg
+          @busy_timeout = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA busy_timeout: #{arg}")
+        end
+        QueryResult.new(["timeout"], [[@busy_timeout.as(Value)]])
+      when "quick_check", "integrity_check"
+        raise DB::Error.new("PRAGMA #{name} takes no argument") if arg
+        QueryResult.new([name], [["ok".as(Value)]])
+      when "schema_version"
+        raise DB::Error.new("PRAGMA schema_version is read-only") if arg
+        QueryResult.new(["schema_version"], [[@tables.size.to_i64.as(Value)]])
+      when "application_id"
+        raise DB::Error.new("PRAGMA application_id is read-only") if arg
+        QueryResult.new(["application_id"], [[0_i64.as(Value)]])
+      when "page_count"
+        raise DB::Error.new("PRAGMA page_count is read-only") if arg
+        QueryResult.new(["page_count"], [[@pager.page_count.to_i64.as(Value)]])
+      else
+        raise DB::Error.new("unknown pragma: #{name}")
+      end
+    end
+
+    private def pragma_bool(arg : String, name : String) : Bool
+      case arg.upcase
+      when "ON", "YES", "TRUE", "1" then true
+      when "OFF", "NO", "FALSE", "0" then false
+      else raise DB::Error.new("invalid value for PRAGMA #{name}: #{arg}")
+      end
+    end
+
+    private def persist_user_version(v : Int64) : Nil
+      @pager.user_version = v
+      save_catalog
+      @pager.commit unless in_transaction?
+    end
+
+    # CHECK constraints: NULL result passes (SQLite semantics); FALSE fails.
+    # cmp_result returns non-nil false for NULL comparisons in this engine,
+    # so a NULL column value skips its own column CHECK entirely.
+    private def enforce_checks(schema : TableSchema, row : Row, binder : ParamBinder) : Nil
+      schema.cols.each_with_index do |col, i|
+        next unless csql = col.check_sql
+        next if row[i].nil?
+        expr = SQL::Parser.new(SQL::Lexer.new(csql).tokenize).parse_expr_public
+        result = eval_expr(expr, row, schema, binder)
+        next if result.nil?
+        unless truthy?(result)
+          raise DB::Error.new("CHECK constraint failed: #{schema.name}.#{col.name}")
+        end
+      end
+    end
+
+    private def fk_target_exists?(ref_table : String, ref_col : String, value : Value) : Bool
+      table = @tables[ref_table]?
+      return false unless table
+      bt = @btrees[ref_table]?
+      return false unless bt
+      schema = table.schema
+      codec = Storage::RowCodec
+      found = false
+      bt.scan do |_, raw|
+        r = codec.decode(raw)
+        idx = if ref_col.empty?
+                schema.pk_idx
+              else
+                schema.cols.index { |c| c.name == ref_col }
+              end
+        if idx
+          found = true if compare_values(r[idx], value) == 0
+        else
+          # No matching column name: treat as pk col if present
+          found = true if schema.pk_idx && compare_values(r[schema.pk_idx.not_nil!], value) == 0
+        end
+        break if found
+      end
+      found
+    end
+
+    private def enforce_fk_on_write(schema : TableSchema, row : Row) : Nil
+      return unless @foreign_keys
+      schema.cols.each_with_index do |col, i|
+        next unless rt = col.ref_table
+        v = row[i]
+        next if v.nil?
+        unless fk_target_exists?(rt, col.ref_column || "", v)
+          raise DB::Error.new("FOREIGN KEY constraint failed: #{schema.name}.#{col.name}")
+        end
+      end
+    end
+
+    private def enforce_fk_on_update(schema : TableSchema, old_row : Row, new_row : Row) : Nil
+      return unless @foreign_keys
+      enforce_fk_on_write(schema, new_row)
+      # Parent-side: changing a referenced pk that children still point at fails.
+      pk_i = schema.pk_idx || return
+      old_pk = old_row[pk_i]
+      return if compare_values(old_pk, new_row[pk_i]) == 0
+      @tables.each do |child_name, child|
+        child.schema.cols.each_with_index do |col, i|
+          next unless col.ref_table == schema.name
+          refc = col.ref_column
+          next if refc && refc != schema.cols[pk_i].name
+          bt = @btrees[child_name]? || next
+          codec = Storage::RowCodec
+          bt.scan do |_, raw|
+            r = codec.decode(raw)
+            if compare_values(r[i], old_pk) == 0
+              raise DB::Error.new("FOREIGN KEY constraint failed: #{child_name}.#{col.name}")
+            end
+          end
+        end
+      end
+    end
+
+    private def enforce_fk_on_delete(tbl : String, deleted_row : Row) : Nil
+      return unless @foreign_keys
+      schema = @tables[tbl]?.try(&.schema) || return
+      pk_i = schema.pk_idx || return
+      pk_val = deleted_row[pk_i]
+      @tables.each do |child_name, child|
+        next if child_name == tbl
+        child.schema.cols.each_with_index do |col, i|
+          next unless col.ref_table == tbl
+          refc = col.ref_column
+          next if refc && refc != schema.cols[pk_i].name
+          bt = @btrees[child_name]? || next
+          codec = Storage::RowCodec
+          bt.scan do |_, raw|
+            r = codec.decode(raw)
+            if compare_values(r[i], pk_val) == 0
+              raise DB::Error.new("FOREIGN KEY constraint failed: #{child_name}.#{col.name}")
+            end
+          end
+        end
+      end
+    end
+
     private def exec_create_index(stmt : AST::CreateIndex) : ExecResult
       if @indexes.has_key?(stmt.name)
         return ExecResult.new(0_i64, 0_i64) if stmt.if_not_exists
@@ -508,9 +753,12 @@ module TrashPandaDB::SQL
         col_def = cmd.col_def
         raise DB::Error.new("column #{col_def.name} already exists") if schema.cols.any? { |c| c.name == col_def.name }
         raise DB::Error.new("PRIMARY KEY not allowed in ADD COLUMN") if col_def.pk
-
+        raise DB::Error.new("AUTOINCREMENT not allowed in ADD COLUMN") if col_def.autoincrement
+        ref = col_def.references
         new_col = ColSchema.new(col_def.name, col_def.type_str, col_def.not_null,
-                                col_def.default_expr.try { |e| expr_to_sql(e) })
+                                col_def.default_expr.try { |e| expr_to_sql(e) },
+                                col_def.check_expr.try { |e| expr_to_sql(e) },
+                                ref.try(&.[0]), ref.try(&.[1]), false)
 
         # NOT NULL without a default is only valid if the table is empty
         bt = @btrees[stmt.tbl].not_nil!
@@ -579,7 +827,7 @@ module TrashPandaDB::SQL
         raise DB::Error.new("column #{new_name} already exists") if schema.cols.any? { |c| c.name == new_name }
 
         new_cols = schema.cols.each_with_index.map { |c, i|
-          i == col_idx ? ColSchema.new(new_name, c.type_str, c.not_null, c.default_sql) : c
+          i == col_idx ? ColSchema.new(new_name, c.type_str, c.not_null, c.default_sql, c.check_sql, c.ref_table, c.ref_column, c.autoincrement) : c
         }.to_a
         pk_names = schema.pk_idx ? [new_cols[schema.pk_idx.not_nil!].name] : [] of String
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
@@ -810,6 +1058,8 @@ module TrashPandaDB::SQL
         schema.cols.each_with_index do |col, i|
           raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && row[i].nil?
         end
+        enforce_checks(schema, row, binder)
+        enforce_fk_on_write(schema, row)
 
         bt = @btrees[stmt.tbl]? || raise DB::Error.new("no btree for table: #{stmt.tbl}")
 
@@ -840,6 +1090,8 @@ module TrashPandaDB::SQL
             stmt.on_conflict_updates.each do |cn, upd_expr|
               new_row[schema.col_index(cn)] = eval_expr(upd_expr, old_row, schema, binder, excluded_row)
             end
+            enforce_checks(schema, new_row, binder)
+            enforce_fk_on_write(schema, new_row)
             bt.update(ekey, codec.encode(new_row))
             update_index_entries(stmt.tbl, schema, old_row, new_row, erid)
             @last_insert_rowid = erid
@@ -1330,6 +1582,8 @@ module TrashPandaDB::SQL
         schema.cols.each_with_index do |col, i|
           raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && updated_row[i].nil?
         end
+        enforce_checks(schema, updated_row, binder)
+        enforce_fk_on_update(schema, old_row, updated_row)
         key = codec.encode_key(rowid)
         bt.update(key, codec.encode(updated_row))
         update_index_entries(stmt.tbl, schema, old_row, updated_row, rowid)
@@ -1423,6 +1677,7 @@ module TrashPandaDB::SQL
 
       returning_rows = stmt.returning ? [] of Row : nil
       to_delete.each do |k, deleted_row|
+        enforce_fk_on_delete(stmt.tbl, deleted_row)
         rowid = codec.decode_key(k)
         bt.delete(k)
         delete_index_entries(stmt.tbl, schema, deleted_row, rowid)

@@ -34,10 +34,8 @@ module TrashPandaDB::SQL
       when TokenKind::Ident
         case peek.value.upcase
         when "PRAGMA"
-          while peek.kind != TokenKind::Semicolon && peek.kind != TokenKind::Eof
-            advance
-          end
-          return AST::Pragma.new
+          advance # consume PRAGMA
+          return parse_pragma
         when "EXPLAIN"
           advance  # consume EXPLAIN
           # optional QUERY PLAN
@@ -51,6 +49,37 @@ module TrashPandaDB::SQL
         raise "unexpected token '#{peek.value}' (#{peek.kind})"
       else
         raise "unexpected token '#{peek.value}' (#{peek.kind})"
+      end
+    end
+
+    # PRAGMA <name>; PRAGMA <name> = <value>; PRAGMA <name>(<value>); PRAGMA <name> = '<value>'
+    private def parse_pragma : AST::Pragma
+      raise "expected pragma name after PRAGMA" unless peek.kind == TokenKind::Ident || peek.kind == TokenKind::QuotedIdent
+      name = consume_ident.downcase
+      arg : String? = nil
+      if peek.kind == TokenKind::Eq
+        advance
+        arg = pragma_value
+      elsif peek.kind == TokenKind::LParen
+        advance
+        arg = pragma_value
+        consume(TokenKind::RParen)
+      end
+      unless peek.kind == TokenKind::Semicolon || peek.kind == TokenKind::Eof
+        raise "unexpected token '#{peek.value}' in PRAGMA statement"
+      end
+      AST::Pragma.new(name, arg)
+    end
+
+    private def pragma_value : String
+      case peek.kind
+      when TokenKind::StrLit then v = peek.value; advance; v
+      when TokenKind::IntLit, TokenKind::FloatLit then v = peek.value; advance; v
+      when TokenKind::Minus
+        advance
+        v = "-" + peek.value; advance; v
+      else
+        v = consume_ident; v
       end
     end
 
@@ -132,7 +161,10 @@ module TrashPandaDB::SQL
       not_null = false
       pk = false
       unique = false
+      autoincrement = false
       default_expr : AST::Expr? = nil
+      check_expr : AST::Expr? = nil
+      references : Tuple(String, String?)? = nil
 
       loop do
         case peek.kind
@@ -153,16 +185,54 @@ module TrashPandaDB::SQL
             default_expr = parse_expr
           when "CHECK"
             advance
-            skip_paren_group if peek.kind == TokenKind::LParen
+            raise "expected '(' after CHECK" unless peek.kind == TokenKind::LParen
+            advance
+            check_expr = parse_expr
+            consume(TokenKind::RParen)
           when "REFERENCES"
             advance
-            consume_ident  # referenced table name
-            skip_paren_group if peek.kind == TokenKind::LParen
+            ref_tbl = consume_ident
+            ref_col : String? = nil
+            if peek.kind == TokenKind::LParen
+              advance
+              ref_col = consume_ident
+              consume(TokenKind::RParen)
+            end
+            references = {ref_tbl, ref_col}
+            # Absorb trailing referential-action clauses (stored schema
+            # carries the target only; this engine has no FK enforcement).
+            loop do
+              case peek.kind
+              when TokenKind::KwOn
+                advance
+                advance # DELETE/UPDATE
+                consume_ident # CASCADE/RESTRICT/SET NULL/NO ACTION (absorbs first word)
+                advance if peek.kind == TokenKind::Ident && {"NULL", "ACTION"}.includes?(peek.value.upcase)
+              when TokenKind::Ident
+                case peek.value.upcase
+                when "MATCH"
+                  advance; consume_ident
+                when "DEFERRABLE"
+                  advance
+                  if peek.kind == TokenKind::Ident && peek.value.upcase == "INITIALLY"
+                    advance; consume_ident
+                  end
+                when "INITIALLY"
+                  advance; consume_ident
+                else break
+                end
+              else break
+              end
+            end
           when "UNIQUE"
             advance
             unique = true
           when "AUTOINCREMENT"
             advance
+            autoincrement = true
+          when "COLLATE"
+            advance
+            consume_ident # collation name; accepted, text ordering is binary here
           else
             break
           end
@@ -171,7 +241,7 @@ module TrashPandaDB::SQL
         end
       end
 
-      AST::ColDef.new(name, type_str, not_null, pk, unique, default_expr)
+      AST::ColDef.new(name, type_str, not_null, pk, unique, default_expr, check_expr, references, autoincrement)
     end
 
     private def skip_paren_group : Nil
