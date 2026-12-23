@@ -147,4 +147,150 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
       end
     end
   end
+
+  private def stamp_version(path : String, version : UInt32) : Nil
+    buf = Bytes.new(4)
+    IO::ByteFormat::LittleEndian.encode(version, buf)
+    File.open(path, "r+b") do |f|
+      f.seek(TrashPandaDB::Storage::DB_VER_OFFSET.to_i64)
+      f.write(buf)
+    end
+  end
+
+  def test_rejects_v1_json_header
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      stamp_version(path, TrashPandaDB::Storage::DB_VERSION_JSON)
+      ex = assert_raises(Exception) { TrashPandaDB::Storage::Pager.new(path) }
+      assert_match /JSON storage format \(v1\)/, ex.to_s
+    end
+  end
+
+  def test_rejects_unknown_low_version_zero
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      stamp_version(path, 0_u32)
+      assert_raises_matching(DB::Error, /unsupported database format version 0/) do
+        TrashPandaDB::Storage::Pager.new(path)
+      end
+    end
+  end
+
+  def test_accepts_each_supported_older_version_label
+    [TrashPandaDB::Storage::DB_VERSION_BTREE,
+     TrashPandaDB::Storage::DB_VERSION_OVERFLOW,
+     TrashPandaDB::Storage::DB_VERSION_WAL_CRC].each do |version|
+      with_tmp_path do |path|
+        TrashPandaDB::Storage::Pager.new(path).close
+        stamp_version(path, version)
+        pager = TrashPandaDB::Storage::Pager.new(path)
+        assert_equal version, pager.stamped_version
+        pager.close
+      end
+    end
+  end
+
+  def test_rejects_bad_magic
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      File.open(path, "r+b") { |f| f.write("NOTADB!!".to_slice) }
+      ex = assert_raises(Exception) { TrashPandaDB::Storage::Pager.new(path) }
+      assert_match /not a TrashPandaDB file \(bad magic\)/, ex.to_s
+    end
+  end
+
+  def test_file_shorter_than_header_opens_as_fresh_page_count_one
+    with_tmp_path do |path|
+      File.write(path, "TPAN")
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 1_u32, pager.page_count
+      assert_equal TrashPandaDB::Storage::DB_VERSION, pager.stamped_version
+      pager.close
+    end
+  end
+
+  def test_empty_existing_file_opens_as_fresh
+    with_tmp_path do |path|
+      File.write(path, "")
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 1_u32, pager.page_count
+      pager.close
+    end
+  end
+
+  def test_header_fields_round_trip_through_checkpoint_and_reopen
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.user_version = -42_i64
+      pager.application_id = 1234_i32
+      pager.schema_version = 77_i32
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x66_u8))
+      pager.commit
+      pager.checkpoint
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal(-42_i64, pager2.user_version)
+      assert_equal 1234_i32, pager2.application_id
+      assert_equal 77_i32, pager2.schema_version
+      pager2.close
+    end
+  end
+
+  def test_header_page_count_zero_is_clamped_to_one
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      buf = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(0_u32, buf)
+      File.open(path, "r+b") do |f|
+        f.seek(TrashPandaDB::Storage::DB_PGCOUNT_OFFSET.to_i64)
+        f.write(buf)
+      end
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 1_u32, pager.page_count
+      pager.close
+    end
+  end
+
+  def test_write_page_with_wrong_size_raises_and_does_not_extend_page_count
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    assert_raises_matching(ArgumentError, /data must be #{PAGE_SIZE} bytes/) do
+      pager.write_page(5_u32, Bytes.new(10))
+    end
+    assert_equal 1_u32, pager.page_count
+    assert_raises(ArgumentError) { pager.read_page_committed(0_u32) }
+  end
+
+  def test_truncated_wal_header_with_valid_magic_prefix_is_reset
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xEE_u8))
+      pager.commit
+      pager.close
+      wal_path = "#{path}-wal"
+      # Keep only the first 4 bytes of the WAL magic: a torn create.
+      File.open(wal_path, "r+b") { |f| f.truncate(4_i64) }
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      # Rebuilt header: reopening and committing again must work.
+      pager2.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xDD_u8))
+      pager2.commit
+      pager2.close
+      pager3 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xDD_u8, pager3.read_page(1_u32)[0]
+      pager3.close
+    end
+  end
+
+  def test_truncated_wal_with_garbage_prefix_raises_and_leaves_file_unchanged
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.close
+      wal_path = "#{path}-wal"
+      File.write(wal_path, "GARBAGE!")
+      before = File.read(wal_path)
+      assert_raises(Exception) { TrashPandaDB::Storage::Pager.new(path) }
+      assert_equal before, File.read(wal_path)
+    end
+  end
 end

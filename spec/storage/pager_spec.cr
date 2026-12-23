@@ -277,15 +277,21 @@ class TrashPandaDBStoragePagerFileBackedModeTest < TPDBTest
     end
   end
 
+  # Must bypass Pager#commit/#close (both may checkpoint) and commit the WAL
+  # directly, then reopen without checkpointing or closing pager1: otherwise
+  # the main file already holds the data and this passes even if WAL replay
+  # were deleted. The refute proves the data is WAL-only before reopen, and
+  # checking the main file bytes proves it never reached disk.
   def test_wal_replay_on_crash_reopen_returns_committed_data
     with_tmp_path do |path|
       pager1 = TrashPandaDB::Storage::Pager.new(path)
       buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0xEE_u8)
       pager1.write_page(1_u32, buf)
-      pager1.commit
-      # do NOT checkpoint — simulates crash after WAL commit but before checkpoint
-      pager1.close
-
+      pager1.wal.commit(pager1.page_count, pager1.free_list_head)
+      refute pager1.wal.committed.empty?, "setup: committed frames must still be WAL-only"
+      assert File.size(path) <= TrashPandaDB::Storage::DB_HEADER_SIZE.to_i64,
+        "setup: page data must not be in the (header-only) main file before replay"
+      # Abandon pager1 without close/checkpoint: a crash after WAL commit.
       pager2 = TrashPandaDB::Storage::Pager.new(path)
       result = pager2.read_page(1_u32)
       assert_equal 0xEE_u8, result[0]
@@ -593,6 +599,291 @@ class TrashPandaDBStoragePagerCheckpointThresholdTest < TPDBTest
 
       pager2 = TrashPandaDB::Storage::Pager.new(path)
       assert_equal 0xC7_u8, pager2.read_page(1_u32)[0]
+      pager2.close
+    end
+  end
+end
+
+# Pager-level savepoints: WAL snapshots dirty pages, but the pager also owns
+# allocator state, so pop must restore page_count/head together (issue #32).
+class TrashPandaDBStoragePagerSavepointTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  private def filled(page : UInt8) : Bytes
+    Bytes.new(PAGE_SIZE, page)
+  end
+
+  def test_pop_savepoint_restores_allocated_page_count
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.allocate_page
+    pager.commit
+    pager.push_savepoint("s")
+    pager.allocate_page
+    pager.allocate_page
+    assert_equal 4_u32, pager.page_count
+    pager.pop_savepoint("s")
+    assert_equal 2_u32, pager.page_count
+    assert_equal 3_u32, pager.allocate_page
+  end
+
+  def test_pop_savepoint_restores_free_list_head_and_lifo_reuse
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    b = pager.allocate_page
+    pager.write_page(a, filled(0xA1_u8))
+    pager.write_page(b, filled(0xB2_u8))
+    pager.commit
+    pager.push_savepoint("s")
+    pager.free_page(a)
+    pager.free_page(b)
+    assert_equal 2_i64, pager.freelist_count
+    pager.pop_savepoint("s")
+    assert_equal 0_u32, pager.free_list_head
+    assert_equal 0_i64, pager.freelist_count
+    assert_equal 0xA1_u8, pager.read_page(a)[0]
+    assert_equal 0xB2_u8, pager.read_page(b)[0]
+    # Freed inside the savepoint, popped back: neither page is handed out.
+    refute_equal a, pager.allocate_page
+    refute_equal b, pager.allocate_page
+  end
+
+  def test_release_savepoint_keeps_allocations_and_frees
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    live = pager.allocate_page
+    pager.write_page(live, filled(0xCD_u8))
+    pager.commit
+    pager.push_savepoint("s")
+    extra = pager.allocate_page
+    pager.free_page(live)
+    pager.release_savepoint("s")
+    # Release keeps the changes: the freed page is first back out of the list.
+    assert_equal live, pager.allocate_page
+    assert_equal 0_i64, pager.freelist_count
+    refute_equal extra, pager.allocate_page
+  end
+
+  def test_nested_savepoints_pop_inner_then_outer
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.write_page(1_u32, filled(0x11_u8))
+    pager.commit
+    pager.push_savepoint("outer")
+    pager.write_page(1_u32, filled(0x22_u8))
+    inner_page = pager.allocate_page
+    pager.write_page(inner_page, filled(0x33_u8))
+    pager.push_savepoint("inner")
+    pager.write_page(1_u32, filled(0x44_u8))
+    pager.free_page(inner_page)
+
+    pager.pop_savepoint("inner")
+    assert_equal 0x22_u8, pager.read_page(1_u32)[0]
+    assert_equal 0x33_u8, pager.read_page(inner_page)[0]
+    pager.pop_savepoint("outer")
+    assert_equal 0x11_u8, pager.read_page(1_u32)[0]
+    assert_equal 1_u32, pager.page_count
+    assert_equal 2_u32, pager.allocate_page
+  end
+
+  def test_pop_to_savepoint_discards_later_savepoints_but_keeps_target
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.push_savepoint("s1")
+    pager.push_savepoint("s2")
+    pager.write_page(1_u32, filled(0x99_u8))
+    pager.pop_savepoint("s1")
+    assert pager.read_page(1_u32).all?(&.zero?)
+    # s2 was discarded by the pop to s1; re-popping it is a no-op (as in WAL),
+    # and s1 itself stays live for a repeated rollback-to.
+    pager.write_page(1_u32, filled(0x88_u8))
+    pager.pop_savepoint("s2")
+    assert_equal 0x88_u8, pager.read_page(1_u32)[0]
+    pager.pop_savepoint("s1")
+    assert pager.read_page(1_u32).all?(&.zero?)
+  end
+
+  def test_release_outer_savepoint_discards_inner_frames
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.write_page(1_u32, filled(0x11_u8))
+    pager.push_savepoint("outer")
+    pager.write_page(1_u32, filled(0x22_u8))
+    pager.push_savepoint("inner")
+    pager.write_page(1_u32, filled(0x33_u8))
+    pager.release_savepoint("outer")
+    pager.pop_savepoint("inner")
+    pager.pop_savepoint("outer")
+    assert_equal 0x33_u8, pager.read_page(1_u32)[0]
+  end
+
+  def test_unknown_savepoint_pop_and_release_are_noops
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.write_page(1_u32, filled(0xAB_u8))
+    pager.pop_savepoint("nope")
+    pager.release_savepoint("nope")
+    assert_equal 0xAB_u8, pager.read_page(1_u32)[0]
+    assert_equal 1_u32, pager.page_count
+    # The DB layer raises on a missing savepoint before reaching the pager;
+    # at this layer an unknown name must not disturb allocator state.
+    assert_equal 2_u32, pager.allocate_page
+  end
+
+  def test_commit_clears_pager_savepoints_so_stale_pop_cannot_resurrect_allocations
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.allocate_page
+    pager.commit
+    pager.push_savepoint("s")
+    pager.allocate_page
+    pager.commit
+    assert_equal 3_u32, pager.page_count
+    pager.pop_savepoint("s")
+    assert_equal 3_u32, pager.page_count
+  end
+
+  def test_rollback_clears_pager_savepoints
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.write_page(1_u32, filled(0x11_u8))
+    pager.commit
+    pager.push_savepoint("s")
+    pager.write_page(1_u32, filled(0x22_u8))
+    pager.rollback
+    pager.pop_savepoint("s")
+    assert_equal 0x11_u8, pager.read_page(1_u32)[0]
+  end
+
+  def test_duplicate_pager_savepoint_names_shadow_older_state
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    pager.push_savepoint("sp")
+    pager.allocate_page
+    pager.push_savepoint("sp")
+    pager.allocate_page
+    pager.pop_savepoint("sp")
+    assert_equal 2_u32, pager.page_count
+    pager.release_savepoint("sp")
+    pager.pop_savepoint("sp")
+    assert_equal 1_u32, pager.page_count
+  end
+
+  def test_savepoint_pop_after_allocate_reuse_of_freed_page_restores_both
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    live = pager.allocate_page
+    pager.write_page(live, filled(0x5A_u8))
+    pager.commit
+    pager.push_savepoint("s")
+    pager.free_page(live)
+    reused = pager.allocate_page
+    assert_equal live, reused
+    pager.write_page(reused, filled(0x6B_u8))
+    pager.pop_savepoint("s")
+    assert_equal 0x5A_u8, pager.read_page(live)[0]
+    assert_equal 0_u32, pager.free_list_head
+  end
+end
+
+# Free-list bookkeeping: LIFO order, freelist_count, and chain corruption
+# (cycles / out-of-bounds next pointers must not loop or miscount).
+class TrashPandaDBStoragePagerFreeListTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  private def filled(page : UInt8) : Bytes
+    Bytes.new(PAGE_SIZE, page)
+  end
+
+  def test_freelist_count_tracks_frees_and_reuse
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    assert_equal 0_i64, pager.freelist_count
+    a = pager.allocate_page
+    b = pager.allocate_page
+    c = pager.allocate_page
+    pager.free_page(a)
+    assert_equal 1_i64, pager.freelist_count
+    pager.free_page(b)
+    pager.free_page(c)
+    assert_equal 3_i64, pager.freelist_count
+    pager.allocate_page
+    assert_equal 2_i64, pager.freelist_count
+  end
+
+  def test_allocate_page_reuses_freed_pages_in_lifo_order
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    b = pager.allocate_page
+    c = pager.allocate_page
+    pager.free_page(a)
+    pager.free_page(b)
+    pager.free_page(c)
+    pager.commit
+    assert_equal c, pager.allocate_page
+    assert_equal b, pager.allocate_page
+    assert_equal a, pager.allocate_page
+    # List drained: next allocation extends the file again.
+    before = pager.page_count
+    assert_equal before + 1, pager.allocate_page
+    assert_equal 0_i64, pager.freelist_count
+  end
+
+  def test_free_page_marks_page_with_free_type_and_next_pointer
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    b = pager.allocate_page
+    pager.free_page(a)
+    pager.free_page(b)
+    head = pager.read_page(b)
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_FREE, head[0]
+    assert_equal a, IO::ByteFormat::LittleEndian.decode(UInt32, head[1, 4])
+    tail = pager.read_page(a)
+    assert_equal TrashPandaDB::Storage::BTREE_PAGE_FREE, tail[0]
+    assert_equal 0_u32, IO::ByteFormat::LittleEndian.decode(UInt32, tail[1, 4])
+  end
+
+  def test_freelist_count_returns_minus_one_on_cycle
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    b = pager.allocate_page
+    pager.free_page(a)
+    pager.free_page(b)
+    # Corrupt b's next pointer to point back at itself (a cycle).
+    page = pager.read_page(b)
+    IO::ByteFormat::LittleEndian.encode(b, page[1, 4])
+    pager.write_page(b, page)
+    assert_equal(-1_i64, pager.freelist_count)
+  end
+
+  def test_freelist_count_stops_at_page_count_bound
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    pager.free_page(a)
+    # Corrupt the chain to jump past page_count: walk must stop, not follow.
+    page = pager.read_page(a)
+    IO::ByteFormat::LittleEndian.encode(999_u32, page[1, 4])
+    pager.write_page(a, page)
+    assert_equal 1_i64, pager.freelist_count
+  end
+
+  def test_double_free_is_not_guarded_at_pager_layer
+    pager = TrashPandaDB::Storage::Pager.new(nil)
+    a = pager.allocate_page
+    pager.free_page(a)
+    pager.free_page(a)
+    # Pin current behaviour: a double free creates a self-cycle, which
+    # freelist_count detects (-1). Callers (BTree) must free each page once.
+    assert_equal a, pager.free_list_head
+    assert_equal(-1_i64, pager.freelist_count)
+  end
+
+  def test_release_savepoint_after_free_keeps_page_on_free_list_through_commit_and_reopen
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      live = pager.allocate_page
+      pager.write_page(live, filled(0x3C_u8))
+      pager.commit
+      pager.push_savepoint("s")
+      pager.free_page(live)
+      pager.release_savepoint("s")
+      pager.commit
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal live, pager2.free_list_head
+      assert_equal 1_i64, pager2.freelist_count
+      # The freed page's contents are the free-list marker, not stale data.
+      assert_equal TrashPandaDB::Storage::BTREE_PAGE_FREE, pager2.read_page(live)[0]
       pager2.close
     end
   end
