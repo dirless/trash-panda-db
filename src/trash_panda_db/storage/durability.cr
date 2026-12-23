@@ -24,9 +24,15 @@ module TrashPandaDB::Storage
   # must hear about it rather than believe a write was made crash-safe.
   module Durability
     def self.fsync_dir(path : String) : Nil
-      dir = File.dirname(path)
-      return if dir.empty?
-      File.open(dir, "r") { |d| d.fsync }
+      {% if flag?(:win32) %}
+        # Windows cannot open a directory as a file for fsync; its filesystem
+        # metadata ordering makes the rename/unlink itself durable.
+        return
+      {% else %}
+        dir = File.dirname(path)
+        return if dir.empty?
+        File.open(dir, "r") { |d| d.fsync }
+      {% end %}
     end
 
     # Sync a file's data (and, when the file has grown, the metadata needed

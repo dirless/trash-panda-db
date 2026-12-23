@@ -1,5 +1,14 @@
 require "./spec_helper"
 
+class FailingCheckpointPager < TrashPandaDB::Storage::Pager
+  property fail_checkpoint = false
+
+  def checkpoint : Nil
+    raise IO::Error.new("injected checkpoint failure") if @fail_checkpoint
+    super
+  end
+end
+
 class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
   PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
   HDR       = TrashPandaDB::Storage::DB_HEADER_SIZE
@@ -305,6 +314,137 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
       # missing typed page must surface via type checks at higher layers.
       # Pager-level contract retained: page 2 reads zeroes (unwritten tail).
       assert pager2.read_page(2_u32).all?(&.zero?)
+      pager2.close
+    end
+  end
+
+  private def header_version(path : String) : UInt32
+    buf = Bytes.new(TrashPandaDB::Storage::DB_HEADER_SIZE)
+    File.open(path, "rb") { |f| f.read_fully?(buf) }
+    IO::ByteFormat::LittleEndian.decode(UInt32, buf[TrashPandaDB::Storage::DB_VER_OFFSET, 4])
+  end
+
+  def test_future_version_wal_is_rejected_without_truncating
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      wal_path = "#{path}-wal"
+      File.open(wal_path, "r+b") do |f|
+        f.seek(8)
+        buf = Bytes.new(4)
+        IO::ByteFormat::LittleEndian.encode(TrashPandaDB::Storage::DB_VERSION + 1, buf)
+        f.write(buf)
+      end
+      File.open(wal_path, "ab") { |f| f.write(Bytes.new(200, 0xEE_u8)) }
+      before = File.read(wal_path)
+
+      assert_raises_matching(DB::Error, /unsupported format version/) do
+        TrashPandaDB::Storage::Pager.new(path)
+      end
+      assert_equal before, File.read(wal_path)
+    end
+  end
+
+  def test_newer_main_header_is_rejected_before_wal_replay_touches_it
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      wal_path = "#{path}-wal"
+      File.open(wal_path, "ab") { |f| f.write("GARBAGE".to_slice) }
+      before = File.read(wal_path)
+      stamp_version(path, TrashPandaDB::Storage::DB_VERSION + 1)
+
+      assert_raises_matching(DB::Error, /newer format/) do
+        TrashPandaDB::Storage::Pager.new(path)
+      end
+      assert_equal before, File.read(wal_path)
+    end
+  end
+
+  def test_staged_effective_version_survives_header_write
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      stamp_version(path, TrashPandaDB::Storage::DB_VERSION_KEY_ORDER)
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, pager.effective_version
+      pager.write_page(2_u32, Bytes.new(PAGE_SIZE, 0x5A_u8))
+      pager.commit
+      pager.checkpoint
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, pager.effective_version
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, pager.stamped_version
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, header_version(path)
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, pager2.effective_version
+      assert_equal TrashPandaDB::Storage::DB_VERSION_KEY_ORDER, pager2.stamped_version
+      pager2.close
+    end
+  end
+
+  def test_sentinel_only_commit_state_is_persisted_and_wal_truncated_on_checkpoint
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.user_version = -42_i64
+      pager.application_id = 1234_i32
+      pager.schema_version = 77_i32
+      pager.commit
+      wal_path = "#{path}-wal"
+      assert pager.wal.committed.empty?, "setup: sentinel-only commit has no data frames"
+      assert File.size(wal_path) > TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64
+      pager.checkpoint
+      assert_equal TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64, File.size(wal_path)
+      pager.close
+
+      # Delete the WAL to prove the header itself carries the values now.
+      File.delete(wal_path) rescue nil
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal(-42_i64, pager2.user_version)
+      assert_equal 1234_i32, pager2.application_id
+      assert_equal 77_i32, pager2.schema_version
+      pager2.close
+    end
+  end
+
+  def test_repeated_sentinel_only_commits_do_not_grow_wal_unbounded
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      300.times { pager.commit }
+      assert File.size("#{path}-wal") <= TrashPandaDB::Storage::WAL_AUTO_CHECKPOINT_BYTES + TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64
+      pager.close
+    end
+  end
+
+  def test_allocate_page_refuses_pages_beyond_wal_max_page_no
+    with_tmp_path do |path|
+      TrashPandaDB::Storage::Pager.new(path).close
+      buf = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(TrashPandaDB::Storage::WAL_MAX_PAGE_NO, buf)
+      File.open(path, "r+b") do |f|
+        f.seek(TrashPandaDB::Storage::DB_PGCOUNT_OFFSET.to_i64)
+        f.write(buf)
+      end
+
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      assert_raises_matching(DB::Error, /page limit/) { pager.allocate_page }
+      assert_raises_matching(DB::Error, /exceeds maximum/) do
+        pager.write_page(TrashPandaDB::Storage::WAL_MAX_PAGE_NO + 1, Bytes.new(PAGE_SIZE))
+      end
+      pager.close
+    end
+  end
+
+  def test_close_marks_closed_and_releases_handles_when_checkpoint_fails
+    with_tmp_path do |path|
+      pager = FailingCheckpointPager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xAB_u8))
+      pager.commit
+      pager.fail_checkpoint = true
+      assert_raises(IO::Error) { pager.close }
+      # Already marked closed and handles released: a second close is a no-op
+      # rather than failing again on checkpoint.
+      pager.close
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xAB_u8, pager2.read_page(1_u32)[0]
       pager2.close
     end
   end

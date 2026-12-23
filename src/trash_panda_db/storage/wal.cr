@@ -91,7 +91,7 @@ module TrashPandaDB::Storage
       if !user_version.nil? && !application_id.nil? && !schema_version.nil?
         header_state = {user_version.not_nil!, application_id.not_nil!, schema_version.not_nil!}
       end
-      eff = effective_version || page_count
+      eff = effective_version
       state = page_count && free_list_head ? {page_count.not_nil!, free_list_head.not_nil!} : nil
       return if @dirty.empty? && state.nil? && header_state.nil? && effective_version.nil?
       if f = @file
@@ -196,6 +196,9 @@ module TrashPandaDB::Storage
         write_wal_header(f)
         @valid_end_offset = WAL_HEADER_SIZE.to_i64
       end
+      @committed_state = nil
+      @committed_header = nil
+      @committed_effective_version = nil
     end
 
     # Bytes currently in the WAL file (header + frames), or 0 in-memory.
@@ -298,6 +301,9 @@ module TrashPandaDB::Storage
       f.seek(8)
       f.read_fully?(ver_buf)
       version = IO::ByteFormat::LittleEndian.decode(UInt32, ver_buf)
+      if version == 0 || version > DB_VERSION
+        raise DB::Error.new("invalid WAL file at #{@path}: unsupported format version #{version} (this build supports up to #{DB_VERSION})")
+      end
       @checksummed = version >= DB_VERSION_WAL_CRC
 
       f.seek(WAL_HEADER_SIZE.to_i64)
@@ -344,10 +350,15 @@ module TrashPandaDB::Storage
           pending.each { |k, v| @committed[k] = v }
           pending.clear
           if String.new(data[WAL_COMMIT_STATE_MAGIC_OFFSET, 8]) == WAL_COMMIT_STATE_MAGIC
-            @committed_state = {
-              IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4]),
-              IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_FREELIST_OFFSET, 4]),
-            }
+            state_pc = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
+            state_fl = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE_FREELIST_OFFSET, 4])
+            if state_pc < 1 || state_pc > WAL_MAX_PAGE_NO
+              raise DB::Error.new("corrupt WAL commit sentinel: page_count #{state_pc} out of range 1..#{WAL_MAX_PAGE_NO}")
+            end
+            if state_fl != 0 && (state_fl == 1 || state_fl > state_pc)
+              raise DB::Error.new("corrupt WAL commit sentinel: free_list_head #{state_fl} out of range for page_count #{state_pc}")
+            end
+            @committed_state = {state_pc, state_fl}
           else
             @committed_state = nil
           end

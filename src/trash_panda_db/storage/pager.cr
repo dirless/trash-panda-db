@@ -13,6 +13,19 @@ module TrashPandaDB::Storage
   #
   # Read priority: dirty WAL > committed WAL > page cache > disk > zeroed new page
   class Pager
+    private class ProcessLock
+      property refs : Int32
+      getter file : File
+      getter pid : Int64
+
+      def initialize(@file : File, @refs : Int32 = 1, @pid : Int64 = Process.pid)
+      end
+    end
+
+    @@process_locks = Hash(String, ProcessLock).new
+    @@process_locks_mu = Mutex.new
+    @lock_key : String? = nil
+
     getter page_count : UInt32
     getter wal : WAL
     getter path : String?
@@ -49,6 +62,7 @@ module TrashPandaDB::Storage
     @persisted_schema_version = 0_i32
     @persisted_page_count = 1_u32
     @persisted_free_list_head = 0_u32
+    @free_pages : Set(UInt32)? = nil
 
     # Number of pages on the free list; walks the chain written by free_page
     # (next pointer at bytes 1..4 of each free page). Stops at page_count so
@@ -56,19 +70,34 @@ module TrashPandaDB::Storage
     # Validate the chain reachable from @free_list_head (cycle, bounds,
     # page-1/catalog, wrong type). Raises DB::Error on corruption (M-13).
     def validate_free_chain : Nil
-      seen = Set(UInt32).new
+      @free_pages = nil
+      free_pages_set
+      nil
+    end
+
+    # Cached membership of the free chain. Built (and validated) once by
+    # walking from the head, then kept in sync by allocate_page/free_page, so
+    # allocate/free are O(1) instead of re-walking the chain on every call.
+    # write_page/rollback/savepoint-pop clear it whenever they could change
+    # the chain out from under the cache.
+    private def free_pages_set : Set(UInt32)
+      if set = @free_pages
+        return set
+      end
+      set = Set(UInt32).new
       page_no = @free_list_head
       while page_no != 0
         raise DB::Error.new("corrupt free list: head/out-of-bounds page #{page_no} (page_count #{@page_count})") if page_no > @page_count
-        raise DB::Error.new("corrupt free list: cycle at page #{page_no}") if seen.includes?(page_no)
+        raise DB::Error.new("corrupt free list: cycle at page #{page_no}") if set.includes?(page_no)
         raise DB::Error.new("corrupt free list: page #{page_no} is the catalog page") if page_no == 1_u32
-        seen << page_no
+        set << page_no
         page = read_page(page_no)
         # FREE==0 collides with zeroed unwritten pages; a live btree/catalog
         # page in the chain has a nonzero type and is rejected.
         raise DB::Error.new("corrupt free list: page #{page_no} has live type #{page[0]}, expected free") if page[0] == BTREE_PAGE_LEAF || page[0] == BTREE_PAGE_INTERNAL || page[0] == BTREE_PAGE_CATALOG || page[0] == BTREE_PAGE_CATALOG_CONT || page[0] == BTREE_PAGE_OVERFLOW
         page_no = IO::ByteFormat::LittleEndian.decode(UInt32, page[1, 4])
       end
+      @free_pages = set
     end
 
     def freelist_count : Int64
@@ -107,23 +136,31 @@ module TrashPandaDB::Storage
       @stamped_version = DB_VERSION
       @effective_version = DB_VERSION
       @cache          = Hash(UInt32, Bytes).new
-      @cache_order    = Array(UInt32).new
+      @cache_order    = Hash(UInt32, Nil).new
       @closed         = false
+      @free_pages     = nil
       begin
         if p = path
-          if delete_stale_vacuum_tmp(p)
-            Durability.fsync_dir(p)
-          end
-          @wal = WAL.new("#{p}-wal"); @opened_wal = @wal
           if File.exists?(p)
             @file = File.open(p, "r+b")
+            acquire_process_lock(p)
+            if delete_stale_vacuum_tmp(p)
+              Durability.fsync_dir(p)
+            end
+            validate_main_header_for_wal(@file.not_nil!)
+            @wal = WAL.new("#{p}-wal"); @opened_wal = @wal
             load_header
           else
             file = File.open(p, "w+b")
             @file = file
+            acquire_process_lock(p)
+            if delete_stale_vacuum_tmp(p)
+              Durability.fsync_dir(p)
+            end
             write_header(file)
             file.fsync
             Durability.fsync_dir(p)
+            @wal = WAL.new("#{p}-wal"); @opened_wal = @wal
           end
         else
           @wal  = WAL.new(nil); @opened_wal = @wal
@@ -134,8 +171,56 @@ module TrashPandaDB::Storage
         # L-05: close every opened resource before re-raising.
         begin; @opened_wal.try(&.close); rescue; nil; end
         begin; @file.try(&.close); rescue; nil; end
+        release_process_lock
         @closed = true
         raise ex
+      end
+    end
+
+    # Cross-process exclusion on the database file. Same-process opens share
+    # one OS lock via a refcounted registry so existing code that reopens a
+    # path before closing the previous pager keeps working.
+    private def acquire_process_lock(path : String) : Nil
+      key = File.expand_path(path)
+      @@process_locks_mu.synchronize do
+        if entry = @@process_locks[key]?
+          if entry.pid == Process.pid
+            entry.refs += 1
+            @lock_key = key
+            return
+          end
+        end
+        lock_file = File.open(key, "r+b")
+        begin
+          {% unless flag?(:win32) %}
+            begin
+              lock_file.flock_exclusive(blocking: false)
+            rescue ex : IO::Error
+              raise DB::Error.new("database is locked by another process: #{path} (#{ex.message})")
+            end
+          {% end %}
+        rescue ex
+          lock_file.close rescue nil
+          raise ex
+        end
+        @@process_locks[key] = ProcessLock.new(lock_file)
+        @lock_key = key
+      end
+    end
+
+    private def release_process_lock : Nil
+      key = @lock_key
+      return unless key
+      @lock_key = nil
+      @@process_locks_mu.synchronize do
+        if entry = @@process_locks[key]?
+          entry.refs -= 1
+          if entry.refs <= 0
+            @@process_locks.delete(key)
+            entry.file.flock_unlock rescue nil
+            entry.file.close rescue nil
+          end
+        end
       end
     end
 
@@ -153,9 +238,13 @@ module TrashPandaDB::Storage
     def write_page(page_no : UInt32, data : Bytes) : Nil
       raise ArgumentError.new("invalid page_no 0") if page_no == 0
       raise ArgumentError.new("data must be #{PAGE_SIZE} bytes") unless data.size == PAGE_SIZE
+      raise DB::Error.new("page number #{page_no} exceeds maximum #{WAL_MAX_PAGE_NO}") if page_no > WAL_MAX_PAGE_NO
 
       @wal.write_page(page_no, data)
       cache_delete(page_no)
+      if set = @free_pages
+        @free_pages = nil if set.includes?(page_no)
+      end
       @page_count = page_no if page_no > @page_count
     end
 
@@ -163,13 +252,15 @@ module TrashPandaDB::Storage
     # Checks the free list first; if empty, extends page_count.
     def allocate_page : UInt32
       if @free_list_head != 0
-        validate_free_chain
+        set = free_pages_set
         no = @free_list_head
         page = read_page(no)
         @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, page[1, 4])
+        set.delete(no)
         write_free_list_head_page
         no
       else
+        raise DB::Error.new("database page limit exceeded (maximum page number #{WAL_MAX_PAGE_NO})") if @page_count >= WAL_MAX_PAGE_NO
         @page_count += 1
         @page_count
       end
@@ -182,21 +273,14 @@ module TrashPandaDB::Storage
       raise DB::Error.new("corrupt free list: cannot free page #{page_no} beyond page_count #{@page_count}") if page_no > @page_count
       # Double-free detection via chain membership (an allocated-but-unwritten
       # zero page has type FREE=0, so type alone would false-positive).
-      seen = Set(UInt32).new
-      cur = @free_list_head
-      while cur != 0
-        raise DB::Error.new("corrupt free list: double free of page #{page_no}") if cur == page_no
-        raise DB::Error.new("corrupt free list: cycle at page #{cur}") if seen.includes?(cur)
-        seen << cur
-        raise DB::Error.new("corrupt free list: page #{cur} out of bounds") if cur > @page_count
-        cur = IO::ByteFormat::LittleEndian.decode(UInt32, read_page(cur)[1, 4])
-      end
-      validate_free_chain
+      set = free_pages_set
+      raise DB::Error.new("corrupt free list: double free of page #{page_no}") if set.includes?(page_no)
       page = Bytes.new(PAGE_SIZE.to_i)
       page[0] = BTREE_PAGE_FREE
       IO::ByteFormat::LittleEndian.encode(@free_list_head, page[1, 4])
       write_page(page_no, page)
       @free_list_head = page_no
+      set << page_no
       write_free_list_head_page
     end
 
@@ -231,6 +315,7 @@ module TrashPandaDB::Storage
       @application_id = @committed_application_id
       @schema_version = @committed_schema_version
       @effective_version = @committed_effective_version
+      @free_pages = nil
       @savepoint_states.clear
     end
 
@@ -261,11 +346,19 @@ module TrashPandaDB::Storage
       return if @closed
       if @wal.committed.empty?
         return if @file.nil?
-        if (@stamped_version < DB_VERSION && @effective_version >= DB_VERSION) || header_dirty?
-          ensure_file_capacity(@file.not_nil!)
-          write_header(@file.not_nil!)
-          @file.not_nil!.flush
-          @file.not_nil!.fsync
+        f = @file.not_nil!
+        stamp = @effective_version >= DB_VERSION ? DB_VERSION : @effective_version
+        if @stamped_version != stamp || header_dirty?
+          ensure_file_capacity(f)
+          write_header(f)
+          f.flush
+          f.fsync
+        end
+        # Sentinel-only commits leave the WAL longer than its header with no
+        # data frames in @wal.committed; truncate them once the header above
+        # carries the committed state so the WAL cannot grow without bound.
+        if @wal.bytes_on_disk > WAL_HEADER_SIZE.to_i64
+          @wal.checkpoint(f)
         end
         return
       end
@@ -303,13 +396,33 @@ module TrashPandaDB::Storage
       # lose everything that only lived in the WAL. A crash never reaches
       # here, which is exactly the case WAL replay covers. checkpoint() is
       # a no-op for an empty WAL and no-ops when @closed, hence the ordering.
-      checkpoint
-      @closed = true
-      @wal.close
-      if f = @file
-        f.flush
-        f.close
+      error : Exception? = nil
+      begin
+        checkpoint
+      rescue ex
+        error = ex
       end
+      @closed = true
+      begin
+        @wal.close
+      rescue ex
+        error ||= ex
+      end
+      if f = @file
+        begin
+          f.flush
+        rescue ex
+          error ||= ex
+        end
+        begin
+          f.close
+        rescue ex
+          error ||= ex
+        end
+        @file = nil
+      end
+      release_process_lock
+      raise error if error
     end
 
     # Discard remnants of a VACUUM that crashed before its final rename.
@@ -383,7 +496,7 @@ module TrashPandaDB::Storage
       cached = @cache[page_no]?
       return nil unless cached
       @cache_order.delete(page_no)
-      @cache_order << page_no
+      @cache_order[page_no] = nil
       cached
     end
 
@@ -398,12 +511,12 @@ module TrashPandaDB::Storage
       if @cache.has_key?(page_no)
         @cache[page_no] = copy
         @cache_order.delete(page_no)
-        @cache_order << page_no
+        @cache_order[page_no] = nil
         return
       end
       evict_for_insert
       @cache[page_no] = copy
-      @cache_order << page_no
+      @cache_order[page_no] = nil
     end
 
     private def cache_delete(page_no : UInt32) : Nil
@@ -420,7 +533,7 @@ module TrashPandaDB::Storage
     # and a cache miss.
     private def evict_for_insert : Nil
       while @cache.size >= PAGE_CACHE_MAX_PAGES
-        victim = @cache_order.find do |no|
+        victim = @cache_order.each_key.find do |no|
           !@wal.dirty.has_key?(no) && !@wal.committed.has_key?(no)
         end
         break unless victim
@@ -458,6 +571,37 @@ module TrashPandaDB::Storage
           "(offset #{offset}, file size #{f.size}, page size #{PAGE_SIZE})")
       end
       nil
+    end
+
+    # Validate the main file header before opening/replaying its WAL: a newer
+    # or unsupported main format must be refused without WAL replay being able
+    # to truncate a WAL this build cannot interpret.
+    private def validate_main_header_for_wal(f : File) : Nil
+      if f.size < DB_HEADER_SIZE
+        if f.size == 0
+          return
+        end
+        raise DB::Error.new("corrupt database file: file size #{f.size} is shorter than the #{DB_HEADER_SIZE}-byte header (truncated/corrupt header)")
+      end
+      buf = Bytes.new(DB_HEADER_SIZE)
+      f.seek(0)
+      f.read_fully?(buf)
+      magic = String.new(buf[DB_MAGIC_OFFSET, 8])
+      raise "not a TrashPandaDB file (bad magic)" unless magic == DB_MAGIC
+      version = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_VER_OFFSET, 4])
+      if version == DB_VERSION_JSON
+        raise "TrashPandaDB file was created with the JSON storage format (v1). " \
+              "Delete the file and start fresh, or run: trashpandadb migrate <path>"
+      end
+      if version > DB_VERSION
+        raise DB::Error.new(
+          "database file was written by a newer format (#{version} > #{DB_VERSION}); " \
+          "upgrade TrashPandaDB to open it")
+      end
+      unless version == DB_VERSION || version == DB_VERSION_INDEXKEY || version == DB_VERSION_KEY_ORDER || version == DB_VERSION_WAL_CRC ||
+             version == DB_VERSION_OVERFLOW || version == DB_VERSION_BTREE
+        raise DB::Error.new("unsupported database format version #{version}")
+      end
     end
 
     private def load_header : Nil
@@ -594,9 +738,13 @@ module TrashPandaDB::Storage
       @persisted_page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @persisted_page_count = 1_u32 if @persisted_page_count < 1
       @persisted_free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_FREELIST_OFFSET, 4])
-      @persisted_user_version = @user_version
-      @persisted_application_id = @application_id
-      @persisted_schema_version = @schema_version
+      # Header fields are persisted from the main-file copy, not the
+      # WAL-replayed in-memory values: a PRAGMA change committed to the WAL
+      # must still read as header-dirty so checkpoint writes it to the file.
+      @persisted_user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[DB_USER_VERSION_OFFSET, 8])
+      @persisted_application_id = IO::ByteFormat::LittleEndian.decode(Int32, buf[DB_APPLICATION_ID_OFFSET, 4])
+      @persisted_schema_version = IO::ByteFormat::LittleEndian.decode(Int32, buf[DB_SCHEMA_VERSION_OFFSET, 4])
+      @free_pages = nil
     end
 
     # Mirror @free_list_head into catalog page 1 through the WAL, so the head
@@ -614,9 +762,10 @@ module TrashPandaDB::Storage
 
     private def write_header(f : File? = @file) : Nil
       return unless f
+      version = @effective_version >= DB_VERSION ? DB_VERSION : @effective_version
       buf = Bytes.new(DB_HEADER_SIZE)
       DB_MAGIC.to_slice.copy_to(buf[DB_MAGIC_OFFSET, 8])
-      IO::ByteFormat::LittleEndian.encode(@effective_version >= DB_VERSION ? DB_VERSION : @effective_version, buf[DB_VER_OFFSET, 4])
+      IO::ByteFormat::LittleEndian.encode(version, buf[DB_VER_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@page_count,     buf[DB_PGCOUNT_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[DB_FREELIST_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@user_version, buf[DB_USER_VERSION_OFFSET, 8])
@@ -625,8 +774,8 @@ module TrashPandaDB::Storage
       f.seek(0)
       f.write(buf)
       f.flush
-      @stamped_version = DB_VERSION
-      @effective_version = DB_VERSION
+      @stamped_version = version
+      @effective_version = version
       @persisted_page_count = @page_count
       @persisted_free_list_head = @free_list_head
       @persisted_user_version = @user_version
@@ -677,6 +826,7 @@ module TrashPandaDB::Storage
       @application_id = haid
       @schema_version = hsv
       @effective_version = hev
+      @free_pages = nil
       @savepoint_states = @savepoint_states[0..idx]
     end
 
