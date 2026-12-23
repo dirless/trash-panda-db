@@ -59,7 +59,6 @@ Lint/SpecEqWithBoolOrNilLiteral:
 
 Lint/SpecFilename:
   Excluded:
-    - spec/debug_serialization.cr
     - spec/minitest_entry.cr
     - spec/**/*_helper.cr
 
