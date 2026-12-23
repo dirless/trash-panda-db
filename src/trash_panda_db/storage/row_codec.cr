@@ -80,7 +80,7 @@ module TrashPandaDB::Storage
       col_count.times do |i|
         next if (bitmap[i // 8] & (1_u8 << (i % 8))) != 0  # null
 
-        tag = io.read_byte.not_nil!
+        tag = io.read_byte || raise IO::EOFError.new("End of file reached")
         row[i] = case tag
         when TAG_INT64
           buf = Bytes.new(8); io.read_fully(buf); LE.decode(Int64, buf).as(SQL::Value)
@@ -97,7 +97,7 @@ module TrashPandaDB::Storage
           bbuf = Bytes.new(len); io.read_fully(bbuf)
           bbuf.as(SQL::Value)
         when TAG_BOOL
-          b = io.read_byte.not_nil!; (b != 0_u8).as(SQL::Value)
+          b = io.read_byte || raise IO::EOFError.new("End of file reached"); (b != 0_u8).as(SQL::Value)
         else
           nil.as(SQL::Value)
         end
