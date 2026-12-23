@@ -34,6 +34,15 @@ module TrashPandaDB::Storage
     getter schema_version : Int32
     def schema_version=(v : Int32); @schema_version = v; end
     getter stamped_version : UInt32
+    # Header fields as last written to disk (see header_dirty?).  The setters
+    # above only change the in-memory copies; checkpoint is what persists
+    # them, so an empty-WAL checkpoint with changed fields still owes a
+    # header write even though there are no frames to merge.
+    @persisted_user_version = 0_i64
+    @persisted_application_id = 0_i32
+    @persisted_schema_version = 0_i32
+    @persisted_page_count = 1_u32
+    @persisted_free_list_head = 0_u32
 
     # Number of pages on the free list; walks the chain written by free_page
     # (next pointer at bytes 1..4 of each free page). Stops at page_count so
@@ -174,8 +183,31 @@ module TrashPandaDB::Storage
     end
 
     # Force WAL → main file and clear the WAL.
+    #
+    # Early-returns when there is nothing to merge, so redundant calls
+    # (e.g. flush_and_checkpoint right after a commit that already
+    # checkpointed, or Pager#close on an already-merged DB) do not rewrite
+    # the header, truncate the WAL, and fsync for nothing.  The exceptions
+    # are the header writes callers rely on as checkpoint side effects:
+    # restamping a legacy @stamped_version to DB_VERSION (#24/#27/#28
+    # migrations), and header-only fields (page_count/free_list_head and
+    # the PRAGMA user/application/schema versions) changed since the last
+    # header write.  When only the header is owed, write just it and leave
+    # the (empty) WAL alone.  VACUUM's prepare step and Pager#close need
+    # the empty-WAL case to be a no-op in exactly this way: their data is
+    # already in the main file, so skipping the truncate/fsync loses
+    # nothing, while a needed restamp still lands before they copy,
+    # rename, or delete files around it.
     def checkpoint : Nil
       return if @closed
+      if @wal.committed.empty?
+        return if @file.nil?
+        if @stamped_version < DB_VERSION || header_dirty?
+          ensure_file_capacity(@file.not_nil!)
+          write_header(@file.not_nil!)
+        end
+        return
+      end
       if f = @file
         ensure_file_capacity(f)
         write_header(f)
@@ -365,7 +397,12 @@ module TrashPandaDB::Storage
 
     private def load_header : Nil
       f = @file.not_nil!
-      return if f.size < DB_HEADER_SIZE
+      if f.size < DB_HEADER_SIZE
+        # No valid header on disk yet: mark it dirty so the next (even
+        # empty-WAL) checkpoint writes one instead of early-returning.
+        @persisted_page_count = 0_u32
+        return
+      end
 
       buf = Bytes.new(DB_HEADER_SIZE)
       f.seek(0)
@@ -468,6 +505,17 @@ module TrashPandaDB::Storage
       end
       @committed_page_count = @page_count
       @committed_free_list_head = @free_list_head
+      # Baseline for header_dirty?: the values just read are already on
+      # disk, except page_count/free_list_head may have been raised from
+      # WAL replay above.  Those WAL-derived values are not yet in the
+      # header, so only stamp the header-file values as persisted here;
+      # the replay bump then correctly reads as header-dirty.
+      @persisted_page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
+      @persisted_page_count = 1_u32 if @persisted_page_count < 1
+      @persisted_free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_FREELIST_OFFSET, 4])
+      @persisted_user_version = @user_version
+      @persisted_application_id = @application_id
+      @persisted_schema_version = @schema_version
     end
 
     # Mirror @free_list_head into catalog page 1 through the WAL, so the head
@@ -496,6 +544,26 @@ module TrashPandaDB::Storage
       f.seek(0)
       f.write(buf)
       f.flush
+      @stamped_version = DB_VERSION
+      @persisted_page_count = @page_count
+      @persisted_free_list_head = @free_list_head
+      @persisted_user_version = @user_version
+      @persisted_application_id = @application_id
+      @persisted_schema_version = @schema_version
+    end
+
+    # True when a header field changed since the last write_header, so an
+    # empty-WAL checkpoint still owes the main file a header rewrite.
+    # page_count/free_list_head are included: allocate_page/free_page can
+    # move them without staging a frame in a transaction that is then
+    # committed (the WAL sentinel carries them, but nothing merges them
+    # into the header until checkpoint).
+    private def header_dirty? : Bool
+      @page_count != @persisted_page_count ||
+        @free_list_head != @persisted_free_list_head ||
+        @user_version != @persisted_user_version ||
+        @application_id != @persisted_application_id ||
+        @schema_version != @persisted_schema_version
     end
 
     # Extend the file so all allocated pages have space before checkpoint writes them.
