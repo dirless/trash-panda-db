@@ -17,10 +17,10 @@ DB::DriverSpecs(TrashPandaDB::Any).run do |ctx|
   support_unprepared false
 
   before do
-    File.delete(DB_FILENAME) if File.exists?(DB_FILENAME)
+    delete_db_files(DB_FILENAME)
   end
   after do
-    File.delete(DB_FILENAME) if File.exists?(DB_FILENAME)
+    delete_db_files(DB_FILENAME)
   end
 
   connection_string "trashpanda:#{DB_FILENAME}"

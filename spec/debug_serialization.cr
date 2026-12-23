@@ -2,8 +2,7 @@ require "./spec_helper"
 
 class SerializationDebugTest < TPDBTest
   def test_debugs_serialization_process
-    File.delete(DB_FILENAME) rescue nil
-    File.delete("#{DB_FILENAME}-wal") rescue nil
+    delete_db_files(DB_FILENAME)
 
     # Create a table and insert data
     DB.open "trashpanda:#{DB_FILENAME}" do |db|
