@@ -344,6 +344,42 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_equal 101, count
   end
 
+  def test_long_key_with_large_value_round_trips_through_overflow
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    # Key + value footprint is over the usable/3 cap only when the key is
+    # counted: the 1250-byte value alone stayed inline under a short key.
+    key = Bytes.new(200, 0x6B_u8)
+    val = Bytes.new(1250, 0xAB_u8)
+    tree.insert(key, val)
+    assert_equal val, tree.search(key).not_nil!
+  end
+
+  def test_many_long_keys_with_moderate_values_survive_splits
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # 2000-byte keys (index-key-shaped) with 500-byte values: each cell
+    # overflows by key+value footprint, so leaves hold one cell each and
+    # every insert exercises split + internal promotion of a long key.
+    make_key = ->(i : Int32) do
+      k = Bytes.new(2000, 0x61_u8)
+      k[1998] = (i >> 8).to_u8
+      k[1999] = (i & 0xFF).to_u8
+      k
+    end
+    20.times { |i| tree.insert(make_key.call(i), Bytes.new(500, 0x62_u8)) }
+    20.times do |i|
+      got = tree.search(make_key.call(i))
+      assert_equal 500, got.not_nil!.size
+    end
+    count = 0
+    tree.scan { |_, _| count += 1 }
+    assert_equal 20, count
+  end
+
   def test_mixes_inline_and_overflow_values_on_the_same_leaf
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
