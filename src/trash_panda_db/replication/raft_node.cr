@@ -12,6 +12,15 @@ module TrashPandaDB::Replication
   private HEARTBEAT_INTERVAL    =  50
   private MAX_ENTRIES_PER_RPC   = 200
   private SNAPSHOT_CHUNK_SIZE   = 256 * 1024
+  # Peer RPC timeouts must expire well before ELECTION_TIMEOUT_MIN (2s):
+  # a stalled peer otherwise pins its @replicating fiber (replicate_to,
+  # InstallSnapshot) or blocks request_pre_votes' done.receive for the
+  # whole timeout. 500ms connect + 1s read/write still leaves ample
+  # headroom over normal LAN RTTs (heartbeats fire every 50ms, so a
+  # timed-out RPC is simply retried on the next tick).
+  private RPC_CONNECT_TIMEOUT_MS = 500
+  private RPC_READ_TIMEOUT_MS    = 1000
+  private RPC_WRITE_TIMEOUT_MS   = 1000
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -1228,9 +1237,9 @@ module TrashPandaDB::Replication
 
     private def send_rpc(addr : String, wire : String) : String?
       host, port = split_addr(addr)
-      sock = TCPSocket.new(host, port.to_i, connect_timeout: 2.seconds)
-      sock.read_timeout  = 10.seconds
-      sock.write_timeout = 10.seconds
+      sock = TCPSocket.new(host, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
+      sock.read_timeout  = RPC_READ_TIMEOUT_MS.milliseconds
+      sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
       sock.puts(encrypt_wire(wire))
       raw = sock.gets
       return nil unless raw

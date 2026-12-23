@@ -111,6 +111,74 @@ class RaftNodeSingleNodeNoPeersTest < TPDBTest
   end
 end
 
+class RaftNodeRpcTimeoutsTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
+  def test_rpc_timeouts_are_below_election_timeout_minimum
+    assert RPC_CONNECT_TIMEOUT_MS < ELECTION_TIMEOUT_MIN
+    assert RPC_READ_TIMEOUT_MS < ELECTION_TIMEOUT_MIN
+    assert RPC_WRITE_TIMEOUT_MS < ELECTION_TIMEOUT_MIN
+    assert RPC_CONNECT_TIMEOUT_MS + RPC_READ_TIMEOUT_MS < ELECTION_TIMEOUT_MIN
+  end
+
+  # A peer that accepts TCP but never replies must not pin @replicating:
+  # once the leader times out the stalled peer, a fresh replicate fiber
+  # must be spawned, i.e. the staller keeps receiving new connections.
+  # With the old 10s read timeout only one connection would arrive in
+  # the window below; the 1s read timeout cycles roughly once a second.
+  def test_stalled_peer_does_not_pin_replicating_fiber
+    staller = TCPServer.new("127.0.0.1", 0)
+    stalled_port = staller.local_address.port
+    connections = Atomic(Int32).new(0)
+    spawn do
+      begin
+        loop do
+          sock = staller.accept?
+          break unless sock
+          connections.add(1)
+          spawn do
+            sleep 30.seconds
+            sock.close rescue nil
+          end
+        end
+      rescue
+      end
+    end
+
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    # Admit the stalled peer; propose_add_node blocks awaiting commit
+    # (which never reaches majority), so run it in a fiber — replication
+    # to the stalled peer starts immediately regardless.
+    spawn do
+      begin
+        node.propose_add_node("n2", "127.0.0.1:#{stalled_port}", "127.0.0.1:#{find_free_port}")
+      rescue
+      end
+    end
+
+    begin
+      deadline = Time.instant + 4000.milliseconds
+      while Time.instant < deadline && connections.get < 3
+        sleep 25.milliseconds
+      end
+      assert connections.get >= 3,
+        "expected repeated RPC attempts to stalled peer, got #{connections.get}"
+    ensure
+      node.stop rescue nil
+      staller.close rescue nil
+    end
+  end
+end
+
 class RaftNodeErrorHandlingTest < TPDBTest
   def test_propose_raises_db_error_when_not_leader
     db   = TrashPandaDB::SQL::Database.new
