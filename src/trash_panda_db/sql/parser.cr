@@ -639,6 +639,9 @@ module TrashPandaDB::SQL
       when TokenKind::KwGlob
         advance
         AST::LikeExpr.new(left, parse_bit_or, negated: false, glob: true)
+      when TokenKind::KwRegexp
+        advance
+        AST::LikeExpr.new(left, parse_bit_or, negated: false, regexp: true)
       when TokenKind::KwNot
         saved = @pos
         advance
@@ -657,6 +660,9 @@ module TrashPandaDB::SQL
         elsif peek.kind == TokenKind::KwGlob
           advance
           AST::LikeExpr.new(left, parse_bit_or, negated: true, glob: true)
+        elsif peek.kind == TokenKind::KwRegexp
+          advance
+          AST::LikeExpr.new(left, parse_bit_or, negated: true, regexp: true)
         elsif peek.kind == TokenKind::KwBetween
           advance
           lo = parse_bit_or
@@ -752,22 +758,6 @@ module TrashPandaDB::SQL
         left = AST::BinOp.new(AST::BinOp::Op::Concat, left, parse_unary)
       end
       left
-    end
-
-    # A bare column in a SELECT list still takes trailing operators
-    # (e.g. s LIKE 'a%' or s REGEXP '^a'); parse_sel_expr stops at the
-    # ColRef, so resume at comparison level and fold AND/OR like parse_and.
-    private def parse_sel_continuation(left : AST::Expr) : AST::Expr
-      result = parse_comparison_from(left)
-      while peek.kind == TokenKind::KwAnd
-        advance
-        result = AST::BinOp.new(AST::BinOp::Op::And, result, parse_comparison)
-      end
-      while peek.kind == TokenKind::KwOr
-        advance
-        result = AST::BinOp.new(AST::BinOp::Op::Or, result, parse_and)
-      end
-      result
     end
 
     # ── UPDATE ────────────────────────────────────────────────────────────────
