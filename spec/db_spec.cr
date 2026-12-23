@@ -14,7 +14,7 @@ private def cast_if_blob(expr, sql_type)
 end
 
 DB::DriverSpecs(TrashPandaDB::Any).run do |ctx|
-  support_unprepared false
+  support_unprepared true
 
   before do
     delete_db_files(DB_FILENAME)
