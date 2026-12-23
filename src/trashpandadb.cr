@@ -3,6 +3,7 @@ require "option_parser"
 require "socket"
 require "./trash_panda_db"
 require "./trash_panda_db/storage/pager"
+require "./trash_panda_db/storage/migration"
 require "./trash_panda_db/replication"
 
 # Standalone Raft node server.
@@ -681,7 +682,28 @@ module RaftNodeServer
     "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
     "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
     "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
-    "[--join HOST:PORT] [--data-dir DIR]"
+    "[--join HOST:PORT] [--data-dir DIR]\n" \
+    "       trashpandadb migrate <path>     Migrate a v1 (JSON) database file to the current format"
+  end
+
+  # Runs the `migrate` subcommand: rewrites a v1 JSON-format database file
+  # at `path` in the current format, in place. Returns the process exit
+  # status instead of exiting so specs can drive it directly. Exposed for
+  # testing (the CLI_E2E specs spawn the binary for exit-code coverage).
+  def self.run_migrate(args : Array(String), out_io : IO = STDOUT, err_io : IO = STDERR) : Int32
+    if args.size != 1
+      err_io.puts "Usage: trashpandadb migrate <path>"
+      return 1
+    end
+    path = args[0]
+    begin
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+    rescue ex : DB::Error | File::Error | IO::Error
+      err_io.puts "ERROR: cannot migrate #{path}: #{ex.message}"
+      return 1
+    end
+    out_io.puts "Migrated #{path}: #{result.tables} table(s), #{result.rows} row(s) to the current format"
+    0
   end
 
   def self.parse_config(argv : Array(String), resolve_dns : (String, String, Int32, Int32, Int32) -> {Array(String), Hash(String, String), String?} = ->(h : String, rh : String, rp : Int32, cp : Int32, m : Int32) { resolve_dns_peers(h, rh, rp, cp, m) }) : Config
@@ -885,4 +907,5 @@ module RaftNodeServer
   end
 end
 
+RaftNodeServer.run_migrate(ARGV[1..]) == 0 ? exit(0) : exit(1) if ARGV.first? == "migrate"
 RaftNodeServer.run(ARGV) unless ENV["CRYSTAL_SPEC_CONTEXT"]?

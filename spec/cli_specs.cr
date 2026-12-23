@@ -149,6 +149,83 @@ class TrashPandaDbParseConfigTest < TPDBTest
   end
 end
 
+class TrashPandaDbMigrateCliTest < TPDBTest
+  include CliSpecsHelpers
+
+  private def v1_fixture(path : String) : Nil
+    json = %({"version":1,"tables":[{"name":"t","col_names":["a"],"col_types":["INTEGER"],"col_not_nulls":[true],"pk_idx":-1,"auto_pk":false,"rows":[[1],[2]]}]})
+    header = Bytes.new(64)
+    "TPANDADB".to_slice.copy_to(header[0, 8])
+    IO::ByteFormat::LittleEndian.encode(1_u32, header[8, 4])
+    IO::ByteFormat::LittleEndian.encode(1_u32, header[12, 4])
+    File.open(path, "wb") do |f|
+      f.write(header)
+      page = Bytes.new(4096)
+      json.to_slice.copy_to(page[0, json.bytesize])
+      f.write(page)
+    end
+  end
+
+  def test_run_migrate_success_reports_counts_and_returns_zero
+    Dir.tempdir.tap do |base|
+      path = File.join(base, "tpdb_migrate_ok_#{Process.pid}.tpdb")
+      begin
+        v1_fixture(path)
+        out_io = IO::Memory.new
+        err_io = IO::Memory.new
+        status = RaftNodeServer.run_migrate([path], out_io, err_io)
+        assert_equal 0, status
+        assert_includes out_io.to_s, "1 table(s), 2 row(s)"
+        assert err_io.to_s.empty?, "unexpected stderr: #{err_io}"
+        # The file is now a current-format database.
+        version = IO::ByteFormat::LittleEndian.decode(UInt32, File.read(path).to_slice[8, 4])
+        assert_equal TrashPandaDB::Storage::DB_VERSION, version
+      ensure
+        File.delete(path) rescue nil
+        File.delete("#{path}-wal") rescue nil
+      end
+    end
+  end
+
+  def test_run_migrate_usage_errors_return_one
+    err_io = IO::Memory.new
+    assert_equal 1, RaftNodeServer.run_migrate([] of String, IO::Memory.new, err_io)
+    assert_includes err_io.to_s, "Usage: trashpandadb migrate <path>"
+    err_io2 = IO::Memory.new
+    assert_equal 1, RaftNodeServer.run_migrate(["a", "b"], IO::Memory.new, err_io2)
+    assert_includes err_io2.to_s, "Usage: trashpandadb migrate <path>"
+  end
+
+  def test_run_migrate_missing_file_returns_one
+    err_io = IO::Memory.new
+    status = RaftNodeServer.run_migrate(["/nonexistent/tpdb_migrate_missing.tpdb"], IO::Memory.new, err_io)
+    assert_equal 1, status
+    assert_includes err_io.to_s, "ERROR: cannot migrate"
+  end
+
+  def test_run_migrate_refuses_current_format_file
+    path = File.join(Dir.tempdir, "tpdb_migrate_cur_#{Process.pid}.tpdb")
+    begin
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.checkpoint
+      pager.close
+      before = File.read(path)
+      err_io = IO::Memory.new
+      status = RaftNodeServer.run_migrate([path], IO::Memory.new, err_io)
+      assert_equal 1, status
+      assert_includes err_io.to_s, "only v1 files can be migrated"
+      assert_equal before, File.read(path)
+    ensure
+      File.delete(path) rescue nil
+      File.delete("#{path}-wal") rescue nil
+    end
+  end
+
+  def test_banner_mentions_the_migrate_subcommand
+    assert_includes RaftNodeServer.parse_config_banner, "trashpandadb migrate <path>"
+  end
+end
+
 class TrashPandaDbEnvHelpersTest < TPDBTest
   include CliSpecsHelpers
   @saved : Hash(String, String?)?
