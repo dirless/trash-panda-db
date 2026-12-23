@@ -223,6 +223,31 @@ class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
     end
   end
 
+  def test_wal_header_is_exactly_the_32_byte_wal_magic_header
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.close
+
+      expected = Bytes.new(TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i)
+      TrashPandaDB::Storage::WAL_MAGIC.to_slice.copy_to(expected[0, 8])
+      IO::ByteFormat::LittleEndian.encode(TrashPandaDB::Storage::DB_VERSION, expected[8, 4])
+      refute_equal TrashPandaDB::Storage::DB_MAGIC, File.read(wal_path)[0, 8]
+      assert_equal expected, File.read(wal_path).to_slice
+
+      # Checkpoint rewrites the header in place; it must be the same exact
+      # bytes, not a stale DB_MAGIC or a torn mix.
+      db_file = File.open(path, "w+b")
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal2.write_page(1_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x77_u8))
+      wal2.commit
+      wal2.checkpoint(db_file, 1_u32)
+      db_file.close
+      wal2.close
+      assert_equal expected, File.read(wal_path).to_slice
+    end
+  end
+
   def test_persists_committed_frames_and_replays_on_reopen
     with_tmp_path do |path|
       wal_path = "#{path}-wal"
