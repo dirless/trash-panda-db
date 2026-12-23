@@ -186,10 +186,11 @@ module TrashPandaDB::Storage
         # @committed, a subsequent read_page would hit that stale entry.
         # Refreshing (not inserting) keeps the cache bounded: uncached pages
         # simply re-read from the file checkpoint just wrote.
-        @wal.committed.each do |page_no, data|
+        cached_committed = @wal.committed.dup
+        @wal.checkpoint(f)
+        cached_committed.each do |page_no, data|
           cache_insert(page_no, data) if @cache.has_key?(page_no)
         end
-        @wal.checkpoint(f)
         f.flush
       else
         # In-memory: committed pages have no file backing, so they must never
@@ -296,15 +297,18 @@ module TrashPandaDB::Storage
     private def cache_insert(page_no : UInt32, data : Bytes) : Nil
       return if @file.nil?
       return if @wal.dirty.has_key?(page_no) || @wal.committed.has_key?(page_no)
+      # The cache always owns its bytes: copy on every path, including
+      # refresh of an existing entry, so no caller buffer (notably a WAL
+      # page at checkpoint) ever aliases a cache entry.
+      copy = Bytes.new(PAGE_SIZE)
+      data.copy_to(copy)
       if @cache.has_key?(page_no)
-        @cache[page_no] = data
+        @cache[page_no] = copy
         @cache_order.delete(page_no)
         @cache_order << page_no
         return
       end
       evict_for_insert
-      copy = Bytes.new(PAGE_SIZE)
-      data.copy_to(copy)
       @cache[page_no] = copy
       @cache_order << page_no
     end
