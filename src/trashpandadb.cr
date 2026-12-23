@@ -396,7 +396,7 @@ module RaftNodeServer
     fwd.close
     reply
   rescue ex
-    %({"ok":false,"error":"forward failed: #{ex.message}"})
+    JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed: #{ex.message}" } }
   end
 
   private def self.json_to_value(v : JSON::Any) : TrashPandaDB::SQL::Value

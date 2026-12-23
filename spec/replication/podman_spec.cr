@@ -59,7 +59,7 @@ private def rpc(host : String, port : Int32, action : String, sql : String? = ni
   sock.close
   JSON.parse(reply)
 rescue ex
-  JSON.parse(%({"ok":false,"error":"#{ex.message}"}))
+  JSON.parse(%({"ok":false,"error":#{(ex.message || "error").to_json}}))
 end
 
 # Poll until the node at +port+ reports it is Leader (or timeout).

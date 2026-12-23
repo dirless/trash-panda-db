@@ -247,6 +247,35 @@ class ClientApiQueryHandlersTest < TPDBTest
     end
   end
 
+  def test_error_messages_with_quotes_newlines_and_backslashes_are_valid_json
+    # Error messages carrying JSON-special characters must round-trip as
+    # valid JSON: a value interpolated raw inside "..." (the old hand-built
+    # replies) breaks as soon as the message contains a quote, a newline, or
+    # a backslash. Each of these requests puts one such character into the
+    # error text the client API builds.
+    client_api_handlers_with do |node, port|
+      assert client_api_handlers_wait_leader(node)
+
+      # Unknown action: the action string is echoed into the error reply.
+      reply = client_api_handlers_request2(port, %(bad"action\\x\ny))
+      assert_equal false, reply["ok"].as_bool
+      assert_includes reply["error"].as_s, %(bad"action\\x\ny)
+
+      # A quoted table name with a newline and a backslash lands verbatim in
+      # the "no such table" error message.
+      reply = client_api_handlers_request2(port, "propose",
+        {"sql" => "INSERT INTO \"no\\such\ntable\" VALUES (1)"})
+      assert_equal false, reply["ok"].as_bool
+      assert_includes reply["error"].as_s, "no\\such\ntable"
+
+      # Same round-trip through the query path.
+      reply = client_api_handlers_request2(port, "query",
+        {"sql" => "SELECT * FROM \"no\\such\ntable\""})
+      assert_equal false, reply["ok"].as_bool
+      assert_includes reply["error"].as_s, "no\\such\ntable"
+    end
+  end
+
   def test_propose_of_invalid_sql_is_an_error_reply_and_the_server_survives
     client_api_handlers_with do |node, port|
       assert client_api_handlers_wait_leader(node)
