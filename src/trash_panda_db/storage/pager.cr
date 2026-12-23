@@ -191,7 +191,11 @@ module TrashPandaDB::Storage
       write_free_list_head_page
     end
 
-    # Commit the current transaction: flush WAL, optionally checkpoint when WAL grows large.
+    # Commit the current transaction: fdatasync the WAL frames (that sync is
+    # what makes the commit durable), then checkpoint only once the WAL has
+    # grown past WAL_AUTO_CHECKPOINT_BYTES. Below the threshold the frames
+    # stay in the WAL and replay on open; explicit checkpoint() callers
+    # (flush_and_checkpoint, VACUUM, close) always merge immediately.
     def commit : Nil
       @wal.commit
       @committed_page_count = @page_count
@@ -244,6 +248,13 @@ module TrashPandaDB::Storage
 
     def close : Nil
       return if @closed
+      # Checkpoint the tail so the main file is self-contained at shutdown:
+      # callers like VACUUM and snapshot install close the pager and then
+      # copy/rename/delete the main file (with the WAL), and would silently
+      # lose everything that only lived in the WAL. A crash never reaches
+      # here, which is exactly the case WAL replay covers. checkpoint() is
+      # a no-op for an empty WAL and no-ops when @closed, hence the ordering.
+      checkpoint
       @closed = true
       @wal.close
       if f = @file
@@ -413,7 +424,7 @@ module TrashPandaDB::Storage
     end
 
     private def should_checkpoint? : Bool
-      @file != nil && !@wal.committed.empty?
+      @file != nil && @wal.bytes_on_disk > WAL_AUTO_CHECKPOINT_BYTES
     end
 
     def push_savepoint(name : String) : Nil
