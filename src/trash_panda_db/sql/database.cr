@@ -3875,30 +3875,58 @@ module TrashPandaDB::SQL
       end
     end
 
+    # SQLite storage-class ordering: NULL < numeric < TEXT < BLOB. Within
+    # numeric, INTEGER/REAL (and Bool as 1/0) compare numerically with no
+    # string coercion, so 9 = '9' is false while '9' > 10 is true (TEXT
+    # ranks above numbers). This is the single comparator behind =, <,
+    # ORDER BY, MIN/MAX, joins and IN; column affinity is not applied here.
     private def compare_values(l : Value, r : Value) : Int32
       return 0  if l.nil? && r.nil?
       return -1 if l.nil?
       return 1  if r.nil?
-      case l
-      when Int64
-        case r
-        when Int64   then (l <=> r) || 0
-        when Float64 then (l.to_f64 <=> r) || 0
-        else              (l.to_s <=> r.to_s) || 0
-        end
-      when Float64
-        case r
-        when Float64 then (l <=> r) || 0
-        when Int64   then (l <=> r.to_f64) || 0
-        else              (l.to_s <=> r.to_s) || 0
-        end
-      when String
-        r.is_a?(String) ? ((l <=> r) || 0) : ((l <=> r.to_s) || 0)
-      when Bool
-        r.is_a?(Bool) ? (((l ? 1 : 0) <=> (r ? 1 : 0)) || 0) : 0
-      else
-        0
+
+      lr = value_class_rank(l)
+      rr = value_class_rank(r)
+      return lr <=> rr if lr != rr
+
+      case lr
+      when 1 # numeric
+        compare_numeric(l, r)
+      when 2 # text
+        (l.as(String) <=> r.as(String)) || 0
+      else   # blob
+        compare_bytes(l.as(Bytes), r.as(Bytes))
       end
+    end
+
+    private def value_class_rank(v : Value) : Int32
+      case v
+      when Int64, Float64, Bool then 1
+      when String               then 2
+      else                           3
+      end
+    end
+
+    private def compare_numeric(l : Value, r : Value) : Int32
+      if l.is_a?(Float64) || r.is_a?(Float64)
+        lf = self.class.sqlite_numeric_to_f64(l)
+        rf = self.class.sqlite_numeric_to_f64(r)
+        return 0 if lf == rf
+        lf < rf ? -1 : 1
+      else
+        li = l.is_a?(Bool) ? (l ? 1_i64 : 0_i64) : l.as(Int64)
+        ri = r.is_a?(Bool) ? (r ? 1_i64 : 0_i64) : r.as(Int64)
+        li <=> ri
+      end
+    end
+
+    private def compare_bytes(l : Bytes, r : Bytes) : Int32
+      n = {l.size, r.size}.min
+      n.times do |i|
+        c = l[i] <=> r[i]
+        return c if c != 0
+      end
+      l.size <=> r.size
     end
 
     # SQLite resolves LIMIT/OFFSET through its integer-affinity conversion
