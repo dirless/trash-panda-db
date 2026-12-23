@@ -80,6 +80,11 @@ class TrashPandaDB::RaftDriver < DB::Driver
       end
 
       sock = TCPSocket.new(host, port, connect_timeout: 5.seconds)
+      # Must outlast the server-side forwarding chain: a request landing on
+      # a follower waits for the leader (FORWARD_TIMEOUT, 30s) before its
+      # reply comes back. See RaftNodeServer::CLIENT_HANDLING_BUDGET in
+      # trashpandadb.cr (CLIENT_READ_TIMEOUT + FORWARD_TIMEOUT +
+      # CLIENT_REPLY_WRITE_TIMEOUT = 45s). Keep >= that budget.
       sock.read_timeout = 45.seconds
       sock.write_timeout = 5.seconds
       sock.puts(payload)

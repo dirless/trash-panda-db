@@ -18,8 +18,9 @@ require "./trash_panda_db/replication"
 #   {"action":"status"}
 #   {"action":"metrics"}
 #   {"action":"propose","sql":"..."}   — forwarded to leader if received by a follower
-#   {"action":"query","sql":"..."}
-#   {"action":"local_query","sql":"..."}
+#   {"action":"query","sql":"..."}     — forwarded to leader if received by a follower
+#   {"action":"join",...}              — forwarded to leader if received by a follower
+#   {"action":"local_query","sql":"..."} — never forwarded; reads local state (may lag)
 #
 # Optional client-plane auth: when TPDB_CLIENT_TOKEN is set, every request must
 # carry a matching "token" field; otherwise the reply is
@@ -90,16 +91,34 @@ module RaftNodeServer
     nil
   end
 
-  # A client that sends a request and then never reads would otherwise pin
-  # its handle_client fiber in sock.puts forever once the reply outgrows
-  # the socket buffers. The timeout bounds that stall. Crystal's
-  # write_timeout applies per underlying write, so a slow-but-legit client
-  # draining a large reply keeps making progress and is not cut off by a
-  # total deadline; only a client that stops reading entirely trips it.
-  # 10s mirrors the ordering tolerance of forward_to's 30s read_timeout
-  # while keeping a dead client from holding a fiber indefinitely. It is a
-  # named param (not a bare literal) so specs can inject a short value.
+  # Timeout chain for a request that arrives at a follower (longest budget
+  # is the outermost caller):
+  #
+  #   caller read_timeout (45s in RaftDriver/hammer)
+  #     >= CLIENT_HANDLING_BUDGET (45s): the follower's own initial read
+  #        (CLIENT_READ_TIMEOUT) + its wait for the leader (FORWARD_TIMEOUT,
+  #        the read timeout on the follower->leader socket, bounding the
+  #        leader-side read, handling, and reply write end-to-end) + its
+  #        reply write to the caller (CLIENT_REPLY_WRITE_TIMEOUT).
+  #
+  # CLIENT_READ_TIMEOUT (5s) only bounds the initial read of the one-line
+  # request on a client socket (`sock.gets` in handle_client); it does not
+  # bound handling, because no socket I/O happens on that socket while the
+  # handler runs. The reply write is bounded separately and per-write by
+  # CLIENT_REPLY_WRITE_TIMEOUT, so a client that never reads a large reply
+  # cannot pin its handler fiber forever, while a slow-but-reading client
+  # keeps making progress.
+  CLIENT_READ_TIMEOUT = 5.seconds
   CLIENT_REPLY_WRITE_TIMEOUT = 10.seconds
+  FORWARD_TIMEOUT = 30.seconds
+
+  # Full server-side handling budget for a forwarded request, from the
+  # follower reading its line to writing the reply: the follower's own read
+  # (CLIENT_READ_TIMEOUT), the follower->leader wait (FORWARD_TIMEOUT --
+  # the read timeout on the forward socket, which bounds the leader's read
+  # of the forwarded line, its handling, and its reply write end-to-end),
+  # and the follower's reply write to the caller (CLIENT_REPLY_WRITE_TIMEOUT).
+  CLIENT_HANDLING_BUDGET = CLIENT_READ_TIMEOUT + FORWARD_TIMEOUT + CLIENT_REPLY_WRITE_TIMEOUT
 
   # Addresses a peer could never be dialed at. Raft stores the announced string
   # verbatim and dials it for every heartbeat, so a wildcard host turns into a
@@ -314,7 +333,7 @@ module RaftNodeServer
   private def self.forward_to(addr : String, wire : String) : String
     host, port = addr.split(":", 2)
     fwd = TCPSocket.new(host, port.to_i, connect_timeout: 2.seconds)
-    fwd.read_timeout  = 30.seconds
+    fwd.read_timeout  = FORWARD_TIMEOUT
     fwd.write_timeout = 2.seconds
     fwd.puts(wire)
     reply = fwd.gets || %({"ok":false,"error":"no reply from leader"})
@@ -345,7 +364,7 @@ module RaftNodeServer
                          write_timeout : Time::Span = CLIENT_REPLY_WRITE_TIMEOUT)
     action : String? = nil
     begin
-    sock.read_timeout = 5.seconds
+    sock.read_timeout = CLIENT_READ_TIMEOUT
     sock.write_timeout = write_timeout
     line = sock.gets
     unless line
@@ -441,14 +460,29 @@ module RaftNodeServer
         end
 
       when "query"
-        sql    = req["sql"].as_s
-        result = node.query(sql, parse_params(req))
-        rows_json = result.rows.map { |row| row.map { |v| value_to_json(v) } }
-        JSON.build do |j|
-          j.object do
-            j.field "ok",   true
-            j.field "cols", result.col_names
-            j.field "rows", rows_json
+        sql = req["sql"].as_s
+        begin
+          result = node.query(sql, parse_params(req))
+          rows_json = result.rows.map { |row| row.map { |v| value_to_json(v) } }
+          JSON.build do |j|
+            j.object do
+              j.field "ok",   true
+              j.field "cols", result.col_names
+              j.field "rows", rows_json
+            end
+          end
+        rescue ex : DB::Error
+          # Not the leader — same forwarding as propose/join. local_query is
+          # the action that deliberately stays local (stale reads allowed);
+          # query is documented as leader-only, so a follower that knows the
+          # leader's client address proxies the verbatim line instead of
+          # failing the client. If the leader is unknown/down the original
+          # "not the leader" error stands.
+          leader = node.leader_id
+          if leader && (leader_addr = node.client_addr_for(leader))
+            forward_to(leader_addr, line.strip)
+          else
+            JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "db error" } }
           end
         end
 

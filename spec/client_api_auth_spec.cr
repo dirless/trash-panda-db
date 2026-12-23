@@ -189,6 +189,22 @@ class ClientApiReplyWriteTimeoutTest < TPDBTest
     assert RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT <= 30.seconds
   end
 
+  # Issue #102: the timeout chain must be ordered outermost-budget-first.
+  # A forwarded request's caller waits at least the follower's whole
+  # handling budget (its initial read + the forward wait + its reply
+  # write); the in-tree callers (RaftDriver, hammer) use 45s, which must
+  # therefore cover CLIENT_HANDLING_BUDGET exactly.
+  def test_forward_timeout_chain_is_aligned
+    assert RaftNodeServer::CLIENT_READ_TIMEOUT > 0.seconds
+    assert RaftNodeServer::FORWARD_TIMEOUT > 0.seconds
+    assert_equal RaftNodeServer::CLIENT_READ_TIMEOUT +
+                   RaftNodeServer::FORWARD_TIMEOUT +
+                   RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT,
+                 RaftNodeServer::CLIENT_HANDLING_BUDGET
+    assert RaftNodeServer::CLIENT_HANDLING_BUDGET <= 45.seconds,
+           "callers (RaftDriver/hammer read_timeout) must budget at least CLIENT_HANDLING_BUDGET"
+  end
+
   # A reply only blocks once it outgrows the socket buffers (a 4MB probe
   # fit entirely in the kernel buffers here and never stalled), so the row
   # value is an 8MB string inserted via a params payload. SQL-side

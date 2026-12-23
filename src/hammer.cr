@@ -48,7 +48,15 @@ CLIENT_PORT = 9002
 
 def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSON::Any
   TCPSocket.open(host, port) do |sock|
-    sock.read_timeout = 10.seconds
+    # Must outlast the server-side forwarding chain (see RaftNodeServer's
+    # CLIENT_HANDLING_BUDGET = CLIENT_READ_TIMEOUT + FORWARD_TIMEOUT +
+    # CLIENT_REPLY_WRITE_TIMEOUT = 45s in trashpandadb.cr): a write landing
+    # on a follower waits FORWARD_TIMEOUT (30s) for the leader, and giving
+    # up here at 10s orphaned forwarded writes whose client had left. This
+    # standalone harness does not require trashpandadb.cr, so the value is
+    # stated here and cross-referenced rather than derived from the
+    # constant; keep the two in step.
+    sock.read_timeout = 45.seconds
     req = JSON.build do |j|
       j.object do
         j.field "action", action

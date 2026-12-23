@@ -397,7 +397,7 @@ class ClientApiTwoNodeForwardingTest < TPDBTest
     {node, server.local_address.port}
   end
 
-  def test_follower_forwards_propose_to_leader_but_rejects_query
+  def test_follower_forwards_propose_and_query_to_leader
     r1 = client_api_handlers_free_port
     r2 = client_api_handlers_free_port
     c1 = client_api_handlers_free_port
@@ -434,11 +434,13 @@ class ClientApiTwoNodeForwardingTest < TPDBTest
       {"sql" => "SELECT v FROM t WHERE id = 1"})
     assert_equal "via follower", reply["rows"].as_a.first.as_a.first.as_s
 
-    # The linearisable query path refuses followers; local_query still reads.
+    # Symmetric with propose/join: a follower forwards a linearisable query
+    # to the leader (whose Raft query then enforces leadership/quorum), so
+    # any node answers query. local_query still reads local state.
     reply = client_api_handlers_request2(follower_port.not_nil!, "query",
       {"sql" => "SELECT v FROM t WHERE id = 1"})
-    assert_equal false, reply["ok"].as_bool
-    assert_match /not the leader/, reply["error"].as_s
+    assert_equal true, reply["ok"].as_bool
+    assert_equal "via follower", reply["rows"].as_a.first.as_a.first.as_s
 
     reply = client_api_handlers_request2(follower_port.not_nil!, "local_query",
       {"sql" => "SELECT v FROM t WHERE id = 1"})

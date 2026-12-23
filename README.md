@@ -109,7 +109,7 @@ TrashPandaDB is designed for structured relational data — not a blob store. Fo
 
 ## Raft Replication
 
-TrashPandaDB ships a standalone server binary that runs a Raft node, exposes a JSON-over-TCP client API, and transparently forwards writes from followers to the leader.
+TrashPandaDB ships a standalone server binary that runs a Raft node, exposes a JSON-over-TCP client API, and transparently forwards writes and linearisable reads from followers to the leader.
 
 ### Standalone Server
 
@@ -428,11 +428,16 @@ If the server runs with `TPDB_CLIENT_TOKEN`, every request also needs a matching
 // → {"ok":true,"rows_affected":1,"last_id":1}
 ```
 
-**query** — linearisable read (leader only)
+**query** — linearisable read (any node; followers forward to the leader transparently, like `propose`)
 ```json
 {"action":"query","sql":"SELECT v FROM kv WHERE k = 'k'"}
 // → {"ok":true,"cols":["v"],"rows":[["v"]]}
 ```
+
+`propose`, `query`, and `join` are all forwarded verbatim from a follower to the leader (which re-enforces leadership/quorum and re-checks the client token); if the follower does not know a reachable leader it replies `{"ok":false,"error":"not the leader ..."}`.
+`local_query` is the exception by design: it never forwards and reads the node's local state machine, so it may lag the leader.
+
+Client read timeouts must outlast the server-side handling chain for a forwarded request — the follower's initial read (`CLIENT_READ_TIMEOUT`, 5s) + the follower→leader wait (`FORWARD_TIMEOUT`, 30s) + the reply write (`CLIENT_REPLY_WRITE_TIMEOUT`, 10s), i.e. `RaftNodeServer::CLIENT_HANDLING_BUDGET` (45s) in `src/trashpandadb.cr`. The shipped callers budget for this: `RaftDriver` and the `hammer` load harness both use a 45s socket read timeout.
 
 **local_query** — read from local state machine (any node; may be slightly behind)
 ```json
