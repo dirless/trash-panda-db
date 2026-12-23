@@ -37,6 +37,11 @@ class SystemdUnitHardeningTest < TPDBTest
     assert_includes unit, "EnvironmentFile=-/etc/trashpandadb/env"
   end
 
+  def test_data_dir_has_default_so_missing_env_file_is_safe
+    assert_includes unit, "Environment=DATA_DIR=/var/lib/trashpandadb"
+    assert unit.index("Environment=DATA_DIR=").not_nil! < unit.index("EnvironmentFile=").not_nil!
+  end
+
   def test_execstart_is_plain_binary_with_data_dir
     assert_includes unit, "ExecStart=/usr/bin/trashpandadb --data-dir ${DATA_DIR}"
   end

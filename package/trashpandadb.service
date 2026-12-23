@@ -8,6 +8,7 @@ After=network-online.target
 Type=simple
 User=trashpandadb
 Group=trashpandadb
+Environment=DATA_DIR=/var/lib/trashpandadb
 EnvironmentFile=-/etc/trashpandadb/env
 ExecStart=/usr/bin/trashpandadb --data-dir ${DATA_DIR}
 Restart=on-failure
