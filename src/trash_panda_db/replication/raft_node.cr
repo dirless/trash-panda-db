@@ -254,6 +254,7 @@ module TrashPandaDB::Replication
       # for another reason. Keyed by peer so one lagging follower does
       # not widen another's step.
       @reject_step = Hash(String, Int64).new
+      @peer_compacted_base = Hash(String, Tuple(Int64, Int64)).new
 
       @pending    = Hash(Int64, Tuple(Int64, Channel(SQL::ExecuteResult | Exception))).new
       @pending_mu = Mutex.new
@@ -982,7 +983,16 @@ module TrashPandaDB::Replication
 
         prev_last_index = @log.last_index
         conflict_from = first_conflict_index(msg.prev_log_index, msg.entries)
+        base_index, base_term = @log.base_state
         unless @log.append_entries(msg.prev_log_index, msg.prev_log_term, msg.entries)
+          # A probe below a compacted prefix can never succeed no matter how
+          # far the leader backs up (RaftLog#append_entries rejects
+          # prev_index < base_index). Report that boundary so the leader can
+          # resume at base_index+1 when it still holds those entries, instead
+          # of flooring next_index at 1 and looping forever (issue #85).
+          if base_index > 0 && msg.prev_log_index < base_index
+            return AppendEntriesReply.new(@current_term, false, @log.last_index, nil, nil, base_index, base_term)
+          end
           # Conflict hint (issue #101): tell the leader where to resume so
           # a far-behind or divergent follower converges in a handful of
           # RPCs instead of one MAX_ENTRIES_PER_RPC step per retry. When
@@ -1076,6 +1086,37 @@ module TrashPandaDB::Replication
         return
       end
 
+      # A previous rejection may have recorded this follower's compacted
+      # boundary. Entry replication can resume at base+1 only when this
+      # leader's log agrees there; otherwise (this leader compacted beyond
+      # it, or the boundary terms diverge) only a snapshot can reconcile
+      # the follower. Checking here, not just in the rejection handler,
+      # makes recovery immune to an RPC lost between recording and acting.
+      if hint = @mu.synchronize { @peer_compacted_base[peer_id]? }
+        follower_base, follower_base_term = hint
+        leader_base = @log.base_index
+        if leader_base > follower_base || @log.term_at(follower_base) != follower_base_term
+          if @mu.synchronize { @snapshot_last_index == 0 }
+            # Leader has no snapshot file to send (e.g. it restarted and
+            # never snapshotted, yet its log was compacted on disk). Force
+            # one from its current applied state, then send it below.
+            take_snapshot
+          end
+          if @mu.synchronize { @snapshot_last_index > 0 }
+            send_install_snapshot(peer_id)
+            return
+          end
+          # No snapshot could be taken (nothing applied yet); fall through
+          # to AppendEntries, which will re-elicit the hint and retry the
+          # snapshot once the leader has applied entries.
+        else
+          @mu.synchronize do
+            current = @next_index[peer_id]? || @log.last_index + 1
+            @next_index[peer_id] = follower_base + 1 if current < follower_base + 1
+          end
+        end
+      end
+
       next_idx, prev_term, entries, term, commit = @mu.synchronize do
         ni = @next_index[peer_id]? || @log.last_index + 1
         pt = @log.term_at(ni - 1)
@@ -1105,6 +1146,11 @@ module TrashPandaDB::Replication
             @match_index[peer_id] = new_match if new_match > (@match_index[peer_id]? || 0_i64)
             @next_index[peer_id]  = new_match + 1
             @reject_step.delete(peer_id)
+            # Verified agreement at/after the compacted boundary supersedes
+            # any remembered hint for this peer.
+            if hint = @peer_compacted_base[peer_id]?
+              @peer_compacted_base.delete(peer_id) if new_match >= hint[0] + 1
+            end
             advance_commit_index_locked
           else
             # reply.match_index is not a verified prefix on rejection (no
@@ -1128,11 +1174,39 @@ module TrashPandaDB::Replication
             # Entries are sliced once per attempt in replicate_to above.
             current = @next_index[peer_id]? || next_idx
             floor = @log.base_index + 1
-            hinted = resume_from_conflict(reply, current)
-            if hinted && hinted >= floor && hinted < current
+            # Compacted-prefix hint takes precedence (issue #85): probes
+            # below the follower's base_index are unconditionally rejected,
+            # so backing up toward 1 loops forever. Jump straight to just
+            # after that base when this leader still holds the following
+            # entry and its term matches the follower's sentinel term.
+            # When this leader was compacted beyond the follower's base it
+            # cannot supply those entries; snapshot transfer is the only
+            # path, and forcing a local snapshot first covers a leader
+            # that has none (handled at the top of replicate_to).
+            hinted_base = reply.compacted_base_index
+            hinted_term = reply.compacted_base_term
+            if hinted_base && hinted_term && hinted_base > 0 && next_idx - 1 < hinted_base
+              @peer_compacted_base[peer_id] = {hinted_base, hinted_term}
+              if @log.base_index <= hinted_base && @log.term_at(hinted_base) == hinted_term
+                @next_index[peer_id] = hinted_base + 1
+                # The follower's sentinel now anchors our view of its prefix:
+                # cap match at the base (this rejection verified nothing, so
+                # any prior higher match was from a stale term's view) but
+                # never raise it, which would credit unverified entries.
+                @match_index[peer_id] = [@match_index[peer_id]? || 0_i64, hinted_base].min
+              end
+              # When the leader cannot resume from the follower's base, the
+              # top of replicate_to sends (or takes, then sends) a snapshot
+              # on the next heartbeat; no next_index floor at 1 is set.
+            elsif (hinted = resume_from_conflict(reply, current)) && hinted >= floor && hinted < current
               @next_index[peer_id] = hinted
               @reject_step.delete(peer_id)
             else
+              if hinted_base && hinted_base > 0
+                # Never sweep below a compacted follower base: that probe was
+                # necessarily rejected by RaftLog's base check.
+                floor = {floor, hinted_base + 1}.max
+              end
               step = @reject_step[peer_id]? || MAX_ENTRIES_PER_RPC.to_i64
               stepped = {current - step, floor}.max
               # A hint that failed the clamp (buggy peer) still rewinds;

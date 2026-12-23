@@ -71,7 +71,18 @@ module TrashPandaDB::Replication
     @[JSON::Field(emit_null: false)]
     getter conflict_term : Int64?
 
-    def initialize(@term, @success, @match_index, @conflict_index : Int64? = nil, @conflict_term : Int64? = nil); end
+    # Rejection hints for a follower log compacted below the leader's probe:
+    # its retained prefix ends at compacted_base_index with compacted_base_term
+    # (both nil when not compacted or the cause is unrelated). Older builds omit
+    # or ignore these; emit_null:false keeps successful/ordinary replies
+    # byte-compatible with them.
+    @[JSON::Field(emit_null: false)]
+    getter compacted_base_index : Int64?
+
+    @[JSON::Field(emit_null: false)]
+    getter compacted_base_term : Int64?
+
+    def initialize(@term, @success, @match_index, @conflict_index : Int64? = nil, @conflict_term : Int64? = nil, @compacted_base_index : Int64? = nil, @compacted_base_term : Int64? = nil); end
 
     def to_wire : String
       %({"type":"AppendEntriesReply",) + to_json[1..]

@@ -1276,6 +1276,116 @@ class RaftNodeMatchIndexVerifiedAgreementTest < TPDBTest
   end
 end
 
+# Issue #85: a follower whose log was compacted by an installed snapshot
+# (base_index > 0) must still converge under a leader that holds the full
+# log but has no snapshot of its own (@snapshot_last_index == 0, e.g. after
+# a restart that never snapshotted). Before the compacted-base hint, the
+# leader probed prev_index < follower base, was rejected forever, swept
+# next_index down to the floor of 1, and looped on prev=0 rejections.
+# The follower here is seeded exactly as handle_install_snapshot leaves it:
+# a snapshot sentinel at base 4 (term 1) plus the CREATE/INSERT entries,
+# with the SQL state the snapshot carried. The leader's data_dir holds the
+# same entries uncompacted and no snapshot files.
+class RaftNodeCompactedFollowerCatchupTest < TPDBTest
+  @dirs : Array(String) = [] of String
+  @nodes : Array(RaftNode) = [] of RaftNode
+
+  def teardown
+    @nodes.each { |n| n.stop rescue nil }
+    @dirs.each { |d| system("rm -rf #{d}") rescue nil }
+  end
+
+  private def fresh_dir(tag : String) : String
+    dir = File.join(Dir.tempdir, "tpdb_#{tag}_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(dir)
+    @dirs << dir
+    dir
+  end
+
+  def test_compacted_follower_converges_under_leader_without_snapshot
+    entries = [
+      LogEntry.new(1_i64, 1_i64, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"),
+      LogEntry.new(1_i64, 2_i64, "INSERT INTO items VALUES (1, 'one')"),
+      LogEntry.new(1_i64, 3_i64, "INSERT INTO items VALUES (2, 'two')"),
+      LogEntry.new(1_i64, 4_i64, "INSERT INTO items VALUES (3, 'three')"),
+      LogEntry.new(1_i64, 5_i64, "INSERT INTO items VALUES (4, 'four')"),
+    ]
+
+    # Leader side: full uncompacted log, committed state, no snapshot.
+    leader_dir = fresh_dir("leader85")
+    leader_log = RaftLog.new(leader_dir)
+    entries.each { |e| leader_log.append(e.term, e.sql) }
+    leader_log.close
+    File.write(File.join(leader_dir, "raft_state.json"),
+      %({"current_term":1,"voted_for":"n1","commit_index":5,"last_applied":5}))
+
+    # Follower side: log compacted to base 4 as an installed snapshot
+    # leaves it, plus the snapshot's SQL state (item 4 still to arrive).
+    follower_dir = fresh_dir("follower85")
+    follower_log = RaftLog.new(follower_dir)
+    follower_log.install_snapshot(4_i64, 1_i64, [entries[4]])
+    follower_log.close
+    follower_db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(follower_dir, "data.db")))
+    follower_db.execute(entries[0].sql, [] of TrashPandaDB::SQL::Value)
+    follower_db.execute(entries[1].sql, [] of TrashPandaDB::SQL::Value)
+    follower_db.execute(entries[2].sql, [] of TrashPandaDB::SQL::Value)
+    follower_db.execute(entries[3].sql, [] of TrashPandaDB::SQL::Value)
+    follower_db.flush_and_checkpoint
+    # Persist the snapshot exactly as handle_install_snapshot leaves it, so
+    # the restarted follower restores its SQL state from the snapshot file
+    # instead of recreating an empty pager (its pre-base SQL entries are
+    # compacted away and cannot be replayed).
+    File.copy(File.join(follower_dir, "data.db"), File.join(follower_dir, "raft_snapshot.db"))
+    File.write(File.join(follower_dir, "raft_snapshot.json"),
+      %({"last_included_index":4,"last_included_term":1}))
+    File.write(File.join(follower_dir, "raft_state.json"),
+      %({"current_term":1,"voted_for":"n1","commit_index":4,"last_applied":4}))
+
+    # Election phase: the follower's log is shorter (last_index 5 after the
+    # seeded entry, same term), so the leader (last_index 5... equal) may
+    # or may not win first. To force the scenario deterministically, start
+    # the follower joining (elections suppressed) and let the leader win
+    # with its own vote plus... a 2-node cluster needs both votes. Instead
+    # start both normally but make the leader's log strictly longer by
+    # appending entry 6 only to the leader before startup.
+    leader_log2 = RaftLog.new(leader_dir)
+    leader_log2.append(1_i64, "INSERT INTO items VALUES (5, 'five')")
+    leader_log2.close
+    File.write(File.join(leader_dir, "raft_state.json"),
+      %({"current_term":1,"voted_for":"n1","commit_index":5,"last_applied":5}))
+
+    leader_port = find_free_port
+    follower_port = find_free_port
+    leader_db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(leader_dir, "data.db")))
+    leader = RaftNode.new("n1", "127.0.0.1:#{leader_port}",
+      ["n2=127.0.0.1:#{follower_port}"], sql_db: leader_db, data_dir: leader_dir)
+    follower_db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(follower_dir, "data.db")))
+    follower = RaftNode.new("n2", "127.0.0.1:#{follower_port}",
+      ["n1=127.0.0.1:#{leader_port}"], sql_db: follower_db2, data_dir: follower_dir)
+    @nodes = [leader, follower]
+
+    assert_equal 0_i64, leader.snapshot_last_index
+    assert_equal 4_i64, follower.log_base_index
+
+    follower.start
+    leader.start
+    assert wait_role(leader, Role::Leader, 10000), "leader never elected"
+
+    # The follower must catch up to the leader's last index through the
+    # compacted-base resume (next_index = base+1), which without the hint
+    # deadlocks at prev_index < base forever.
+    converged = wait_until(15000) do
+      follower.log_last_index >= leader.log_last_index &&
+        follower_db2.execute("SELECT COUNT(*) FROM items", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 5
+    end
+    assert converged, "compacted follower never caught up: last_index=#{follower.log_last_index} leader=#{leader.log_last_index}"
+
+    assert_equal 4_i64, follower.log_base_index
+    assert_equal 0_i64, leader.snapshot_last_index
+    refute File.exists?(File.join(leader_dir, "raft_snapshot.db"))
+  end
+end
+
 # Issue #105: snapshot meta path must replace only the trailing .db suffix.
 # A data_dir containing ".db" in a path segment corrupts the derived meta
 # path when the first occurrence is replaced, so the meta written during

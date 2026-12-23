@@ -81,6 +81,27 @@ class ReplicationMessagesAppendEntriesReplyTest < TPDBTest
     assert_nil old.conflict_index
     assert_nil old.conflict_term
   end
+  def test_round_trips_compacted_base_hints
+    r = AppendEntriesReply.new(2_i64, false, 9_i64, nil, nil, 4_i64, 1_i64)
+    r2 = AppendEntriesReply.from_json(r.to_wire)
+    refute r2.success
+    assert_equal 4_i64, r2.compacted_base_index
+    assert_equal 1_i64, r2.compacted_base_term
+  end
+
+  def test_hints_omitted_when_absent
+    wire = AppendEntriesReply.new(1_i64, true, 7_i64).to_wire
+    parsed = JSON.parse(wire)
+    refute parsed.as_h.has_key?("compacted_base_index")
+    refute parsed.as_h.has_key?("compacted_base_term")
+  end
+
+  def test_legacy_reply_without_hint_fields_parses_with_nil_hints
+    r = AppendEntriesReply.from_json(%({"term":1,"success":false,"match_index":3}))
+    assert_nil r.compacted_base_index
+    assert_nil r.compacted_base_term
+  end
+
 end
 
 class ReplicationMessagesInstallSnapshotTest < TPDBTest

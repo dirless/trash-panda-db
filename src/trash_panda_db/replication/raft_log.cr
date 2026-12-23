@@ -102,6 +102,10 @@ module TrashPandaDB::Replication
       @mu.synchronize { @base_index }
     end
 
+    def base_state : Tuple(Int64, Int64)
+      @mu.synchronize { {@base_index, @base_term} }
+    end
+
     def last_index : Int64
       @mu.synchronize { last_index_unlocked }
     end
