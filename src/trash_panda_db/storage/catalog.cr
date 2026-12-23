@@ -50,7 +50,10 @@ module TrashPandaDB::Storage
         p1 = pager.read_page(CATALOG_PAGE)
         if p1[0] == BTREE_PAGE_CATALOG
           np = LE.decode(UInt32, p1[3, 4])
+          seen = Set(UInt32).new
           while np != 0
+            raise DB::Error.new("corrupt catalog: continuation page cycle at page #{np}") if seen.includes?(np)
+            seen << np
             old_overflow << np
             cont = pager.read_page(np)
             np = LE.decode(UInt32, cont[0, 4])
@@ -155,7 +158,10 @@ module TrashPandaDB::Storage
       # Assemble full content from page 1 + continuation chain.
       content = IO::Memory.new
       content.write(page[16, page.size - 16])
+      seen_pages = Set(UInt32).new
       while next_np != 0
+        raise DB::Error.new("corrupt catalog: continuation page cycle at page #{next_np}") if seen_pages.includes?(next_np)
+        seen_pages << next_np
         cont = pager.read_page(next_np)
         next_np = LE.decode(UInt32, cont[0, 4])
         content.write(cont[4, cont.size - 4])
