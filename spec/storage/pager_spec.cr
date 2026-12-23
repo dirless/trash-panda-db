@@ -140,6 +140,60 @@ class TrashPandaDBStoragePagerInMemoryModeNilPathTest < TPDBTest
     end
   end
 
+  def test_allocate_only_commit_survives_crash_replay_page_count
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      3.times { pager1.allocate_page }
+      pager1.commit
+      assert_equal({4_u32, 0_u32}, pager1.wal.committed_state)
+      # Abandon pager1 without close/checkpoint: a crash after commit.
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 4_u32, pager2.page_count
+      assert_equal 5_u32, pager2.allocate_page
+      pager2.close
+    end
+  end
+
+  def test_committed_page_count_beyond_highest_written_page_survives_crash_replay
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      5.times { pager1.allocate_page }
+      pager1.write_page(2_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x22_u8))
+      pager1.commit
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 6_u32, pager2.page_count
+      assert_equal 0x22_u8, pager2.read_page(2_u32)[0]
+      pager2.close
+    end
+  end
+
+  def test_free_list_head_and_page_count_survive_crash_replay_without_checkpoint
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      a = pager1.allocate_page
+      b = pager1.allocate_page
+      pager1.write_page(a, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x11_u8))
+      pager1.write_page(b, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x22_u8))
+      pager1.commit
+      pager1.checkpoint
+      pager1.free_page(a)
+      pager1.free_page(b)
+      pager1.commit
+      refute pager1.wal.committed.empty?, "setup: frees should be WAL-only, not checkpointed"
+      # Abandon pager1 without close/checkpoint: a crash after commit.
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 3_u32, pager2.page_count
+      assert_equal b, pager2.free_list_head
+      assert_equal b, pager2.allocate_page
+      pager2.write_page(b, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x33_u8))
+      pager2.commit
+      pager3 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal a, pager3.free_list_head
+      assert_equal 0x33_u8, pager3.read_page(b)[0]
+      pager3.close
+    end
+  end
+
   def test_rolled_back_free_page_is_not_in_free_list_after_reopen
     with_tmp_path do |path|
       pager1 = TrashPandaDB::Storage::Pager.new(path)
