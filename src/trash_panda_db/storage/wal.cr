@@ -118,6 +118,19 @@ module TrashPandaDB::Storage
       end
     end
 
+    # Bytes currently in the WAL file (header + frames), or 0 in-memory.
+    # File size, not committed.size: repeated commits to the same page append
+    # frames without growing the committed hash, and replay re-reads every
+    # frame, so the file size is what bounds crash-recovery work.
+    def bytes_on_disk : Int64
+      if f = @file
+        f.flush
+        f.size
+      else
+        0_i64
+      end
+    end
+
     def close : Nil
       @file.try &.close
       @file = nil

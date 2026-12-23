@@ -291,7 +291,8 @@ class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
     with_tmp_path do |path|
       pager = TrashPandaDB::Storage::Pager.new(path)
       pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x11_u8))
-      pager.commit  # commit checkpoints here, which rewrites the header
+      pager.commit  # explicit checkpoint below rewrites the header
+      pager.checkpoint
       assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
 
       pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x22_u8))
@@ -439,6 +440,106 @@ class TrashPandaDBStoragePagerDurabilityTest < TPDBTest
   def test_fsync_dir_helper_surfaces_failure_for_missing_directory
     assert_raises(File::NotFoundError) do
       TrashPandaDB::Storage::Durability.fsync_dir("#{STORAGE_TEST_FILE}_no_such_dir/db.tpdb")
+    end
+  end
+end
+
+# Auto-checkpoint threshold: small commits must not merge into the main file
+# (the WAL fdatasync alone makes them durable), a WAL grown past
+# WAL_AUTO_CHECKPOINT_BYTES must auto-checkpoint, and committed-but-unmerged
+# data must survive reopen via WAL replay alone (no checkpoint, no close).
+class TrashPandaDBStoragePagerCheckpointThresholdTest < TPDBTest
+  PAGE_SIZE = TrashPandaDB::Storage::PAGE_SIZE
+
+  def test_small_commits_do_not_checkpoint
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0x42_u8))
+      pager.commit
+      refute pager.wal.committed.empty?, "committed frames should stay in the WAL below the threshold"
+      wal_size = File.size("#{path}-wal")
+      assert wal_size > TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64, "WAL should hold the committed frame"
+      assert wal_size <= TrashPandaDB::Storage::WAL_AUTO_CHECKPOINT_BYTES
+      # The main file must not hold the data yet: it was never checkpointed
+      # (below the threshold the file is still just the 64-byte header).
+      assert File.size(path) <= TrashPandaDB::Storage::DB_HEADER_SIZE.to_i64,
+        "main file should not grow before a checkpoint"
+      pager.close
+    end
+  end
+
+  def test_repeated_small_commits_to_same_page_do_not_checkpoint_until_bytes_exceed_threshold
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      # Each commit appends 2 frames (page + sentinel) for the same page, so
+      # committed.size stays 1 while the WAL file keeps growing. Poll until
+      # the byte threshold trips the auto-checkpoint.
+      checkpointed = false
+      2_000.times do |i|
+        pager.write_page(1_u32, Bytes.new(PAGE_SIZE, (0x10 + (i % 0xE0)).to_u8))
+        pager.commit
+        if pager.wal.committed.empty?
+          checkpointed = true
+          break
+        end
+      end
+      assert checkpointed, "WAL bytes past the threshold must auto-checkpoint even for a single hot page"
+      assert File.size("#{path}-wal") <= TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64 + TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64
+      pager.close
+    end
+  end
+
+  def test_large_wal_checkpoints_on_commit
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      threshold_pages = (TrashPandaDB::Storage::WAL_AUTO_CHECKPOINT_BYTES // TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64).to_i + 37
+      threshold_pages.times do |i|
+        page_no = (i + 2).to_u32
+        pager.write_page(page_no, Bytes.new(PAGE_SIZE, 0xAB_u8))
+      end
+      pager.commit
+      assert pager.wal.committed.empty?, "a WAL past the threshold must checkpoint and clear committed frames"
+      assert File.size("#{path}-wal") <= TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64 + TrashPandaDB::Storage::WAL_FRAME_SIZE.to_i64
+      pager.close
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xAB_u8, pager2.read_page((threshold_pages).to_u32)[0]
+      pager2.close
+    end
+  end
+
+  def test_committed_data_below_threshold_survives_reopen_without_checkpoint
+    with_tmp_path do |path|
+      pager1 = TrashPandaDB::Storage::Pager.new(path)
+      page = pager1.allocate_page
+      pager1.write_page(page, Bytes.new(PAGE_SIZE, 0xEE_u8))
+      pager1.commit
+      refute pager1.wal.committed.empty?, "setup: data should be WAL-only, not checkpointed"
+      # Simulate a crash: reopen without close/checkpoint. Pager#close now
+      # checkpoints, so abandoning the pager (as a crash would) is the only
+      # way to prove the WAL alone recovers the commit.
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xEE_u8, pager2.read_page(page)[0]
+      pager2.close
+    end
+  end
+
+  def test_close_checkpoints_tail_so_main_file_is_self_contained
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      pager.write_page(1_u32, Bytes.new(PAGE_SIZE, 0xC7_u8))
+      pager.commit
+      refute pager.wal.committed.empty?
+      pager.close
+      # After close the WAL holds no frames and the main file has the data,
+      # so copy-retire-delete callers (VACUUM, snapshot install) lose nothing.
+      assert File.size("#{path}-wal") <= TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i64
+      data = File.read(path).to_slice
+      assert_equal 0xC7_u8, data[TrashPandaDB::Storage::DB_HEADER_SIZE.to_i]
+
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      assert_equal 0xC7_u8, pager2.read_page(1_u32)[0]
+      pager2.close
     end
   end
 end

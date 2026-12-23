@@ -48,6 +48,13 @@ module TrashPandaDB::Storage
   WAL_FRAME_COMMIT = 1_u32
   WAL_FRAME_SIZE   = 8_u32 + PAGE_SIZE
 
+  # Auto-checkpoint threshold: once the WAL file grows past this many bytes
+  # (1 MiB ~= 250 frames), Pager#commit merges it into the main DB file and
+  # truncates it. Below it, committed frames stay in the WAL and are replayed
+  # on open, so a small commit pays only the WAL fdatasync. Explicit
+  # checkpoint callers (flush_and_checkpoint, VACUUM, Pager#close) bypass it.
+  WAL_AUTO_CHECKPOINT_BYTES = 1_048_576_i64
+
   # ── B+ tree page types ──────────────────────────────────────────────────────
   BTREE_PAGE_FREE      = 0x00_u8
   BTREE_PAGE_INTERNAL  = 0x01_u8

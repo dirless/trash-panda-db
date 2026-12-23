@@ -1707,9 +1707,9 @@ module TrashPandaDB::Replication
         end
       end
       # Flush replayed entries and force-checkpoint into the main data file so a
-      # second crash or replace_pager_from_file doesn't lose B-tree pages that the
-      # low checkpoint threshold (1 page) normally ensures during the apply loop
-      # but may not have reached during a short replay.
+      # second crash or replace_pager_from_file doesn't lose B-tree pages that
+      # exist only in the WAL: pager commits below the auto-checkpoint
+      # threshold leave them there, and a short replay may never reach it.
       @sql_db.flush_and_checkpoint
       save_persistent_state
     end
