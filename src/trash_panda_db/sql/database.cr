@@ -87,6 +87,33 @@ module TrashPandaDB::SQL
     end
   end
 
+  # Shared AVG accumulator for the scan, grouped-rows and window paths.
+  # Only numeric values count toward the denominator: NULLs are skipped
+  # (they are not numeric), and non-numeric TEXT/BLOB values (no leading
+  # numeric token) are skipped rather than contributing 0.0, which would
+  # skew the average. TEXT/BLOB with a numeric token coerce via the same
+  # leading-token cast SUM uses; Bool counts as 1/0 as in SumAccumulator.
+  class AvgAccumulator
+    getter count : Int64 = 0_i64
+
+    def initialize
+      @sum = 0.0_f64
+    end
+
+    def add(v : Value) : Nil
+      f = Database.numeric_value_for_avg(v)
+      return if f.nil?
+      @sum += f
+      @count += 1
+      nil
+    end
+
+    def result : Value
+      return nil.as(Value) if @count == 0
+      (@sum / @count).as(Value)
+    end
+  end
+
   class ExecResult < ExecuteResult
     getter rows_affected : Int64
     getter last_insert_id : Int64
@@ -2478,6 +2505,15 @@ module TrashPandaDB::SQL
           acc.add(eval_expr(arg, row, schema, binder))
         end
         acc.result
+      when "AVG"
+        return nil unless arg = fn.args[0]?
+        acc = AvgAccumulator.new
+        bt.scan do |_k, v|
+          row = codec.decode(v)
+          next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
+          acc.add(eval_expr(arg, row, schema, binder))
+        end
+        acc.result
       else
         nil
       end
@@ -2536,15 +2572,9 @@ module TrashPandaDB::SQL
         end
       when "AVG"
         if arg = fn.args[0]?
-          num_vals = rows.compact_map { |r|
-            v = eval_expr(arg, r, schema, binder)
-            case v
-            when Int64   then v.to_f64
-            when Float64 then v
-            else              nil
-            end
-          }
-          num_vals.empty? ? nil : (num_vals.sum / num_vals.size.to_f64).as(Value)
+          acc = AvgAccumulator.new
+          rows.each { |r| acc.add(eval_expr(arg, r, schema, binder)) }
+          acc.result
         else
           nil
         end
@@ -3221,7 +3251,7 @@ module TrashPandaDB::SQL
               next
             end
             acc_sum   = SumAccumulator.new
-            acc_float = 0.0_f64
+            acc_avg   = AvgAccumulator.new
             acc_count = 0_i64
             acc_min : Value = nil
             acc_max : Value = nil
@@ -3235,7 +3265,7 @@ module TrashPandaDB::SQL
               unless val.nil?
                 unless is_count_star
                   acc_sum.add(val)
-                  acc_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
+                  acc_avg.add(val)
                 end
                 acc_count += 1
                 acc_min = val if acc_min.nil? || compare_values(val, acc_min) < 0
@@ -3244,7 +3274,7 @@ module TrashPandaDB::SQL
             end
             result[idx] = case w.fn
             when "SUM"   then acc_sum.result
-            when "AVG"   then acc_count > 0 ? (acc_float / acc_count).as(Value) : nil.as(Value)
+            when "AVG"   then acc_avg.result
             when "COUNT" then acc_count.as(Value)
             when "MIN"   then acc_min
             when "MAX"   then acc_max
@@ -4292,6 +4322,27 @@ module TrashPandaDB::SQL
         len += 1
       end
       String.new(b[0, len])
+    end
+
+    # Numeric value of `v` for AVG, or nil when `v` is not numeric: NULL
+    # and TEXT/BLOB with no leading numeric token (e.g. 'abc', '') do not
+    # enter AVG's denominator. TEXT/BLOB with a numeric token coerce to
+    # that token, matching SUM's sqlite_numeric_value cast. (public: used
+    # by AvgAccumulator)
+    def self.numeric_value_for_avg(v : Value) : Float64?
+      case v
+      when Int64   then v.to_f64
+      when Float64 then v
+      when Bool    then v ? 1.0 : 0.0
+      when String
+        prefix = numeric_prefix(v)
+        prefix ? sqlite_numeric_to_f64(text_numeric_value(v)) : nil
+      when Bytes
+        prefix = numeric_prefix(bytes_to_text(v))
+        prefix ? sqlite_numeric_to_f64(text_numeric_value(bytes_to_text(v))) : nil
+      else
+        nil
+      end
     end
 
     # SQLite numeric cast of a value for SUM: numbers pass through, TEXT/
