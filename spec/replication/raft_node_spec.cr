@@ -1334,6 +1334,37 @@ class RaftNodeConnectionErrorLoggingTest < TPDBTest
     assert_includes logged, "[n1] connection error from"
     assert_includes logged, "127.0.0.1"
   end
+
+  def test_server_still_serves_votes_after_malformed_connection_burst
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    # Rapid connect/disconnect probes and garbage payloads: none of these
+    # may kill the accept loop, so a real vote afterwards must be answered.
+    30.times do |i|
+      sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      sock.puts("garbage #{i} not json") if i.even?
+      sock.close
+    end
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.puts PreVoteRequest.new(node.current_term, "peer-after-burst", 0_i64, 0_i64).to_wire
+    reply_line = sock.gets
+    sock.close
+    refute_nil reply_line
+    reply = JSON.parse(reply_line.not_nil!)
+    assert_equal "PreVoteReply", reply["type"].as_s
+    assert_equal node.current_term, reply["term"].as_i64
+    # Pre-vote from a non-member: rejected before any term ratchet, but
+    # the fact of a parsed reply at the current term proves the server
+    # survived the burst and is still dispatching RPCs.
+    assert_equal false, reply["vote_granted"].as_bool
+  end
 end
 
 # Issue #96: AppendEntries ride one persistent length-prefixed connection
@@ -1439,5 +1470,154 @@ class RaftNodePersistentAppendEntriesTest < TPDBTest
     assert(wait_until(6000) do
       nodes.all? { |n| n.db.execute("SELECT n FROM enc_t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 42 rescue false }
     end)
+  end
+end
+
+# Issue #93: a propose parked on an entry that will never commit (leader
+# steps down, quorum unreachable, or the entry is truncated away) must
+# fail promptly instead of blocking forever, and its @pending
+# registration must be dropped on timeout so the map cannot grow without
+# bound. Setup elects n1 with a live n2 (majority of 2), then stops n2 so
+# further proposals are appended but can never commit; a hand-sent
+# AppendEntries at a higher term then steps n1 down (or truncates).
+class RaftNodePendingProposeFailureTest < TPDBTest
+  @leader : RaftNode?
+  @follower : RaftNode?
+  @leader_port : Int32 = 0
+
+  def teardown
+    @leader.try &.stop rescue nil
+    @follower.try &.stop rescue nil
+  end
+
+  # Elect n1 leader with n2 live, then stop n2 so commits block.
+  private def elect_leader_then_stop_follower : RaftNode
+    follower_port = find_free_port
+    leader_port = find_free_port
+    @leader_port = leader_port
+    follower = RaftNode.new("n2", "127.0.0.1:#{follower_port}",
+      ["n1=127.0.0.1:#{leader_port}"], sql_db: TrashPandaDB::SQL::Database.new, joining: true)
+    @follower = follower
+    leader = RaftNode.new("n1", "127.0.0.1:#{leader_port}",
+      ["n2=127.0.0.1:#{follower_port}"], sql_db: TrashPandaDB::SQL::Database.new)
+    @leader = leader
+    follower.start
+    leader.start
+    assert wait_role(leader, Role::Leader, 5000)
+    follower.stop
+    leader
+  end
+
+  private def append_to_leader(term : Int64, prev : Int64, prev_term : Int64, entries : Array(LogEntry)) : AppendEntriesReply
+    sock = TCPSocket.new("127.0.0.1", @leader_port, connect_timeout: 1.second)
+    begin
+      sock.puts AppendEntries.new(term, "nX", prev, prev_term, entries, 0_i64).to_wire
+      sock.read_timeout = 2.seconds
+      line = sock.gets
+      raise "no AppendEntries reply from leader" unless line
+      AppendEntriesReply.from_json(line)
+    ensure
+      sock.close rescue nil
+    end
+  end
+
+  # Spawn a propose whose commit can never happen (follower stopped =
+  # no majority) and wait until its entry is in the leader log.
+  private def spawn_blocked_propose(node : RaftNode, sql : String) : Tuple(Channel(String), Int64)
+    done = Channel(String).new(1)
+    spawn do
+      begin
+        node.propose(sql)
+        done.send("ok")
+      rescue ex
+        done.send("#{ex.class}: #{ex.message}")
+      end
+    end
+    base = node.log_last_index
+    deadline = Time.instant + 5.seconds
+    while Time.instant < deadline && node.log_last_index <= base
+      sleep 10.milliseconds
+    end
+    assert node.log_last_index > base, "propose never appended its entry"
+    {done, node.log_last_index}
+  end
+
+  private def receive_within(done : Channel(String), timeout : Time::Span) : String?
+    select
+    when value = done.receive
+      value
+    when timeout(timeout)
+      nil
+    end
+  end
+
+  def test_step_down_fails_blocked_propose_promptly
+    node = elect_leader_then_stop_follower
+    done, idx = spawn_blocked_propose(node, "CREATE TABLE t (id INTEGER)")
+    reply = append_to_leader(node.current_term + 10, 0_i64, 0_i64, [] of LogEntry)
+    assert reply.success
+    assert_equal Role::Follower, node.role
+    outcome = receive_within(done, 3.seconds)
+    refute_nil outcome, "propose still parked at index #{idx} after step-down"
+    assert_includes outcome.not_nil!, "DB::Error"
+    assert_includes outcome.not_nil!, "stepped down"
+  end
+
+  def test_truncation_of_uncommitted_entry_fails_waiter
+    node = elect_leader_then_stop_follower
+    term = node.current_term
+    done, idx = spawn_blocked_propose(node, "CREATE TABLE t (id INTEGER)")
+    # A rival leader overwrites idx; either the step-down or the
+    # truncation path may be the one to fail the waiter first.
+    reply = append_to_leader(term + 1, idx - 1, idx - 1 == 0_i64 ? 0_i64 : term, [LogEntry.new(term + 1, idx, "")])
+    assert reply.success
+    outcome = receive_within(done, 3.seconds)
+    refute_nil outcome, "propose still parked after its entry was truncated"
+    assert(outcome.not_nil!.includes?("overwritten") || outcome.not_nil!.includes?("stepped down"),
+      "expected truncation/step-down failure, got: #{outcome}")
+  end
+
+  def test_propose_times_out_and_drops_pending_registration
+    node = elect_leader_then_stop_follower
+    started = Time.instant
+    outcome : String? = nil
+    begin
+      node.propose("CREATE TABLE t (id INTEGER)", deadline_ms: 300)
+      outcome = "ok"
+    rescue ex
+      outcome = "#{ex.class}: #{ex.message}"
+    end
+    elapsed = Time.instant - started
+    assert elapsed < 5.seconds, "propose did not time out promptly (#{elapsed})"
+    assert_includes outcome.not_nil!, "timed out"
+    begin
+      node.propose("INSERT INTO t VALUES (1)", deadline_ms: 300)
+      flunk "second propose unexpectedly succeeded"
+    rescue ex
+      assert ex.message.try &.includes?("timed out")
+    end
+  end
+
+  def test_step_down_fails_blocked_membership_change
+    node = elect_leader_then_stop_follower
+    base = node.log_last_index
+    done = Channel(String).new(1)
+    spawn do
+      begin
+        node.propose_add_node("n3", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}")
+        done.send("ok")
+      rescue ex
+        done.send("#{ex.class}: #{ex.message}")
+      end
+    end
+    deadline = Time.instant + 5.seconds
+    while Time.instant < deadline && node.log_last_index <= base
+      sleep 10.milliseconds
+    end
+    assert node.log_last_index > base, "membership change never appended its entry"
+    append_to_leader(node.current_term + 10, 0_i64, 0_i64, [] of LogEntry)
+    outcome = receive_within(done, 3.seconds)
+    refute_nil outcome, "propose_add_node still parked after step-down"
+    assert_includes outcome.not_nil!, "stepped down"
   end
 end

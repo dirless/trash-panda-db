@@ -53,6 +53,16 @@ module TrashPandaDB::Replication
       super("line exceeds #{limit} byte limit")
     end
   end
+  # Bound on how long propose / propose_add_node park awaiting apply
+  # (issue #93). Step-down and log truncation fail waiters promptly, so
+  # this only fires when an entry neither commits nor is displaced --
+  # e.g. a quorum that stays unreachable without an election. 30s spans
+  # roughly seven election-timeout cycles (2-4s) plus snapshot/catch-up
+  # lag, far beyond normal commit latency (heartbeats every 50ms), yet
+  # stays under the 45s client read budgets (hammer / RaftDriver /
+  # forwarding in trashpandadb.cr) so the leader reports the timeout
+  # instead of the client socket dying first with an ambiguous error.
+  private PROPOSE_TIMEOUT_MS = 30000
   private FRAME_PROBE_TIMEOUT_MS =        500
   private FRAME_IDLE_TIMEOUT     = 30.seconds
 
@@ -335,15 +345,7 @@ module TrashPandaDB::Replication
       close_peer_connections
       close_accepted_sockets
       @log.close
-      err = DB::Error.new("node stopped")
-      @pending_mu.synchronize do
-        @pending.each_value { |_, ch| ch.send(err) rescue nil }
-        @pending.clear
-      end
-      @pending_config_mu.synchronize do
-        @pending_config.each_value { |ch| ch.send(err) rescue nil }
-        @pending_config.clear
-      end
+      @mu.synchronize { fail_all_pending_locked("node stopped") }
       # Release read-index waiters: no apply loop will ever signal them.
       # Setting @applied_stopped under @applied_waiters_mu (the same mutex
       # wait_applied holds while checking/registering) means a waiter
@@ -358,26 +360,68 @@ module TrashPandaDB::Replication
     end
 
     # Submit a write command. Blocks until committed (or raises if not leader).
-    def propose(sql : String, args : Array(SQL::Value) = [] of SQL::Value) : SQL::ExecuteResult
+    def propose(sql : String, args : Array(SQL::Value) = [] of SQL::Value, deadline_ms : Int32 = PROPOSE_TIMEOUT_MS) : SQL::ExecuteResult
       inlined = inline_args(sql, args)
       reply_ch = Channel(SQL::ExecuteResult | Exception).new(1)
+      entry_index = 0_i64
       @mu.synchronize do
         raise DB::Error.new("not the leader (leader=#{@leader_id})") unless @role == Role::Leader
         entry = @log.append(@current_term, inlined)
+        entry_index = entry.index
         @pending_mu.synchronize { @pending[entry.index] = {entry.term, reply_ch} }
       end
 
       replicate_to_all
 
-      result = reply_ch.receive
+      result = receive_pending(reply_ch, entry_index, deadline_ms)
       raise result if result.is_a?(Exception)
       result.as(SQL::ExecuteResult)
     end
 
+    # Bounded wait for a pending proposal's reply (issue #93). On timeout
+    # the @pending registration is removed so a later commit/step-down
+    # cannot send on the abandoned channel later; if removal loses the
+    # race to a sender that deleted the entry first, honour that reply
+    # instead of reporting a spurious timeout. The late commit itself
+    # is unaffected -- only this caller stops waiting.
+    private def receive_pending(reply_ch : Channel(SQL::ExecuteResult | Exception), entry_index : Int64, deadline_ms : Int32) : SQL::ExecuteResult | Exception
+      result = select
+               when value = reply_ch.receive
+                 value
+               when timeout(deadline_ms.milliseconds)
+                 nil
+               end
+      return result if result
+      removed = @pending_mu.synchronize { @pending.delete(entry_index) }
+      return DB::Error.new("propose timed out after #{deadline_ms}ms awaiting commit of index #{entry_index}") if removed
+      # A sender deleted and is about to send on the buffered channel.
+      reply_ch.receive
+    end
+
+    private def receive_pending_config(reply_ch : Channel(Exception?), entry_index : Int64, deadline_ms : Int32) : Exception?
+      received = false
+      result : Exception? = nil
+      select
+      when value = reply_ch.receive
+        received = true
+        result = value
+      when timeout(deadline_ms.milliseconds)
+      end
+      return result if received
+      removed = @pending_config_mu.synchronize { @pending_config.delete(entry_index) }
+      if removed
+        @mu.synchronize { @pending_config_change = false }
+        return DB::Error.new("membership change timed out after #{deadline_ms}ms awaiting commit of index #{entry_index}")
+      end
+      # A sender deleted and is about to send on the buffered channel.
+      reply_ch.receive
+    end
+
     # Request that a new node be added to the cluster. Blocks until committed.
     # Raises if not leader, already a member, or a config change is in progress.
-    def propose_add_node(new_node_id : String, new_raft_addr : String, new_client_addr : String) : Nil
+    def propose_add_node(new_node_id : String, new_raft_addr : String, new_client_addr : String, deadline_ms : Int32 = PROPOSE_TIMEOUT_MS) : Nil
       reply_ch = Channel(Exception?).new(1)
+      entry_index = 0_i64
 
       @mu.synchronize do
         raise DB::Error.new("not the leader (leader=#{@leader_id})") unless @role == Role::Leader
@@ -396,12 +440,13 @@ module TrashPandaDB::Replication
         @match_index[new_node_id] = 0_i64
 
         entry = @log.append_add_node(@current_term, new_node_id, new_raft_addr, new_client_addr)
+        entry_index = entry.index
         @pending_config_mu.synchronize { @pending_config[entry.index] = reply_ch }
       end
 
       replicate_to_all
 
-      if ex = reply_ch.receive
+      if ex = receive_pending_config(reply_ch, entry_index, deadline_ms)
         raise ex
       end
     end
@@ -467,12 +512,28 @@ module TrashPandaDB::Replication
       @tcp_server = server
       spawn do
         loop do
+          # A transient accept failure (for example EMFILE under a connect
+          # burst) must not kill the RPC server: the node would keep
+          # ticking on election timers but stop answering votes and
+          # AppendEntries forever, with nothing in the log saying why.
+          # Log it like a connection error, back off briefly so a
+          # persistent failure does not spin, and keep accepting. The
+          # only deliberate exit is stop(), which closes @stop_channel
+          # and then the listening socket; accept? then returns nil (or
+          # raises a closed-socket error racing that close), and both
+          # are checked against @stop_channel before deciding.
           sock = server.accept?
           break unless sock
+          if @stop_channel.closed?
+            sock.close rescue nil
+            break
+          end
           @accepted_mu.synchronize { @accepted_socks.add(sock) }
           spawn handle_connection(sock)
-        rescue
-          break
+        rescue ex
+          break if @stop_channel.closed?
+          log_connection_error(nil, "accept", ex)
+          sleep 50.milliseconds
         end
       end
     end
@@ -698,12 +759,74 @@ module TrashPandaDB::Replication
     end
 
     private def step_down_locked(new_term : Int64)
+      was_leader = @role == Role::Leader
       @current_term = new_term
       @voted_for = nil
       @role = Role::Follower
       @leader_id = nil  # cleared so forwarding doesn't attempt to route to self
       @last_heartbeat = Time.instant
       save_persistent_state
+      # This node will never commit entries from its old term -- a new
+      # leader may overwrite them, and if the same node later re-wins it
+      # does so under a new term, which the apply loop detects as a
+      # mismatch. Fail every outstanding waiter now (issue #93) instead
+      # of leaving clients parked when the index is never rewritten at
+      # the same term; the bounded propose timeout is the backstop.
+      fail_all_pending_locked if was_leader
+    end
+
+    # Fail and drop every outstanding @pending / @pending_config entry
+    # (issue #93). Callers hold @mu (step_down_locked and the
+    # AppendEntries handler) except stop, which drains directly.
+    # Channels are buffered (cap 1) and each entry is deleted exactly
+    # once here, so sends cannot block.
+    private def fail_all_pending_locked(message : String = "not the leader: stepped down before commit")
+      err = DB::Error.new(message)
+      drained = @pending_mu.synchronize do
+        values = @pending.values
+        @pending.clear
+        values
+      end
+      drained.each { |_, ch| ch.send(err) rescue nil }
+      drained_config = @pending_config_mu.synchronize do
+        values = @pending_config.values
+        @pending_config.clear
+        values
+      end
+      drained_config.each { |ch| ch.send(err) rescue nil }
+      # A failed config change must not wedge later membership changes
+      # after this node (re-)wins leadership under a new term.
+      @pending_config_change = false unless drained_config.empty?
+    end
+
+    # Fail and drop @pending / @pending_config entries at indices
+    # >= `from_index` (issue #93): their log entries were truncated away
+    # or superseded before commit, so no apply will ever reach them.
+    # Callers hold @mu and pass the first discarded index.
+    private def fail_pending_from_locked(from_index : Int64, message : String)
+      err = DB::Error.new(message)
+      drained = @pending_mu.synchronize do
+        keys = @pending.keys.select { |idx| idx >= from_index }
+        keys.compact_map { |idx| @pending.delete(idx) }
+      end
+      drained.each { |_, ch| ch.send(err) rescue nil }
+      drained_config = @pending_config_mu.synchronize do
+        keys = @pending_config.keys.select { |idx| idx >= from_index }
+        keys.compact_map { |idx| @pending_config.delete(idx) }
+      end
+      drained_config.each { |ch| ch.send(err) rescue nil }
+      @pending_config_change = false unless drained_config.empty?
+    end
+
+    # First incoming index whose term differs from the entry currently
+    # in our log at that index (i.e. where append_entries truncates),
+    # or nil when the incoming entries agree with / extend our log.
+    # MUST be called under @mu, before append_entries mutates the log.
+    private def first_conflict_index(prev_log_index : Int64, new_entries : Array(LogEntry)) : Int64?
+      new_entries.each do |entry|
+        return entry.index if @log.term_at(entry.index) != entry.term && entry.index <= @log.last_index
+      end
+      nil
     end
 
     # ── Pre-vote ─────────────────────────────────────────────────────────────
@@ -812,11 +935,29 @@ module TrashPandaDB::Replication
         end
 
         @last_heartbeat = Time.instant
+        was_leader = @role == Role::Leader
         @role = Role::Follower
         @leader_id = msg.leader_id
+        # A same-term AppendEntries from another leader also ends this
+        # node's leadership even when step_down_locked was not taken
+        # above (equal term); outstanding proposals can never commit
+        # under this node now (issue #93).
+        fail_all_pending_locked if was_leader
 
+        prev_last_index = @log.last_index
+        conflict_from = first_conflict_index(msg.prev_log_index, msg.entries)
         unless @log.append_entries(msg.prev_log_index, msg.prev_log_term, msg.entries)
           return AppendEntriesReply.new(@current_term, false, @log.last_index)
+        end
+
+        # Entries at or beyond the first conflicting incoming index were
+        # truncated away by append_entries. Any waiter left for them
+        # (possible when this node was a candidate/follower holding a
+        # stale pending registration from an earlier leadership stint)
+        # can never be satisfied by apply at its original term; fail it
+        # now instead of parking until the propose timeout (issue #93).
+        if conflict_from && conflict_from <= prev_last_index
+          fail_pending_from_locked(conflict_from, "log overwritten by new leader at index #{conflict_from}")
         end
 
         # If the log was truncated behind @last_applied we have phantom SQL rows
@@ -1490,8 +1631,12 @@ module TrashPandaDB::Replication
         step_down_locked(msg.term) if msg.term > @current_term
 
         @last_heartbeat = Time.instant
+        was_leader = @role == Role::Leader
         @role = Role::Follower
         @leader_id = msg.leader_id
+        # Same-term InstallSnapshot from another leader ends this node's
+        # leadership just like AppendEntries (issue #93).
+        fail_all_pending_locked if was_leader
 
         tmp = (@snapshot_path || "/tmp/raft_snapshot_transfer.db").not_nil! + ".transfer"
 
@@ -1552,6 +1697,12 @@ module TrashPandaDB::Replication
       @mu.synchronize do
         @xfer_index  = 0_i64
         @xfer_offset = 0_i64
+
+        # Entries at indices the snapshot covers or displaces can never
+        # be applied by this node as the original proposals; fail any
+        # waiter registered for them (issue #93). Committed state up to
+        # last_included_index is already reflected in the snapshot.
+        fail_pending_from_locked(msg.last_included_index + 1, "log overwritten by installed snapshot at index #{msg.last_included_index + 1}")
 
         # install_snapshot rewrites the log file (whose first line carries the
         # new base index) before the metadata file, so a crash inside it cannot
