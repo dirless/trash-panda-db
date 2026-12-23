@@ -145,12 +145,10 @@ module TrashPandaDB::SQL
       return scan_string_lit   if c == '\''
       return scan_number       if c.ascii_number?
 
-      # Negative numeric literals: '-' immediately followed by a digit.
-      # Positive prefix '+' before a digit is treated as a Plus token so
-      # that arithmetic expressions like INSTR(...) + 1 parse correctly.
-      if c == '-' && @pos + 1 < @sql.size && @sql[@pos + 1].ascii_number?
-        return scan_number
-      end
+      # '+'/'-' are always operator tokens; a following number is scanned on
+      # its own and the parser folds unary minus (parse_unary). Folding the
+      # sign into the number token here makes `5-1` lex as `5`, `-1`, which
+      # silently drops the subtraction in contexts without an operator loop.
 
       case c
       when '+' then @pos += 1; Token.new(TokenKind::Plus, "+")
