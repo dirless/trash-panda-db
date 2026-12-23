@@ -8,19 +8,28 @@ on:
 
 jobs:
   test:
-    name: Test (${{ matrix.runner }})
+    name: Test (${{ matrix.runner }}, Crystal ${{ matrix.crystal }})
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-latest
+            crystal: latest
+          - runner: ubuntu-latest
+            crystal: 1.20.0
           - runner: ubuntu-24.04-arm
+            crystal: latest
+          - runner: macos-latest
+            crystal: latest
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Crystal
-        run: curl -fsSL https://crystal-lang.org/install.sh | sudo bash
+        uses: crystal-lang/install-crystal@36a22e9145188eec527c96e5a789ce4b832af587 # v1.9.5
+        with:
+          crystal: ${{ matrix.crystal }}
 
       - name: Install shards
         run: shards install
