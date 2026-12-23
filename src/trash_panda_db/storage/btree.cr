@@ -324,34 +324,52 @@ module TrashPandaDB::Storage
       end
       cells.insert(pos, {new_key, new_val_or_ptr, new_is_overflow, new_actual_size})
 
-      # Split at midpoint so each half fits
+      # Split by cumulative byte size, not cell count: a half holding many
+      # tiny cells plus one near-max cell can exceed a page even though it
+      # holds half the cells. Walk left cells until their bytes (cell content
+      # + 2-byte pointer each, plus the 16-byte header) first exceed half the
+      # total; that balances both halves by bytes. With inline cells capped
+      # at a third of usable space (PageLayout.needs_overflow?), the half
+      # holding the largest cell stays within a page, as does the other.
+      sizes = cells.map { |(k, v, is_ov, _)| is_ov ? PageLayout.leaf_cell_overflow_byte_size(k) : PageLayout.leaf_cell_byte_size(k, v) }
+      total = sizes.sum
       mid = cells.size // 2
+      mid = 1 if mid < 1
+      mid = cells.size - 1 if mid > cells.size - 1
+      acc = 0
+      sizes.each_with_index do |sz, idx|
+        acc += sz + 2
+        if acc * 2 >= total + cells.size * 2 && idx + 1 < cells.size
+          mid = idx + 1
+          break
+        end
+      end
       left_cells  = cells[0...mid]
       right_cells = cells[mid..]
 
-      # Rebuild left page (reuse page_no)
-      new_left = Bytes.new(PAGE_SIZE.to_i)
-      PageLayout.init_leaf(new_left, PageLayout.leaf_prev(page), 0_u32)
-      write_cells_to_leaf(new_left, left_cells)
-      @pager.write_page(page_no, new_left)
+      # Build both halves fully before writing either, so a failure while
+      # laying out a half cannot leave the on-disk left page holding only
+      # half the cells (the original bug dropped cells this way).
+      orig_next = PageLayout.leaf_next(page)
 
-      # Allocate right page
       right_page_no = @pager.allocate_page
+      new_left = Bytes.new(PAGE_SIZE.to_i)
+      PageLayout.init_leaf(new_left, PageLayout.leaf_prev(page), right_page_no)
+      write_cells_to_leaf(new_left, left_cells)
+
       new_right = Bytes.new(PAGE_SIZE.to_i)
-      PageLayout.init_leaf(new_right, page_no, PageLayout.leaf_next(page))
+      PageLayout.init_leaf(new_right, page_no, orig_next)
       write_cells_to_leaf(new_right, right_cells)
+
+      @pager.write_page(page_no, new_left)
       @pager.write_page(right_page_no, new_right)
 
       # Fix prev pointer of the page that was originally next to our page
-      if (orig_next = PageLayout.leaf_next(page)) != 0
-        orig_next_page = read_page(orig_next)
-        PageLayout.leaf_set_prev(orig_next_page, right_page_no)
-        @pager.write_page(orig_next, orig_next_page)
+      if orig_next != 0
+        onp = read_page(orig_next)
+        PageLayout.leaf_set_prev(onp, right_page_no)
+        @pager.write_page(orig_next, onp)
       end
-
-      # Update left page's next pointer
-      PageLayout.leaf_set_next(new_left, right_page_no)
-      @pager.write_page(page_no, new_left)
 
       # The promoted key is the first key of the right page
       promoted_key = right_cells.first[0]
@@ -455,15 +473,17 @@ module TrashPandaDB::Storage
       left_cells  = cells[0...mid]
       right_cells = cells[(mid + 1)..]
 
+      # Build both halves before writing either (see split_leaf).
+      right_page_no = @pager.allocate_page
       new_left = Bytes.new(PAGE_SIZE.to_i)
       PageLayout.init_internal(new_left, promoted_left)
       write_cells_to_internal(new_left, left_cells)
-      @pager.write_page(page_no, new_left)
 
-      right_page_no = @pager.allocate_page
       new_right = Bytes.new(PAGE_SIZE.to_i)
       PageLayout.init_internal(new_right, rightmost)
       write_cells_to_internal(new_right, right_cells)
+
+      @pager.write_page(page_no, new_left)
       @pager.write_page(right_page_no, new_right)
 
       {promoted_key, right_page_no}

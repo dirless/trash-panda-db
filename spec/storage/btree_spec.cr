@@ -198,6 +198,21 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_equal (0...n).map(&.to_i64), found
   end
 
+  def test_leaf_split_with_near_page_max_value_loses_no_cells
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    100.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[1_u8]) }
+    big = Bytes.new(4000, 0xAB_u8)
+    tree.insert(codec.encode_key(9999_i64), big)
+    assert_equal big, tree.search(codec.encode_key(9999_i64)).not_nil!
+    100.times { |i| refute_nil tree.search(codec.encode_key(i.to_i64)) }
+    count = 0
+    tree.scan { |_, _| count += 1 }
+    assert_equal 101, count
+  end
+
   def test_mixes_inline_and_overflow_values_on_the_same_leaf
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
