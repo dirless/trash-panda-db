@@ -135,7 +135,7 @@ module TrashPandaDB::Storage
 
     # Apply all committed frames to the main DB file and truncate the WAL.
     # After checkpoint committed is cleared.
-    def checkpoint(db_file : File, page_count : UInt32) : Nil
+    def checkpoint(db_file : File) : Nil
       @committed.each do |page_no, data|
         offset = DB_HEADER_SIZE.to_i64 + (page_no - 1).to_i64 * PAGE_SIZE.to_i64
         db_file.seek(offset)

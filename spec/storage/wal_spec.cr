@@ -322,7 +322,7 @@ class TrashPandaDBStorageWalFileBackedWalTest < TPDBTest
       data = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0x77_u8)
       wal.write_page(1_u32, data)
       wal.commit
-      wal.checkpoint(db_file, 1_u32)
+      wal.checkpoint(db_file)
 
       assert wal.committed.empty?
       db_file.close
