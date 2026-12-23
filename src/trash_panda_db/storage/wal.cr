@@ -139,15 +139,47 @@ module TrashPandaDB::Storage
 
     private def open_existing(path : String) : Nil
       f = File.open(path, "r+b")
+
+      begin
+        size = f.size
+        if size < WAL_HEADER_SIZE
+          # A truncated header holds no frame a commit could have made
+          # durable (create_new fsyncs the header before any frame is
+          # written), so nothing recoverable is lost by starting over.
+          validate_partial_magic(f, path, size)
+        else
+          magic = Bytes.new(8)
+          f.read_fully?(magic)
+          unless String.new(magic) == WAL_MAGIC
+            raise DB::Error.new("invalid WAL file at #{path}: bad magic")
+          end
+          replay(f)
+        end
+      rescue ex
+        f.close rescue nil
+        raise ex
+      end
+
       @file = f
+    end
 
-      return if f.size < WAL_HEADER_SIZE
-
-      magic = Bytes.new(8)
-      f.read_fully?(magic)
-      return unless String.new(magic) == WAL_MAGIC
-
-      replay(f)
+    private def validate_partial_magic(f : File, path : String, size : Int64) : Nil
+      if size > 0
+        n = [size, 8_i64].min.to_i
+        magic = Bytes.new(n)
+        f.read_fully?(magic)
+        unless String.new(magic) == WAL_MAGIC[0, n]
+          raise DB::Error.new("invalid WAL file at #{path}: bad magic")
+        end
+      end
+      # Reset to a validated empty WAL: truncating and rewriting the header
+      # (then fsyncing, per the durability rule) ensures write_frame appends
+      # after a real header at WAL_HEADER_SIZE, never after garbage that
+      # replay would skip.  Without this, silent data loss follows.
+      f.truncate(WAL_HEADER_SIZE.to_i64)
+      write_wal_header(f)
+      f.flush
+      f.fsync
     end
 
     # Replay committed frames from an existing WAL into @committed.
