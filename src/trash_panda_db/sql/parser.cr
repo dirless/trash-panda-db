@@ -1122,10 +1122,11 @@ module TrashPandaDB::SQL
         if operand.is_a?(AST::Lit)
           val = operand.val
           neg = case val
-                when Int64   then (-val).as(Value)
+                when Int64   then val == Int64::MIN ? nil.as(Value) : (-val).as(Value)
                 when Float64 then (-val).as(Value)
                 else              return AST::BinOp.new(AST::BinOp::Op::Sub, AST::Lit.new(0_i64.as(Value)), operand)
                 end
+          return AST::BinOp.new(AST::BinOp::Op::Sub, AST::Lit.new(0_i64.as(Value)), operand) if val.is_a?(Int64) && val == Int64::MIN
           AST::Lit.new(neg)
         else
           AST::BinOp.new(AST::BinOp::Op::Sub, AST::Lit.new(0_i64.as(Value)), operand)
@@ -1322,7 +1323,14 @@ module TrashPandaDB::SQL
       when TokenKind::KwCase
         parse_case_expr
       when TokenKind::IntLit
-        tok = advance; AST::Lit.new(tok.value.to_i64.as(Value))
+        tok = advance
+        if tok.value == "9223372036854775808"
+          AST::Lit.new(9223372036854775808.0.as(Value))
+        elsif v = tok.value.to_i64?
+          AST::Lit.new(v.as(Value))
+        else
+          AST::Lit.new(tok.value.to_f64.as(Value))
+        end
       when TokenKind::FloatLit
         tok = advance; AST::Lit.new(tok.value.to_f64.as(Value))
       when TokenKind::HexBlob
@@ -1473,7 +1481,14 @@ module TrashPandaDB::SQL
         advance if peek.kind == TokenKind::Ident && peek.value.upcase == "ROW"
         return AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
       end
-      n = peek.kind == TokenKind::IntLit ? advance.value.to_i32 : 0
+      sign = 1
+      if peek.kind == TokenKind::Minus
+        advance
+        sign = -1
+      elsif peek.kind == TokenKind::Plus
+        advance
+      end
+      n = peek.kind == TokenKind::IntLit ? sign * advance.value.to_i32 : 0
       if peek.kind == TokenKind::Ident && peek.value.upcase == "FOLLOWING"
         advance
         return AST::WindowFrameBound.new(AST::WindowBoundType::Following, n)
