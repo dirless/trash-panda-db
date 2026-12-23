@@ -369,48 +369,7 @@ module TrashPandaDB::SQL
         else
           from_tbl = consume_ident
           from_alias = parse_table_alias
-
-          # Parse JOIN clauses
-          loop do
-            join_type = case peek.kind
-            when TokenKind::KwJoin
-              advance
-              AST::JoinClause::Type::Inner
-            when TokenKind::KwInner
-              advance
-              consume_kw(TokenKind::KwJoin)
-              AST::JoinClause::Type::Inner
-            when TokenKind::KwLeft
-              advance
-              advance if peek.kind == TokenKind::KwOuter
-              consume_kw(TokenKind::KwJoin)
-              AST::JoinClause::Type::Left
-            when TokenKind::KwRight
-              advance
-              advance if peek.kind == TokenKind::KwOuter
-              consume_kw(TokenKind::KwJoin)
-              AST::JoinClause::Type::Right
-            when TokenKind::KwFull
-              advance
-              advance if peek.kind == TokenKind::KwOuter
-              consume_kw(TokenKind::KwJoin)
-              AST::JoinClause::Type::Full
-            when TokenKind::KwCross
-              advance
-              consume_kw(TokenKind::KwJoin)
-              AST::JoinClause::Type::Cross
-            else
-              break
-            end
-            j_tbl = consume_ident
-            j_alias = parse_table_alias
-            on_expr = nil
-            if peek.kind == TokenKind::KwOn
-              advance
-              on_expr = parse_expr
-            end
-            joins << AST::JoinClause.new(join_type, j_tbl, j_alias, on_expr)
-          end
+          joins = parse_join_clauses
         end
       end
 
@@ -753,6 +712,51 @@ module TrashPandaDB::SQL
       left
     end
 
+    private def parse_join_clauses : Array(AST::JoinClause)
+      joins = Array(AST::JoinClause).new
+      loop do
+        join_type = case peek.kind
+        when TokenKind::KwJoin
+          advance
+          AST::JoinClause::Type::Inner
+        when TokenKind::KwInner
+          advance
+          consume_kw(TokenKind::KwJoin)
+          AST::JoinClause::Type::Inner
+        when TokenKind::KwLeft
+          advance
+          advance if peek.kind == TokenKind::KwOuter
+          consume_kw(TokenKind::KwJoin)
+          AST::JoinClause::Type::Left
+        when TokenKind::KwRight
+          advance
+          advance if peek.kind == TokenKind::KwOuter
+          consume_kw(TokenKind::KwJoin)
+          AST::JoinClause::Type::Right
+        when TokenKind::KwFull
+          advance
+          advance if peek.kind == TokenKind::KwOuter
+          consume_kw(TokenKind::KwJoin)
+          AST::JoinClause::Type::Full
+        when TokenKind::KwCross
+          advance
+          consume_kw(TokenKind::KwJoin)
+          AST::JoinClause::Type::Cross
+        else
+          break
+        end
+        j_tbl = consume_ident
+        j_alias = parse_table_alias
+        on_expr = nil
+        if peek.kind == TokenKind::KwOn
+          advance
+          on_expr = parse_expr
+        end
+        joins << AST::JoinClause.new(join_type, j_tbl, j_alias, on_expr)
+      end
+      joins
+    end
+
     # ── UPDATE ────────────────────────────────────────────────────────────────
 
     private def parse_update : AST::Update
@@ -779,25 +783,7 @@ module TrashPandaDB::SQL
         j_tbl = consume_ident
         j_alias = parse_table_alias
         from_joins << AST::JoinClause.new(AST::JoinClause::Type::Inner, j_tbl, j_alias, nil)
-        loop do
-          join_type = case peek.kind
-          when TokenKind::KwJoin   then advance; AST::JoinClause::Type::Inner
-          when TokenKind::KwInner  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Inner
-          when TokenKind::KwLeft   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Left
-          when TokenKind::KwRight  then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Right
-          when TokenKind::KwFull   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Full
-          when TokenKind::KwCross  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Cross
-          else; break
-          end
-          jt2 = consume_ident
-          ja2 = parse_table_alias
-          on2 = nil
-          if peek.kind == TokenKind::KwOn
-            advance
-            on2 = parse_expr
-          end
-          from_joins << AST::JoinClause.new(join_type, jt2, ja2, on2)
-        end
+        from_joins.concat(parse_join_clauses)
       end
 
       where_expr = nil
@@ -823,25 +809,7 @@ module TrashPandaDB::SQL
         j_tbl = consume_ident
         j_alias = parse_table_alias
         using_joins << AST::JoinClause.new(AST::JoinClause::Type::Inner, j_tbl, j_alias, nil)
-        loop do
-          join_type = case peek.kind
-          when TokenKind::KwJoin   then advance; AST::JoinClause::Type::Inner
-          when TokenKind::KwInner  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Inner
-          when TokenKind::KwLeft   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Left
-          when TokenKind::KwRight  then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Right
-          when TokenKind::KwFull   then advance; advance if peek.kind == TokenKind::KwOuter; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Full
-          when TokenKind::KwCross  then advance; consume_kw(TokenKind::KwJoin); AST::JoinClause::Type::Cross
-          else; break
-          end
-          jt2 = consume_ident
-          ja2 = parse_table_alias
-          on2 = nil
-          if peek.kind == TokenKind::KwOn
-            advance
-            on2 = parse_expr
-          end
-          using_joins << AST::JoinClause.new(join_type, jt2, ja2, on2)
-        end
+        using_joins.concat(parse_join_clauses)
       end
 
       where_expr = nil
@@ -1286,20 +1254,7 @@ module TrashPandaDB::SQL
         name = peek.value
         advance  # consume the keyword token
         advance  # consume '('
-        args = Array(AST::Expr).new
-        if peek.kind == TokenKind::Star
-          advance; args << AST::Star.new
-        elsif peek.kind != TokenKind::RParen
-          args << parse_expr
-          while peek.kind == TokenKind::Comma
-            advance; args << parse_expr
-          end
-        end
-        cast_type = name.compare("CAST", case_insensitive: true) == 0 ? consume_cast_as : nil
-        consume(TokenKind::RParen)
-        fn_node = maybe_window_expr(name.upcase, args)
-        fn_node = AST::FnCall.new("CAST", args, cast_type) if cast_type && fn_node.is_a?(AST::FnCall)
-        return fn_node
+        return parse_fn_call_args(name)
       end
       case peek.kind
       when TokenKind::Question
@@ -1348,25 +1303,7 @@ module TrashPandaDB::SQL
         advance
         if !quoted && peek.kind == TokenKind::LParen
           advance
-          args = Array(AST::Expr).new
-          if peek.kind == TokenKind::Star
-            advance; args << AST::Star.new
-          elsif peek.kind == TokenKind::KwSelect
-            sub = parse_select
-            consume(TokenKind::RParen)
-            return AST::FnCall.new(name.upcase, [AST::Subquery.new(sub).as(AST::Expr)])
-          elsif peek.kind != TokenKind::RParen
-            args << parse_expr
-            while peek.kind == TokenKind::Comma
-              advance; args << parse_expr
-            end
-          end
-          # CAST(expr AS type) — capture the target type for type conversion
-          cast_type = name.compare("CAST", case_insensitive: true) == 0 ? consume_cast_as : nil
-          consume(TokenKind::RParen)
-          fn_node = maybe_window_expr(name.upcase, args)
-          fn_node = AST::FnCall.new("CAST", args, cast_type) if cast_type && fn_node.is_a?(AST::FnCall)
-          fn_node
+          parse_fn_call_args(name, allow_subquery: true)
         elsif peek.kind == TokenKind::Dot
           advance
           col = consume_ident
@@ -1400,6 +1337,27 @@ module TrashPandaDB::SQL
       end
       consume_kw(TokenKind::KwEnd)
       AST::CaseExpr.new(operand, whens, else_expr)
+    end
+
+    private def parse_fn_call_args(name : String, allow_subquery : Bool = false) : AST::Expr
+      args = Array(AST::Expr).new
+      if peek.kind == TokenKind::Star
+        advance; args << AST::Star.new
+      elsif allow_subquery && peek.kind == TokenKind::KwSelect
+        sub = parse_select
+        consume(TokenKind::RParen)
+        return AST::FnCall.new(name.upcase, [AST::Subquery.new(sub).as(AST::Expr)])
+      elsif peek.kind != TokenKind::RParen
+        args << parse_expr
+        while peek.kind == TokenKind::Comma
+          advance; args << parse_expr
+        end
+      end
+      cast_type = name.compare("CAST", case_insensitive: true) == 0 ? consume_cast_as : nil
+      consume(TokenKind::RParen)
+      fn_node = maybe_window_expr(name.upcase, args)
+      fn_node = AST::FnCall.new("CAST", args, cast_type) if cast_type && fn_node.is_a?(AST::FnCall)
+      fn_node
     end
 
     private def maybe_window_expr(fn : String, args : Array(AST::Expr)) : AST::Expr
