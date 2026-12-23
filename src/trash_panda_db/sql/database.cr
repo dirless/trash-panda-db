@@ -1462,10 +1462,16 @@ module TrashPandaDB::SQL
         row = Array(Value).new(schema.cols.size, nil.as(Value))
 
         if stmt.col_names.empty?
+          if val_exprs.size != schema.cols.size
+            raise DB::Error.new("#{val_exprs.size} values for #{schema.cols.size} columns")
+          end
           val_exprs.each_with_index do |val_expr, i|
-            row[i] = eval_expr(val_expr, row, schema, binder) if i < schema.cols.size
+            row[i] = eval_expr(val_expr, row, schema, binder)
           end
         else
+          if val_exprs.size != stmt.col_names.size
+            raise DB::Error.new("#{val_exprs.size} values for #{stmt.col_names.size} columns")
+          end
           stmt.col_names.each_with_index do |col_name, i|
             col_idx = schema.col_index(col_name)
             row[col_idx] = eval_expr(val_exprs[i], row, schema, binder)
