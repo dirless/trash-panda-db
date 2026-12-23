@@ -506,13 +506,6 @@ module TrashPandaDB::SQL
     private def parse_select_cols : Array(AST::SelCol)
       cols = Array(AST::SelCol).new
 
-      # handle bare * first
-      if peek.kind == TokenKind::Star
-        advance
-        cols << AST::SelCol.new(AST::Star.new, nil)
-        return cols
-      end
-
       cols << parse_one_sel_col
       while peek.kind == TokenKind::Comma
         advance

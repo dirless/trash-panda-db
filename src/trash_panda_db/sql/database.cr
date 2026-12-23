@@ -1642,6 +1642,7 @@ module TrashPandaDB::SQL
     end
 
     private def exec_select(stmt : AST::Select, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
+      validate_aggregate_placement(stmt)
       from_tbl = stmt.from_tbl
 
       # ── Sub-select in FROM ──────────────────────────────────────────────────
@@ -1658,10 +1659,8 @@ module TrashPandaDB::SQL
           sub_rows = sub_rows.select { |row| truthy?(eval_expr(where, row, sub_schema, binder)) }
         end
         return exec_group_by(stmt, sub_rows, sub_schema, binder) if stmt.group_by.present?
-        if aggregate_select?(stmt)
-          sc = stmt.sel_cols[0]
-          agg = eval_with_group(sc.expr, sub_rows, sub_schema, binder)
-          return QueryResult.new([sel_col_name(sc)], [[agg]])
+        if aggregate_query?(stmt)
+          return exec_implicit_aggregate(stmt, sub_rows, sub_schema, binder)
         end
         col_names, result_rows = project_cols(stmt.sel_cols, sub_rows, sub_schema, binder)
         if stmt.distinct
@@ -1776,10 +1775,8 @@ module TrashPandaDB::SQL
           return exec_group_by(stmt, joined_rows, joined_schema, binder) if stmt.group_by.present?
 
           # Aggregates on joined rows
-          if aggregate_select?(stmt)
-            sc = stmt.sel_cols[0]
-            agg = eval_with_group(sc.expr, joined_rows, joined_schema, binder)
-            return QueryResult.new([sel_col_name(sc)], [[agg]])
+          if aggregate_query?(stmt)
+            return exec_implicit_aggregate(stmt, joined_rows, joined_schema, binder)
           end
 
           col_names, result_rows = project_cols(stmt.sel_cols, joined_rows, joined_schema, binder)
@@ -1798,21 +1795,14 @@ module TrashPandaDB::SQL
         end
         # ── end JOIN path ──────────────────────────────────────────────────────
 
-        if aggregate_select?(stmt)
-          sc = stmt.sel_cols[0]
-          col_name = sel_col_name(sc)
-          agg_val = if sc.expr.is_a?(AST::FnCall) && {"COUNT", "MAX", "MIN", "SUM", "AVG"}.includes?(sc.expr.as(AST::FnCall).fn)
-            compute_aggregate_scan(bt, sc.expr.as(AST::FnCall), schema, binder, stmt.where_expr)
-          else
-            all_rows = [] of Row
-            bt.scan do |_, v|
-              r = codec.decode(v)
-              next if (w = stmt.where_expr) && !truthy?(eval_expr(w, r, schema, binder))
-              all_rows << r
-            end
-            eval_with_group(sc.expr, all_rows, schema, binder)
+        if aggregate_query?(stmt)
+          all_rows = [] of Row
+          bt.scan do |_, v|
+            r = codec.decode(v)
+            next if (w = stmt.where_expr) && !truthy?(eval_expr(w, r, schema, binder))
+            all_rows << r
           end
-          return QueryResult.new([col_name], [[agg_val]])
+          return exec_implicit_aggregate(stmt, all_rows, schema, binder)
         end
 
         rows = [] of Row
@@ -2447,63 +2437,6 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def compute_aggregate_scan(bt : Storage::BTree, fn : AST::FnCall, schema : TableSchema, binder : ParamBinder, where_expr : AST::Expr?) : Value
-      codec = Storage::RowCodec
-      case fn.fn
-      when "COUNT"
-        if (arg = fn.args[0]?) && !arg.is_a?(AST::Star)
-          count_scan(bt, codec, schema, binder, where_expr, arg)
-        else
-          count_star_scan(bt, codec, schema, binder, where_expr)
-        end
-      when "MAX", "MIN"
-        return nil unless arg = fn.args[0]?
-        best : Value = nil
-        bt.scan do |_k, v|
-          row = codec.decode(v)
-          next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
-          val = eval_expr(arg, row, schema, binder)
-          next if val.nil?
-          if best.nil? || (fn.fn == "MAX" ? compare_values(best, val) < 0 : compare_values(best, val) > 0)
-            best = val
-          end
-        end
-        best
-      when "SUM"
-        return nil unless arg = fn.args[0]?
-        acc = SumAccumulator.new
-        bt.scan do |_k, v|
-          row = codec.decode(v)
-          next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
-          acc.add(eval_expr(arg, row, schema, binder))
-        end
-        acc.result
-      else
-        nil
-      end
-    end
-
-    private def count_scan(bt : Storage::BTree, codec : Storage::RowCodec.class, schema : TableSchema, binder : ParamBinder, where_expr : AST::Expr?, arg : AST::Expr) : Value
-      count = 0_i64
-      bt.scan do |_k, v|
-        row = codec.decode(v)
-        next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
-        val = eval_expr(arg, row, schema, binder)
-        count += 1 unless val.nil?
-      end
-      count.as(Value)
-    end
-
-    private def count_star_scan(bt : Storage::BTree, codec : Storage::RowCodec.class, schema : TableSchema, binder : ParamBinder, where_expr : AST::Expr?) : Value
-      count = 0_i64
-      bt.scan do |_k, v|
-        row = codec.decode(v)
-        next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
-        count += 1
-      end
-      count.as(Value)
-    end
-
     private def compute_aggregate(fn : AST::FnCall, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Value
       case fn.fn
       when "COUNT"
@@ -2553,10 +2486,81 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def aggregate_select?(stmt : AST::Select) : Bool
+    private def aggregate_query?(stmt : AST::Select) : Bool
       return false if stmt.group_by.present?
-      return false unless stmt.sel_cols.size == 1
-      contains_aggregate?(stmt.sel_cols[0].expr)
+      return true if stmt.having_expr
+      stmt.sel_cols.any? { |sc| contains_aggregate?(sc.expr) } ||
+        stmt.order_by.any? { |o| contains_aggregate?(o.expr) }
+    end
+
+    private def validate_aggregate_placement(stmt : AST::Select) : Nil
+      if (w = stmt.where_expr) && contains_aggregate?(w)
+        raise DB::Error.new("aggregate functions are not allowed in WHERE")
+      end
+      stmt.group_by.each do |g|
+        if contains_aggregate?(g)
+          raise DB::Error.new("aggregate functions are not allowed in GROUP BY")
+        end
+      end
+      nil
+    end
+
+    private def exec_implicit_aggregate(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : QueryResult
+      if having = stmt.having_expr
+        unless truthy?(eval_with_group(having, rows, schema, binder))
+          names = implicit_agg_col_names(stmt, schema)
+          return QueryResult.new(names, [] of Row)
+        end
+      end
+      result_row = stmt.sel_cols.flat_map { |sc| eval_group_sel_col(sc, rows, schema, binder) }
+      col_names = implicit_agg_col_names(stmt, schema)
+      QueryResult.new(col_names, [result_row])
+    end
+
+    private def implicit_agg_col_names(stmt : AST::Select, schema : TableSchema) : Array(String)
+      flat = stmt.sel_cols.flat_map { |sc|
+        case sc.expr
+        when AST::Star
+          schema.cols.map { |c|
+            a = sc.alias_name
+            a ? a : begin
+              dot = c.name.index('.')
+              dot ? c.name[(dot + 1)..] : c.name
+            end
+          }
+        when AST::QualifiedStar
+          qs = sc.expr.as(AST::QualifiedStar)
+          prefix = "#{qs.tbl}."
+          cols = schema.cols.select { |c| c.name.starts_with?(prefix) }
+          cols = schema.cols if cols.empty?
+          cols.map { |c|
+            dot = c.name.index('.')
+            dot ? c.name[(dot + 1)..] : c.name
+          }
+        else
+          [sel_col_name(sc)]
+        end
+      }
+      flat
+    end
+
+    private def eval_group_sel_col(sc : AST::SelCol, group_rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Array(Value)
+      case sc.expr
+      when AST::Star
+        row = group_rows.first? || [] of Value
+        schema.cols.map { |c| row_val_or_default(row, schema.cols.index(c).not_nil!, schema) }
+      when AST::QualifiedStar
+        qs = sc.expr.as(AST::QualifiedStar)
+        row = group_rows.first? || [] of Value
+        prefix = "#{qs.tbl}."
+        cols = schema.cols.select { |c| c.name.starts_with?(prefix) }
+        cols = schema.cols if cols.empty?
+        cols.map { |c|
+          row_val_or_default(row, schema.cols.index(c).not_nil!, schema)
+        }
+      else
+        [eval_with_group(sc.expr, group_rows, schema, binder)]
+      end
     end
 
     private def contains_aggregate?(expr : AST::Expr) : Bool
@@ -2577,6 +2581,10 @@ module TrashPandaDB::SQL
       when AST::LikeExpr
         contains_aggregate?(expr.expr) || contains_aggregate?(expr.pattern) ||
           (!expr.escape.nil? && contains_aggregate?(expr.escape.not_nil!))
+      when AST::InExpr
+        contains_aggregate?(expr.expr) || expr.values.any? { |v| contains_aggregate?(v) }
+      when AST::WindowExpr
+        expr.fn_args.any? { |a| contains_aggregate?(a) }
       else
         false
       end
@@ -2684,6 +2692,12 @@ module TrashPandaDB::SQL
           a = eval_with_group(expr.args[0], group_rows, schema, binder)
           b = eval_with_group(expr.args[1], group_rows, schema, binder)
           compare_values(a, b) == 0 ? nil.as(Value) : a
+        elsif expr.args.any? { |a| contains_aggregate?(a) }
+          lit_args = Array(AST::Expr).new
+          expr.args.each do |a|
+            lit_args << AST::Lit.new(eval_with_group(a, group_rows, schema, binder))
+          end
+          eval_expr(AST::FnCall.new(expr.fn, lit_args, expr.cast_type), [] of Value, schema, binder)
         else
           eval_expr(expr, group_rows[0], schema, binder)
         end
