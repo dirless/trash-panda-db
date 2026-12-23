@@ -1,6 +1,22 @@
 require "./spec_helper"
 
+private def with_fresh_db(&block : DB::Database ->)
+  delete_db_files(DB_FILENAME)
+  DB.open "trashpanda:#{DB_FILENAME}", &block
+end
+
+private def with_db_no_delete(&block : DB::Database ->)
+  DB.open "trashpanda:#{DB_FILENAME}", &block
+end
+
+private def cleanup_persisted_db
+  delete_db_files(DB_FILENAME)
+end
+
 class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
+  def teardown
+    cleanup_persisted_db
+  end
   def test_returns_integer_default_value_for_pre_migration_rows_via_specific_column_select
     with_mem_db do |db|
       db.exec "CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
@@ -125,6 +141,115 @@ class AlterTableAddColumnNotNullDefaultPreMigrationRowSemanticsTest < TPDBTest
       # This must NOT raise ColumnTypeMismatchError
       count = db.query_one("SELECT probe_failure_count FROM nodes WHERE id = 1", as: Int32)
       assert_equal 0, count
+    end
+  end
+
+  def test_additive_default_expression_applies_and_persists_across_reopen
+    with_fresh_db do |db|
+      db.exec "CREATE TABLE d (id INTEGER PRIMARY KEY, x INTEGER DEFAULT 1+2)"
+      db.exec "INSERT INTO d (id) VALUES (1)"
+      assert_equal 3_i64, db.query_one("SELECT x FROM d WHERE id = 1", as: Int64)
+    end
+    with_db_no_delete do |db|
+      db.exec "INSERT INTO d (id) VALUES (2)"
+      assert_equal 3_i64, db.query_one("SELECT x FROM d WHERE id = 2", as: Int64)
+    end
+  end
+
+  def test_precedence_preserved_through_persistence
+    with_fresh_db do |db|
+      db.exec "CREATE TABLE d (id INTEGER PRIMARY KEY, x INTEGER DEFAULT 1+2*3, y INTEGER DEFAULT (1+2)*3)"
+    end
+    with_db_no_delete do |db|
+      db.exec "INSERT INTO d (id) VALUES (1)"
+      row = db.query_one("SELECT x, y FROM d WHERE id = 1", as: {Int64, Int64})
+      assert_equal 7_i64, row[0]
+      assert_equal 9_i64, row[1]
+    end
+  end
+
+  def test_other_binary_operators_persist
+    with_fresh_db do |db|
+      db.exec <<-SQL
+        CREATE TABLE d (
+          id INTEGER PRIMARY KEY,
+          a INTEGER DEFAULT 10-4,
+          b INTEGER DEFAULT 10/3,
+          c INTEGER DEFAULT 10%3,
+          d INTEGER DEFAULT 1<<3,
+          e INTEGER DEFAULT 8>>1,
+          f INTEGER DEFAULT 5&3,
+          g INTEGER DEFAULT 5|2,
+          h TEXT DEFAULT 'a'||'b',
+          i INTEGER DEFAULT -3+1,
+          j INTEGER DEFAULT ~0
+        )
+      SQL
+    end
+    with_db_no_delete do |db|
+      db.exec "INSERT INTO d (id) VALUES (1)"
+      row = db.query_one("SELECT a, b, c, d, e, f, g, h, i, j FROM d WHERE id = 1", as: {Int64, Int64, Int64, Int64, Int64, Int64, Int64, String, Int64, Int64})
+      assert_equal 6_i64, row[0]
+      assert_equal 3_i64, row[1]
+      assert_equal 1_i64, row[2]
+      assert_equal 8_i64, row[3]
+      assert_equal 4_i64, row[4]
+      assert_equal 1_i64, row[5]
+      assert_equal 7_i64, row[6]
+      assert_equal "ab", row[7]
+      assert_equal(-2_i64, row[8])
+      assert_equal(-1_i64, row[9])
+    end
+  end
+
+  def test_case_cast_like_in_isnull_defaults_persist
+    with_fresh_db do |db|
+      db.exec <<-SQL
+        CREATE TABLE d (
+          id INTEGER PRIMARY KEY,
+          a INTEGER DEFAULT CASE WHEN 1=1 THEN 10 ELSE 20 END,
+          b TEXT DEFAULT CAST(42 AS TEXT),
+          c INTEGER DEFAULT 'x' LIKE 'x',
+          e INTEGER DEFAULT 2 IN (1, 2, 3),
+          f INTEGER DEFAULT NULL IS NULL,
+          g INTEGER DEFAULT NULL IS NOT NULL
+        )
+      SQL
+    end
+    with_db_no_delete do |db|
+      db.exec "INSERT INTO d (id) VALUES (1)"
+      assert_equal 10_i64, db.scalar("SELECT a FROM d WHERE id = 1").as(Int64)
+      assert_equal "42", db.scalar("SELECT b FROM d WHERE id = 1").as(String)
+      assert db.scalar("SELECT c FROM d WHERE id = 1").as(Bool)
+      assert db.scalar("SELECT e FROM d WHERE id = 1").as(Bool)
+      assert db.scalar("SELECT f FROM d WHERE id = 1").as(Bool)
+      refute db.scalar("SELECT g FROM d WHERE id = 1").as(Bool)
+    end
+  end
+
+  def test_alter_add_column_with_expression_default_persists
+    with_fresh_db do |db|
+      db.exec "CREATE TABLE d (id INTEGER PRIMARY KEY)"
+      db.exec "INSERT INTO d (id) VALUES (1)"
+      db.exec "ALTER TABLE d ADD COLUMN x INTEGER NOT NULL DEFAULT 2*3+1"
+      assert_equal 7_i64, db.query_one("SELECT x FROM d WHERE id = 1", as: Int64)
+    end
+    with_db_no_delete do |db|
+      db.exec "INSERT INTO d (id) VALUES (2)"
+      assert_equal 7_i64, db.query_one("SELECT x FROM d WHERE id = 2", as: Int64)
+    end
+  end
+
+  def test_check_expression_with_arithmetic_persists_and_enforces_after_reopen
+    with_fresh_db do |db|
+      db.exec "CREATE TABLE d (id INTEGER PRIMARY KEY, x INTEGER CHECK (x > 1+2))"
+    end
+    with_db_no_delete do |db|
+      assert_raises DB::Error do
+        db.exec "INSERT INTO d VALUES (1, 2)"
+      end
+      db.exec "INSERT INTO d VALUES (1, 4)"
+      assert_equal 4_i64, db.query_one("SELECT x FROM d WHERE id = 1", as: Int64)
     end
   end
 
