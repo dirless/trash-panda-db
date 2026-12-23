@@ -13,12 +13,18 @@ module TrashPandaDB::Storage
   #   8..11  version (UInt32 LE)
   #   12..15 page_count (UInt32 LE)
   #   16..19 free_list_head (UInt32 LE, Phase 2)
-  #   20..63 reserved (zero-filled)
+  #   20..27 user_version (Int64 LE, PRAGMA user_version)
+  #   28..31 application_id (Int32 LE, PRAGMA application_id)
+  #   32..35 schema_version (Int32 LE, PRAGMA schema_version)
+  #   36..63 reserved (zero-filled)
   DB_HEADER_SIZE  = 64_u32
   DB_MAGIC_OFFSET = 0
   DB_VER_OFFSET   = 8
   DB_PGCOUNT_OFFSET = 12
   DB_FREELIST_OFFSET = 16
+  DB_USER_VERSION_OFFSET = 20
+  DB_APPLICATION_ID_OFFSET = 28
+  DB_SCHEMA_VERSION_OFFSET = 32
 
   # Free-list head, mirrored in catalog page 1 (see catalog.cr header layout):
   # bytes 9..12 hold the head page number and byte 13 flags that encoding, so

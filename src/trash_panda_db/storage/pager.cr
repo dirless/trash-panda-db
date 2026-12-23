@@ -25,6 +25,27 @@ module TrashPandaDB::Storage
     # PRAGMA user_version, persisted in reserved DB-header bytes 20..27.
     getter user_version : Int64
     def user_version=(v : Int64); @user_version = v; end
+    getter application_id : Int32
+    def application_id=(v : Int32); @application_id = v; end
+    getter schema_version : Int32
+    def schema_version=(v : Int32); @schema_version = v; end
+
+    # Number of pages on the free list; walks the chain written by free_page
+    # (next pointer at bytes 1..4 of each free page). Stops at page_count so
+    # a corrupt/cyclic chain cannot loop forever.
+    def freelist_count : Int64
+      count = 0_i64
+      seen = Set(UInt32).new
+      page_no = @free_list_head
+      while page_no != 0 && page_no <= @page_count
+        return -1_i64 if seen.includes?(page_no)
+        seen << page_no
+        page = read_page(page_no)
+        page_no = IO::ByteFormat::LittleEndian.decode(UInt32, page[1, 4])
+        count += 1
+      end
+      count
+    end
 
     def initialize(path : String?)
       @path           = path
@@ -37,6 +58,8 @@ module TrashPandaDB::Storage
       @committed_free_list_head = 0_u32
       @savepoint_states = Array(Tuple(String, UInt32, UInt32)).new
       @user_version   = 0_i64
+      @application_id = 0_i32
+      @schema_version = 0_i32
       @cache          = Hash(UInt32, Bytes).new
       @closed         = false
 
@@ -321,7 +344,9 @@ module TrashPandaDB::Storage
       @page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @page_count = 1_u32 if @page_count < 1  # page 1 is reserved for the catalog
       @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_FREELIST_OFFSET, 4])
-      @user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[20, 8])
+      @user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[DB_USER_VERSION_OFFSET, 8])
+      @application_id = IO::ByteFormat::LittleEndian.decode(Int32, buf[DB_APPLICATION_ID_OFFSET, 4])
+      @schema_version = IO::ByteFormat::LittleEndian.decode(Int32, buf[DB_SCHEMA_VERSION_OFFSET, 4])
 
       # Replay WAL on top of header page count.
       # WAL-committed pages may include pages beyond the header's page_count if we
@@ -370,7 +395,9 @@ module TrashPandaDB::Storage
       IO::ByteFormat::LittleEndian.encode(DB_VERSION,       buf[DB_VER_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@page_count,     buf[DB_PGCOUNT_OFFSET, 4])
       IO::ByteFormat::LittleEndian.encode(@free_list_head, buf[DB_FREELIST_OFFSET, 4])
-      IO::ByteFormat::LittleEndian.encode(@user_version, buf[20, 8])
+      IO::ByteFormat::LittleEndian.encode(@user_version, buf[DB_USER_VERSION_OFFSET, 8])
+      IO::ByteFormat::LittleEndian.encode(@application_id, buf[DB_APPLICATION_ID_OFFSET, 4])
+      IO::ByteFormat::LittleEndian.encode(@schema_version, buf[DB_SCHEMA_VERSION_OFFSET, 4])
       f.seek(0)
       f.write(buf)
       f.flush
