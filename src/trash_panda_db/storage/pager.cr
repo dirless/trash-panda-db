@@ -16,6 +16,10 @@ module TrashPandaDB::Storage
     getter page_count : UInt32
     getter wal : WAL
     getter path : String?
+    # Pages currently in the clean cache (test/diagnostic introspection).
+    def cache_size : UInt32
+      @cache.size.to_u32
+    end
     # Head of the free-page chain.  Mirrored in catalog page 1 bytes 9..12
     # (flagged by byte 13) whenever it changes, so the value is WAL-protected:
     # a rollback discards the dirty page 1 together with the freed/allocated
@@ -61,6 +65,7 @@ module TrashPandaDB::Storage
       @application_id = 0_i32
       @schema_version = 0_i32
       @cache          = Hash(UInt32, Bytes).new
+      @cache_order    = Array(UInt32).new # LRU -> MRU, mirrors @cache keys
       @closed         = false
 
       if p = path
@@ -105,7 +110,7 @@ module TrashPandaDB::Storage
         return copy
       end
 
-      if cached = @cache[page_no]?
+      if cached = cache_lookup(page_no)
         copy = Bytes.new(PAGE_SIZE)
         cached.copy_to(copy)
         return copy
@@ -114,7 +119,7 @@ module TrashPandaDB::Storage
       if page_no <= @page_count
         if f = @file
           if buf = read_page_from_file(f, page_no)
-            @cache[page_no] = buf
+            cache_insert(page_no, buf)
             copy = Bytes.new(PAGE_SIZE)
             buf.copy_to(copy)
             return copy
@@ -136,7 +141,7 @@ module TrashPandaDB::Storage
         return copy
       end
 
-      if cached = @cache[page_no]?
+      if cached = cache_lookup(page_no)
         copy = Bytes.new(PAGE_SIZE)
         cached.copy_to(copy)
         return copy
@@ -145,7 +150,7 @@ module TrashPandaDB::Storage
       if page_no <= @page_count
         if f = @file
           if buf = read_page_from_file(f, page_no)
-            @cache[page_no] = buf
+            cache_insert(page_no, buf)
             copy = Bytes.new(PAGE_SIZE)
             buf.copy_to(copy)
             return copy
@@ -162,7 +167,7 @@ module TrashPandaDB::Storage
       raise ArgumentError.new("data must be #{PAGE_SIZE} bytes") unless data.size == PAGE_SIZE
 
       @wal.write_page(page_no, data)
-      @cache.delete(page_no)
+      cache_delete(page_no)
       @page_count = page_no if page_no > @page_count
     end
 
@@ -223,26 +228,25 @@ module TrashPandaDB::Storage
       if f = @file
         ensure_file_capacity(f)
         write_header(f)
-        # Promote committed pages into the page cache BEFORE wal.checkpoint
-        # clears @committed.  Without this, a read_page_committed call during an
-        # active transaction may have populated @cache with the pre-transaction
-        # on-disk page.  After checkpoint writes the new data to disk and clears
-        # @committed, a subsequent read_page would hit that stale cache entry
-        # and return the old (pre-commit) data.  Updating @cache here ensures
-        # post-commit reads see the correct state without re-reading from disk.
+        # Refresh already-cached committed pages BEFORE wal.checkpoint clears
+        # @committed.  Without this, a read_page_committed call during an active
+        # transaction may have populated @cache with the pre-transaction on-disk
+        # page; after checkpoint writes the new data to disk and clears
+        # @committed, a subsequent read_page would hit that stale entry.
+        # Refreshing (not inserting) keeps the cache bounded: uncached pages
+        # simply re-read from the file checkpoint just wrote.
         @wal.committed.each do |page_no, data|
-          copy = Bytes.new(PAGE_SIZE)
-          data.copy_to(copy)
-          @cache[page_no] = copy
+          cache_insert(page_no, data) if @cache.has_key?(page_no)
         end
         @wal.checkpoint(f, @page_count)
         f.flush
       else
-        # In-memory: promote committed pages into local cache and reset WAL state.
-        # The WAL has no backing file in this mode so WAL#checkpoint is a no-op on
-        # disk; calling it was only leaking an unclosed /dev/null FD.
-        @wal.committed.each { |k, v| @cache[k] = v }
-        @wal.committed.clear
+        # In-memory: committed pages have no file backing, so they must never
+        # move into the bounded cache (eviction would lose data) and WAL
+        # checkpoint is a no-op on disk.  They stay in @wal.committed, which is
+        # unbounded by necessity in this mode; read_page serves
+        # dirty > committed > cache, so data stays correct under cache churn.
+        nil
       end
     end
 
@@ -276,6 +280,69 @@ module TrashPandaDB::Storage
         File.delete(stale) rescue nil
       end
       deleted
+    end
+
+    # Bounded clean-page cache (file-backed pages read from the main file).
+    #
+    # Invariants:
+    #   * Only pages whose durable home is the main DB file may live here.
+    #     Dirty pages live in @wal.dirty and uncheckpointed committed pages in
+    #     @wal.committed; reads consult the WAL first, so this cache is never
+    #     the sole copy of any version.  Evicting a clean entry only costs a
+    #     future re-read from disk.
+    #   * In-memory mode (@file nil) has no file to re-read pages from, so
+    #     nothing is ever inserted: committed pages stay in @wal.committed
+    #     (see checkpoint) and the cache remains empty rather than becoming a
+    #     second, evictable copy of the whole database.
+    #   * checkpoint refreshes only entries already present; inserting every
+    #     just-checkpointed page would flush a large transaction's working set
+    #     through the cache and churn out hot pages for no benefit, since the
+    #     next read of an uncached page re-reads it from the file checkpoint
+    #     just wrote.
+    private def cache_lookup(page_no : UInt32) : Bytes?
+      cached = @cache[page_no]?
+      return nil unless cached
+      @cache_order.delete(page_no)
+      @cache_order << page_no
+      cached
+    end
+
+    private def cache_insert(page_no : UInt32, data : Bytes) : Nil
+      return if @file.nil?
+      return if @wal.dirty.has_key?(page_no) || @wal.committed.has_key?(page_no)
+      if @cache.has_key?(page_no)
+        @cache[page_no] = data
+        @cache_order.delete(page_no)
+        @cache_order << page_no
+        return
+      end
+      evict_for_insert
+      copy = Bytes.new(PAGE_SIZE)
+      data.copy_to(copy)
+      @cache[page_no] = copy
+      @cache_order << page_no
+    end
+
+    private def cache_delete(page_no : UInt32) : Nil
+      @cache.delete(page_no)
+      @cache_order.delete(page_no)
+    end
+
+    # Evict least-recently-used clean entries until one new entry fits under
+    # PAGE_CACHE_MAX_PAGES.  Entries for pages the WAL still holds are
+    # unrepresentable (cache_insert refuses them and write_page deletes on
+    # write), but skip defensively: dropping the cache's copy of such a page
+    # would be harmless anyway (the WAL would serve it), yet if that ever
+    # stopped being true this skip is the difference between a wrong answer
+    # and a cache miss.
+    private def evict_for_insert : Nil
+      while @cache.size >= PAGE_CACHE_MAX_PAGES
+        victim = @cache_order.find do |no|
+          !@wal.dirty.has_key?(no) && !@wal.committed.has_key?(no)
+        end
+        break unless victim
+        cache_delete(victim)
+      end
     end
 
     private def page_offset(page_no : UInt32) : Int64
