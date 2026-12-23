@@ -344,6 +344,81 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_equal 101, count
   end
 
+  # Issue #30: a corrupt overflow chain must raise DB::Error instead of
+  # looping forever (cycle) or reading a foreign page as overflow data.
+  def test_corrupt_overflow_cycle_raises_on_search
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "cycle_key".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x5A_u8)
+    tree.insert(key, val)
+    # Point the last overflow page back at itself to form a cycle.
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    last = first
+    loop do
+      pg = pager.read_page(last)
+      nxt = TrashPandaDB::Storage::PageLayout.overflow_next(pg)
+      break if nxt == 0
+      last = nxt
+    end
+    pg = pager.read_page(last)
+    TrashPandaDB::Storage::PageLayout.overflow_set_next(pg, last)
+    pager.write_page(last, pg)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*cycle/) { tree.search(key) }
+  end
+
+  def test_corrupt_overflow_cycle_raises_on_delete_without_freeing
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "cycle_del".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x6B_u8)
+    tree.insert(key, val)
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    pg = pager.read_page(first)
+    TrashPandaDB::Storage::PageLayout.overflow_set_next(pg, first)
+    pager.write_page(first, pg)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*cycle/) { tree.delete(key) }
+    assert_equal 0_u32, pager.free_list_head
+  end
+
+  def test_corrupt_overflow_wrong_page_type_raises_on_search
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "type_key".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x7C_u8)
+    tree.insert(key, val)
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    pg = pager.read_page(first)
+    pg[0] = TrashPandaDB::Storage::BTREE_PAGE_LEAF
+    pager.write_page(first, pg)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*expected overflow/) { tree.search(key) }
+  end
+
+  def test_corrupt_overflow_out_of_bounds_raises_on_search
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "oob_key".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x8D_u8)
+    tree.insert(key, val)
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    pg = pager.read_page(first)
+    TrashPandaDB::Storage::PageLayout.overflow_set_next(pg, pager.page_count + 100)
+    pager.write_page(first, pg)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*page_count/) { tree.search(key) }
+  end
+
   def test_mixes_inline_and_overflow_values_on_the_same_leaf
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)
