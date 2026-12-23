@@ -242,10 +242,17 @@ module TrashPandaDB::Storage
       {tables: tables, indexes: indexes}
     end
 
+    private def self.write_name_byte(io : IO, value : String, kind : String) : Nil
+      size = value.bytesize
+      if size > 255
+        raise DB::Error.new("#{kind} too long (#{size} bytes, maximum is 255 bytes)")
+      end
+      io.write_byte(size.to_u8)
+      io.write(value.to_slice)
+    end
+
     private def self.encode_entry(io : IO, name : String, schema : SQL::TableSchema, next_rowid : Int64, root_page : UInt32, est_rows : Int64? = nil) : Nil
-      name_bytes = name.to_slice
-      io.write_byte(name_bytes.size.to_u8)
-      io.write(name_bytes)
+      write_name_byte(io, name, "table name")
       LE.encode(root_page, io)
       LE.encode(schema.cols.size.to_u16, io)
       pk_idx_val = schema.pk_idx || -1
@@ -254,12 +261,8 @@ module TrashPandaDB::Storage
       LE.encode(next_rowid, io)
       LE.encode(est_rows || -1_i64, io)
       schema.cols.each do |col|
-        col_name = col.name.to_slice
-        col_type = col.type_str.to_slice
-        io.write_byte(col_name.size.to_u8)
-        io.write(col_name)
-        io.write_byte(col_type.size.to_u8)
-        io.write(col_type)
+        write_name_byte(io, col.name, "column name")
+        write_name_byte(io, col.type_str, "column type")
         io.write_byte(col.not_null ? 1_u8 : 0_u8)
         if dsql = col.default_sql
           b = dsql.to_slice
@@ -350,13 +353,13 @@ module TrashPandaDB::Storage
     end
 
     private def self.encode_index_entry(io : IO, meta : IndexMeta) : Nil
-      [meta.name, meta.table].each do |s|
-        b = s.to_slice; io.write_byte(b.size.to_u8); io.write(b)
+      write_name_byte(io, meta.name, "index name")
+      write_name_byte(io, meta.table, "table name")
+      if meta.cols.size > 255
+        raise DB::Error.new("index column count too long (#{meta.cols.size}, maximum is 255)")
       end
       io.write_byte(meta.cols.size.to_u8)
-      meta.cols.each do |s|
-        b = s.to_slice; io.write_byte(b.size.to_u8); io.write(b)
-      end
+      meta.cols.each { |s| write_name_byte(io, s, "column name") }
       LE.encode(meta.root_page, io)
       io.write_byte(meta.unique ? 1_u8 : 0_u8)
     end
