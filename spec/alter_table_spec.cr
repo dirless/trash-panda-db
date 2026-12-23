@@ -151,6 +151,33 @@ class AlterTableDropColumnTest < TPDBTest
     end
   end
 
+  def test_drops_composite_index_covering_dropped_column
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)"
+      db.exec "CREATE INDEX idx_ab ON t (a, b)"
+      db.exec "INSERT INTO t (a, b) VALUES ('x', 'y')"
+      db.exec "ALTER TABLE t DROP COLUMN b"
+      db.exec "CREATE TABLE t2 (id INTEGER PRIMARY KEY, a TEXT, b TEXT)"
+      db.exec "CREATE INDEX idx_ab ON t2 (a, b)"
+      assert_equal "x", db.query_one("SELECT a FROM t", as: String)
+    end
+  end
+
+  def test_drop_column_clears_dangling_col_index_for_other_column
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)"
+      db.exec "CREATE INDEX idx_ab ON t (a, b)"
+      db.exec "CREATE INDEX idx_a ON t (a)"
+      db.exec "INSERT INTO t (a, b, c) VALUES ('x', 'y', 'z')"
+      db.exec "ALTER TABLE t DROP COLUMN b"
+      plan = db.query_all "EXPLAIN SELECT * FROM t WHERE a = 'x'", as: String
+      assert plan.any? { |r| r.downcase.includes?("index scan: idx_a") }, "expected surviving idx_a via EXPLAIN: #{plan.inspect}"
+      assert_equal "x", db.query_one("SELECT a FROM t WHERE a = 'x'", as: String)
+      db.exec "INSERT INTO t (a, c) VALUES ('x2', 'z2')"
+      assert_equal "x2", db.query_one("SELECT a FROM t WHERE a = 'x2'", as: String)
+    end
+  end
+
   def test_keeps_remaining_columns_correct_after_drop_of_middle_column
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT)"
