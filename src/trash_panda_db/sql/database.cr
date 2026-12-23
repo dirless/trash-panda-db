@@ -10,6 +10,83 @@ module TrashPandaDB::SQL
     def initialize(@col_names : Array(String), @rows : Array(Row)); end
   end
 
+  # Shared SUM accumulator for the scan, grouped-rows and window paths.
+  # SQLite semantics: NULL inputs are skipped; a value with no non-NULL
+  # input yields NULL. Int64 inputs accumulate exactly until the running
+  # sum overflows, at which point it promotes to Float64 (SQLite raises
+  # "integer overflow" for sum(); the task pins promotion instead). Any
+  # Float64 input promotes to Float64. TEXT/BLOB inputs coerce via the
+  # numeric cast: a lossless integer token that consumes the whole value
+  # (e.g. '12') stays integer, while any other text (e.g. '2.5', '12abc',
+  # 'abc', '') forces a REAL result. That mirrors SQLite's sqlite3_value_
+  # numeric_type behavior in the sum step function.
+  class SumAccumulator
+    getter count : Int64 = 0_i64
+
+    def initialize
+      @int_sum = 0_i64
+      @float_sum = 0.0_f64
+      @is_float = false
+    end
+
+    def add(v : Value) : Nil
+      return if v.nil?
+      @count += 1
+      case v
+      when Int64
+        add_int64(v)
+      when Float64
+        promote_to_float
+        @float_sum += v
+      when Bool
+        if @is_float
+          @float_sum += v ? 1.0 : 0.0
+        else
+          @int_sum += v ? 1_i64 : 0_i64
+        end
+      when String
+        if iv = Database.strict_integer_text(v)
+          add_int64(iv)
+        else
+          promote_to_float
+          @float_sum += Database.sqlite_numeric_to_f64(Database.sqlite_numeric_value(v))
+        end
+      when Bytes
+        promote_to_float
+        @float_sum += Database.sqlite_numeric_to_f64(Database.sqlite_numeric_value(v))
+      else
+        promote_to_float
+        @float_sum += Database.sqlite_numeric_to_f64(Database.sqlite_numeric_value(v))
+      end
+      nil
+    end
+
+    def result : Value
+      return nil.as(Value) if @count == 0
+      @is_float ? @float_sum.as(Value) : @int_sum.as(Value)
+    end
+
+    private def add_int64(v : Int64) : Nil
+      if @is_float
+        @float_sum += v.to_f64
+      elsif (v > 0 && @int_sum > Int64::MAX - v) || (v < 0 && @int_sum < Int64::MIN - v)
+        @float_sum = @int_sum.to_f64 + v.to_f64
+        @is_float = true
+      else
+        @int_sum += v
+      end
+      nil
+    end
+
+    private def promote_to_float : Nil
+      unless @is_float
+        @float_sum = @int_sum.to_f64
+        @is_float = true
+      end
+      nil
+    end
+  end
+
   class ExecResult < ExecuteResult
     getter rows_affected : Int64
     getter last_insert_id : Int64
@@ -1925,21 +2002,13 @@ module TrashPandaDB::SQL
         best
       when "SUM"
         return nil unless arg = fn.args[0]?
-        acc : Value = 0_i64
+        acc = SumAccumulator.new
         bt.scan do |_k, v|
           row = codec.decode(v)
           next if where_expr && !truthy?(eval_expr(where_expr, row, schema, binder))
-          val = eval_expr(arg, row, schema, binder)
-          next if val.nil?
-          acc = case {acc, val}
-          when {Int64, Int64}     then (acc + val).as(Value)
-          when {Float64, Float64} then (acc + val).as(Value)
-          when {Int64, Float64}   then (acc.to_f64 + val).as(Value)
-          when {Float64, Int64}   then (acc + val.to_f64).as(Value)
-          else acc
-          end
+          acc.add(eval_expr(arg, row, schema, binder))
         end
-        acc
+        acc.result
       else
         nil
       end
@@ -1990,16 +2059,9 @@ module TrashPandaDB::SQL
         end
       when "SUM"
         if arg = fn.args[0]?
-          vals = rows.map { |r| eval_expr(arg, r, schema, binder) }
-          vals.reduce(0_i64.as(Value)) do |acc, v|
-            case {acc, v}
-            when {Int64, Int64}     then (acc + v).as(Value)
-            when {Float64, Float64} then (acc + v).as(Value)
-            when {Int64, Float64}   then (acc.to_f64 + v).as(Value)
-            when {Float64, Int64}   then (acc + v.to_f64).as(Value)
-            else acc
-            end
-          end
+          acc = SumAccumulator.new
+          rows.each { |r| acc.add(eval_expr(arg, r, schema, binder)) }
+          acc.result
         else
           nil
         end
@@ -2393,26 +2455,23 @@ module TrashPandaDB::SQL
             false
           end
           if running
-            acc_sum  = 0.0_f64
+            acc_sum  = SumAccumulator.new
+            acc_float = 0.0_f64
             acc_count = 0_i64
             acc_min : Value = nil
             acc_max : Value = nil
             sorted.each do |idx|
               val = w.fn_args.first?.try { |arg| eval_expr(arg, rows[idx], schema, binder) }
               unless val.nil?
-                num = case val
-                      when Int64   then val.to_f64
-                      when Float64 then val
-                      else 0.0_f64
-                      end
-                acc_sum += num
+                acc_sum.add(val)
+                acc_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
                 acc_count += 1
                 acc_min = val if acc_min.nil? || compare_values(val, acc_min) < 0
                 acc_max = val if acc_max.nil? || compare_values(val, acc_max) > 0
               end
               result[idx] = case w.fn
-              when "SUM"   then acc_count > 0 ? acc_sum.to_i64.as(Value) : nil.as(Value)
-              when "AVG"   then acc_count > 0 ? (acc_sum / acc_count).as(Value) : nil.as(Value)
+              when "SUM"   then acc_sum.result
+              when "AVG"   then acc_count > 0 ? (acc_float / acc_count).as(Value) : nil.as(Value)
               when "COUNT" then acc_count.as(Value)
               when "MIN"   then acc_min
               when "MAX"   then acc_max
@@ -2421,27 +2480,24 @@ module TrashPandaDB::SQL
             end
           else
             # Whole-partition aggregate
-            agg_sum  = 0.0_f64
+            agg_sum   = SumAccumulator.new
+            agg_float = 0.0_f64
             agg_count = 0_i64
             agg_min : Value = nil
             agg_max : Value = nil
             sorted.each do |idx|
               val = w.fn_args.first?.try { |arg| eval_expr(arg, rows[idx], schema, binder) }
               unless val.nil?
-                num = case val
-                      when Int64   then val.to_f64
-                      when Float64 then val
-                      else 0.0_f64
-                      end
-                agg_sum += num
+                agg_sum.add(val)
+                agg_float += self.class.sqlite_numeric_to_f64(sqlite_numeric_value(val))
                 agg_count += 1
                 agg_min = val if agg_min.nil? || compare_values(val, agg_min) < 0
                 agg_max = val if agg_max.nil? || compare_values(val, agg_max) > 0
               end
             end
             agg_result : Value = case w.fn
-            when "SUM"   then agg_count > 0 ? agg_sum.to_i64.as(Value) : nil.as(Value)
-            when "AVG"   then agg_count > 0 ? (agg_sum / agg_count).as(Value) : nil.as(Value)
+            when "SUM"   then agg_sum.result
+            when "AVG"   then agg_count > 0 ? (agg_float / agg_count).as(Value) : nil.as(Value)
             when "COUNT" then agg_count.as(Value)
             when "MIN"   then agg_min
             when "MAX"   then agg_max
@@ -3071,8 +3127,8 @@ module TrashPandaDB::SQL
       when Bool    then v
       when Int64   then v != 0
       when Float64 then v != 0.0
-      when String  then sqlite_numeric(v) != 0.0
-      when Bytes   then sqlite_numeric(bytes_to_text(v)) != 0.0
+      when String  then self.class.sqlite_numeric(v) != 0.0
+      when Bytes   then self.class.sqlite_numeric(self.class.bytes_to_text(v)) != 0.0
       else              false
       end
     end
@@ -3080,7 +3136,7 @@ module TrashPandaDB::SQL
     # The longest leading numeric token of `s` after skipping whitespace,
     # mirroring SQLite's TEXT-to-NUMERIC cast: optional sign, digits with an
     # optional fraction and exponent. Returns nil when there are no digits.
-    private def numeric_prefix(s : String) : String?
+    def self.numeric_prefix(s : String) : String?
       i = 0
       while i < s.bytesize && (s.byte_at(i) == 32 || (9 <= s.byte_at(i) <= 13))
         i += 1
@@ -3119,7 +3175,7 @@ module TrashPandaDB::SQL
 
     # SQLite numeric cast of TEXT (or BLOB bytes read as text): the leading
     # numeric token, or 0 if there is none.
-    private def sqlite_numeric(s : String) : Float64
+    def self.sqlite_numeric(s : String) : Float64
       prefix = numeric_prefix(s)
       return 0.0 unless prefix
       prefix.to_f64? || (prefix.includes?('1') || prefix.includes?('2') || prefix.includes?('3') ||
@@ -3130,12 +3186,66 @@ module TrashPandaDB::SQL
 
     # SQLite interprets BLOB bytes as text up to the first NUL byte when
     # casting to numeric.
-    private def bytes_to_text(b : Bytes) : String
+    def self.bytes_to_text(b : Bytes) : String
       len = 0
       while len < b.size && b[len] != 0
         len += 1
       end
       String.new(b[0, len])
+    end
+
+    # SQLite numeric cast of a value for SUM: numbers pass through, TEXT/
+    # BLOB go through sqlite_numeric_value semantics via the leading
+    # numeric token (integer token stays Int64 when it fits, otherwise
+    # REAL; a token with fraction/exponent, or no token, is REAL).
+    def self.sqlite_numeric_value(v : Value) : Value # (public: used by SumAccumulator)
+      case v
+      when Int64, Float64 then v
+      when Bool           then (v ? 1_i64 : 0_i64).as(Value)
+      when String         then text_numeric_value(v)
+      when Bytes          then text_numeric_value(bytes_to_text(v))
+      else                     0.0_f64.as(Value)
+      end
+    end
+
+    # If `s` is exactly an integer token (optional surrounding whitespace
+    # and sign, digits only, fits Int64), returns that Int64; otherwise nil.
+    # SQLite applies this lossless check before deciding integer vs REAL
+    # in sum(): '12' stays integer, '12abc' and '9223372036854775808' do not.
+    def self.strict_integer_text(s : String) : Int64?
+      prefix = numeric_prefix(s)
+      return nil unless prefix
+      start = s.index(prefix) || return nil
+      rest = s[(start + prefix.size)..]
+      return nil unless rest.chars.all? { |c| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' }
+      return nil if prefix.includes?('.') || prefix.includes?('e') || prefix.includes?('E')
+      prefix.to_i64?
+    end
+
+    private def self.text_numeric_value(s : String) : Value
+      prefix = numeric_prefix(s)
+      return 0.0_f64.as(Value) unless prefix
+      return prefix.to_f64?.try(&.as(Value)) || 0.0_f64.as(Value) if prefix.includes?('.') || prefix.includes?('e') || prefix.includes?('E')
+      if i = prefix.to_i64?
+        i.as(Value)
+      elsif f = prefix.to_f64?
+        f.as(Value)
+      else
+        0.0_f64.as(Value)
+      end
+    end
+
+    private def sqlite_numeric_value(v : Value) : Value
+      self.class.sqlite_numeric_value(v)
+    end
+
+    def self.sqlite_numeric_to_f64(v : Value) : Float64
+      case v
+      when Int64   then v.to_f64
+      when Float64 then v
+      when Bool    then v ? 1.0 : 0.0
+      else              0.0
+      end
     end
 
     private def compare_values(l : Value, r : Value) : Int32
