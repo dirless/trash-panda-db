@@ -65,9 +65,28 @@ rescue ex
   JSON.parse(%({"ok":false,"error":#{ex.message.to_json}}))
 end
 
+def split_host_port(addr : String) : {String, Int32}?
+  if addr.starts_with?('[')
+    close = addr.index(']') || return nil
+    host = addr[1, close - 1]
+    rest = addr[(close + 1)..]
+    return nil unless rest.starts_with?(':') && rest.size > 1
+    port_text = rest[1..]
+  else
+    idx = addr.rindex(':') || return nil
+    host = addr[0...idx]
+    port_text = addr[(idx + 1)..]
+  end
+  return nil if host.empty? || port_text.empty?
+  return nil unless port_text.matches?(/\A[0-9]{1,5}\z/)
+  port = port_text.to_i
+  return nil unless port > 0 && port <= 65535
+  {host, port}
+end
+
 def rpc_addr(addr : String, action : String, sql : String? = nil) : JSON::Any
-  host, port = addr.split(":")
-  rpc(host, port.to_i, action, sql)
+  host, port = split_host_port(addr) || raise "bad addr: #{addr}"
+  rpc(host, port, action, sql)
 end
 
 # ── Cluster helpers ───────────────────────────────────────────────────────────
@@ -116,7 +135,10 @@ if using_podman
     abort "Image build failed" unless system("podman build -t #{image} -f Containerfile . > /dev/null 2>&1")
   end
 
+  env_file = "/tmp/tpdb-hammer-#{suffix}.env"
+
   at_exit do
+    FileUtils.rm_f(env_file)
     unless keep
       print "\nTearing down cluster... "
       cnames.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
@@ -127,8 +149,10 @@ if using_podman
   end
 
   puts "► Starting #{node_count}-node cluster (image: #{image})"
-  if k = replication_key
-    puts "  encryption: ChaCha20-Poly1305  key=#{k[0, 16]}..."
+  if replication_key
+    puts "  encryption enabled (ChaCha20-Poly1305)"
+    FileUtils.rm_f(env_file)
+    File.open(env_file, "w", perm: 0o600) { |f| f.puts "TPDB_REPLICATION_KEY=#{replication_key}" }
   end
   system("podman network create #{net_name} > /dev/null 2>&1")
 
@@ -150,7 +174,7 @@ if using_podman
       volume_args = "-v #{data_dir}:/data"
       extra_args  = "--data-dir /data"
     end
-    env_args = "-e TPDB_REPLICATION_KEY=#{replication_key}" if replication_key
+    env_args = replication_key ? "--env-file #{env_file}" : ""
     cmd = "podman run -d --name #{cname} --hostname #{cname} " \
           "--network #{net_name} -p #{hports[i]}:#{CLIENT_PORT} " \
           "#{volume_args} #{env_args} #{image} --node-id #{node_id} " \
@@ -200,9 +224,9 @@ writers.times do |w|
     seq = 0
     until stop_flag.get != 0
       addr = addrs[(w + seq) % addrs.size]
-      host, port = addr.split(":")
+      host, port = split_host_port(addr) || raise "bad addr: #{addr}"
       sql = "INSERT INTO hammer (id, writer, seq, port) VALUES ('#{w}_#{seq}', #{w}, #{seq}, #{port})"
-      if rpc(host, port.to_i, "propose", sql)["ok"]?.try(&.as_bool)
+      if rpc(host, port, "propose", sql)["ok"]?.try(&.as_bool)
         written.add(1)
         ids_mutex.synchronize { successful_ids << "#{w}_#{seq}" }
       else
