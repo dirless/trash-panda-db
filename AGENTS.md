@@ -19,7 +19,7 @@ crystal run spec/replication/raft_node_spec.cr --no-color  # Raft state machine
 - `just build-hammer` — load-test harness (`src/hammer.cr`).
 - `just build-image` — container image via Podman (`Containerfile`).
 - `just rpm-x86` / `rpm-aarch64` / `rpm-all` — RPMs into `dist/`.
-- `just release` — tag `v{version}`, push, create GitHub release with the x86_64 RPM.
+- `just release` — run tests, tag `v{version}`, push only that tag; CI publishes the GitHub release (RPMs and binaries for both arches).
 - `just install` — release build copied to `/usr/local/bin` (needs sudo).
 - `just lint` — Ameba 1.7.0 with the rules in `.ameba.yml`; it needs an `ameba`
   1.7.0 binary on `PATH` (CI downloads the prebuilt release binary, since the

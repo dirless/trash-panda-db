@@ -64,10 +64,7 @@ rpm-aarch64:
 # Build RPMs for both architectures
 rpm-all: rpm-x86 rpm-aarch64
 
-# Tag, push, and create GitHub release with the x86_64 RPM
-release: rpm-x86
+# Test, tag, and push the new tag; CI publishes the GitHub release (RPMs and binaries for both arches) on the tag
+release: test
     git tag v{{version}}
-    git push origin main --tags
-    gh release create v{{version}} dist/trash-panda-db-{{version}}-1.x86_64.rpm \
-        --title "v{{version}}" \
-        --notes "See changelog in package/trash-panda-db.spec."
+    git push origin v{{version}}
