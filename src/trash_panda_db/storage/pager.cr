@@ -453,7 +453,7 @@ module TrashPandaDB::Storage
       # @stamped_version records the original stamp so Database can rebuild
       # each index in the new encoding on open, after which the next header
       # write restamps 6.
-      unless version == DB_VERSION || version == DB_VERSION_KEY_ORDER || version == DB_VERSION_WAL_CRC ||
+      unless version == DB_VERSION || version == DB_VERSION_INDEXKEY || version == DB_VERSION_KEY_ORDER || version == DB_VERSION_WAL_CRC ||
              version == DB_VERSION_OVERFLOW || version == DB_VERSION_BTREE
         raise DB::Error.new("unsupported database format version #{version}")
       end
