@@ -474,6 +474,88 @@ class RaftNodeInlineArgsValueCoercionTest < TPDBTest
 
     node.stop
   end
+
+  def test_does_not_substitute_question_marks_inside_literals
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE t (id INTEGER, v TEXT)")
+
+    # ? inside a single-quoted literal must stay literal; only the bare ? binds.
+    node.propose("INSERT INTO t VALUES (1, 'a?b')")
+    node.propose("INSERT INTO t VALUES (2, ?)", ["x?y"] of TrashPandaDB::SQL::Value)
+    # Escaped single quote (''), with a ? after it still inside the literal.
+    node.propose("INSERT INTO t VALUES (3, 'it''s a ? test')")
+    # Empty string literal followed by a real placeholder.
+    node.propose("INSERT INTO t VALUES (4, '')")
+    node.propose("INSERT INTO t VALUES (?, 'still ? literal')", [5_i64] of TrashPandaDB::SQL::Value)
+    # ? inside a line comment must not consume an argument.
+    node.propose("INSERT INTO t VALUES (6, ?) -- a ? in a comment\n", ["six"] of TrashPandaDB::SQL::Value)
+
+    r = node.query("SELECT v FROM t ORDER BY id")
+    assert_equal "a?b", r.rows[0][0]
+    assert_equal "x?y", r.rows[1][0]
+    assert_equal "it's a ? test", r.rows[2][0]
+    assert_equal "", r.rows[3][0]
+    assert_equal "still ? literal", r.rows[4][0]
+    assert_equal "six", r.rows[5][0]
+
+    node.stop
+  end
+
+  def test_does_not_substitute_question_marks_inside_blob_literals_or_quoted_idents
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    wait_role(node, Role::Leader, 5000)
+
+    node.propose(%(CREATE TABLE "we?ird" (id INTEGER, b BLOB, v TEXT)))
+    # A ? inside X'...' is not a placeholder: if it consumed the sole
+    # argument, the trailing bare ? would raise ArgumentError.
+    node.propose(%(INSERT INTO "we?ird" VALUES (1, X'FF', ?)), ["bound"] of TrashPandaDB::SQL::Value)
+
+    r = node.query(%(SELECT v FROM "we?ird" WHERE id = 1))
+    assert_equal "bound", r.rows[0][0]
+
+    node.stop
+  end
+
+  def test_raises_argument_error_on_placeholder_count_mismatch
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE t (id INTEGER, v TEXT)")
+
+    # Too few arguments for the bare placeholders.
+    assert_raises_matching(ArgumentError, /not enough/) do
+      node.propose("INSERT INTO t VALUES (?, ?)", [1_i64] of TrashPandaDB::SQL::Value)
+    end
+    assert_raises_matching(ArgumentError, /not enough/) do
+      node.propose("INSERT INTO t VALUES (?, ?)")
+    end
+    # Too many arguments.
+    assert_raises_matching(ArgumentError, /too many/) do
+      node.propose("INSERT INTO t VALUES (?, ?)", [1_i64, "a", "extra"] of TrashPandaDB::SQL::Value)
+    end
+    # Extra argument even when the SQL's only ? sits inside a literal.
+    assert_raises_matching(ArgumentError, /too many/) do
+      node.propose("INSERT INTO t VALUES (1, 'a?b')", ["unused"] of TrashPandaDB::SQL::Value)
+    end
+
+    # None of the rejected proposals landed, and a correctly counted one still works.
+    assert_equal 0, node.query("SELECT id FROM t").rows.size
+    node.propose("INSERT INTO t VALUES (?, ?)", [1_i64, "ok"] of TrashPandaDB::SQL::Value)
+    assert_equal "ok", node.query("SELECT v FROM t").rows[0][0]
+
+    node.stop
+  end
 end
 
 class RaftNodeMultipleSequentialProposalsTest < TPDBTest

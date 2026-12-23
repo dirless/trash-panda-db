@@ -1517,29 +1517,87 @@ module TrashPandaDB::Replication
     end
 
     private def inline_args(sql : String, args : Array(SQL::Value)) : String
-      return sql if args.empty?
+      chars = sql.chars
       idx = 0
-      String.build do |buf|
-        sql.each_char do |ch|
-          if ch == '?' && idx < args.size
-            val = args[idx]
-            idx += 1
-            case val
-            when Nil     then buf << "NULL"
-            when Bool    then buf << (val ? "1" : "0")
-            when Int64   then buf << val
-            when Float64 then buf << val
-            when String  then buf << "'"; buf << val.gsub("'", "''"); buf << "'"
-            when Bytes
-              buf << "X'"
-              val.each { |b| buf << b.to_s(16).rjust(2, '0') }
-              buf << "'"
+      state = :normal
+      result = String.build do |buf|
+        i = 0
+        while i < chars.size
+          ch = chars[i]
+          nxt = i + 1 < chars.size ? chars[i + 1] : nil
+          case state
+          when :normal
+            if ch == '?'
+              if idx >= args.size
+                raise ArgumentError.new("inline_args: not enough arguments for ? placeholders in SQL (got #{args.size})")
+              end
+              val = args[idx]
+              idx += 1
+              case val
+              when Nil     then buf << "NULL"
+              when Bool    then buf << (val ? "1" : "0")
+              when Int64   then buf << val
+              when Float64 then buf << val
+              when String  then buf << "'"; buf << val.gsub("'", "''"); buf << "'"
+              when Bytes
+                buf << "X'"
+                val.each { |b| buf << b.to_s(16).rjust(2, '0') }
+                buf << "'"
+              end
+            elsif ch == '\''
+              state = :single_quote
+              buf << ch
+            elsif ch == '"'
+              state = :double_quote
+              buf << ch
+            elsif (ch == 'X' || ch == 'x') && nxt == '\'' &&
+                  (i == 0 || !(chars[i - 1].ascii_alphanumeric? || chars[i - 1] == '_'))
+              state = :hex_blob
+              buf << ch << nxt
+              i += 1
+            elsif ch == '-' && nxt == '-'
+              state = :line_comment
+              buf << ch
+            elsif ch == '/' && nxt == '*'
+              state = :block_comment
+              buf << ch
+            else
+              buf << ch
             end
-          else
+          when :single_quote
             buf << ch
+            if ch == '\''
+              if nxt == '\''
+                buf << nxt
+                i += 1
+              else
+                state = :normal
+              end
+            end
+          when :hex_blob
+            buf << ch
+            state = :normal if ch == '\''
+          when :double_quote
+            buf << ch
+            state = :normal if ch == '"'
+          when :line_comment
+            buf << ch
+            state = :normal if ch == '\n'
+          when :block_comment
+            buf << ch
+            if ch == '*' && nxt == '/'
+              buf << nxt
+              i += 1
+              state = :normal
+            end
           end
+          i += 1
         end
       end
+      if idx < args.size
+        raise ArgumentError.new("inline_args: too many arguments for ? placeholders in SQL (expected #{idx}, got #{args.size})")
+      end
+      result
     end
   end
 end
