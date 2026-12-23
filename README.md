@@ -93,7 +93,7 @@ Value types: `NULL`, `INTEGER` (Int64), `REAL` (Float64), `TEXT`, `BLOB`.
 
 - **Page-based**: 4 KB pages. Database header occupies page 0.
 - **B+ tree**: each table and index is backed by its own B+ tree rooted at a catalog-tracked page. Rows are encoded with a compact binary format (big-endian Int64 keys for sort order).
-- **WAL**: writes go to a `-wal` file first. Auto-checkpointed to the main file when ≥ 64 dirty pages accumulate.
+- **WAL**: writes go to a `-wal` file first. Checkpointed on every commit (WAL kept empty).
 - **Multi-page catalog**: table schemas, B+ tree roots, and index metadata span as many 4 KB catalog pages as needed.
 - **Crash recovery**: WAL is replayed on open. A clean checkpoint removes the WAL file.
 

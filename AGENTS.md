@@ -49,8 +49,8 @@ matters — storage before sql, sql before driver):
     layouts are documented as byte-offset comments there).
   - `pager.cr` — page read/write, WAL checkpointing, free-list, format-version
     migration on open.
-  - `wal.cr` — write-ahead log; auto-checkpoint at ≥ 64 dirty pages; replayed
-    on open.
+  - `wal.cr` — write-ahead log; checkpointed on every commit (WAL kept empty);
+    replayed on open.
   - `btree.cr` — one B+ tree per table/index, rooted at a catalog-tracked page.
     Overflow pages for large values (bit 31 of leaf cell val_size).
   - `catalog.cr` — multi-page catalog of table schemas / roots / index metadata.
