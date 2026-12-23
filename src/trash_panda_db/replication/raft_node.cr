@@ -119,6 +119,18 @@ module TrashPandaDB::Replication
     # Set of peer IDs that currently have a replicate_to fiber in flight.
     @replicating    : Set(String)
     @replicating_mu : Mutex
+    # Fibers blocked in wait_applied, each with its own buffered (cap 1)
+    # channel, signalled when @last_applied reaches their target. Guarded
+    # by @applied_waiters_mu, always acquired before @mu (the same order
+    # notify_applied_progress uses), so a waiter can check the applied
+    # condition and register atomically against a concurrent advance:
+    # no wakeup can slip between the check and the registration.
+    @applied_waiters    : Array(Tuple(Int64, Channel(Nil)))
+    @applied_waiters_mu : Mutex
+    # Set by stop (under @applied_waiters_mu) so parked waiters wake and
+    # return false instead of blocking until their deadline on a node
+    # whose apply loop will never signal again.
+    @applied_stopped : Bool
 
     # peers:        Array of "node_id=host:raft_port"
     # client_peers: Hash of node_id => "host:client_port" (for write forwarding)
@@ -181,6 +193,9 @@ module TrashPandaDB::Replication
       @apply_reset = false
       @replicating    = Set(String).new
       @replicating_mu = Mutex.new
+      @applied_waiters    = [] of Tuple(Int64, Channel(Nil))
+      @applied_waiters_mu = Mutex.new
+      @applied_stopped    = false
       load_persistent_state
       snapshot_applied = apply_snapshot_if_present
       unless snapshot_applied
@@ -249,6 +264,17 @@ module TrashPandaDB::Replication
       @pending_config_mu.synchronize do
         @pending_config.each_value { |ch| ch.send(err) rescue nil }
         @pending_config.clear
+      end
+      # Release read-index waiters: no apply loop will ever signal them.
+      # Setting @applied_stopped under @applied_waiters_mu (the same mutex
+      # wait_applied holds while checking/registering) means a waiter
+      # either registered before this and gets woken here, or registers
+      # after and sees the flag and returns immediately. Waiters wake,
+      # re-check under @mu, and return false.
+      @applied_waiters_mu.synchronize do
+        @applied_stopped = true
+        @applied_waiters.each { |_, ch| ch.send(nil) rescue nil }
+        @applied_waiters.clear
       end
     end
 
@@ -570,6 +596,7 @@ module TrashPandaDB::Replication
 
     # ── RPC handlers ──────────────────────────────────────────────────────────
 
+
     private def handle_request_vote(msg : RequestVote) : RequestVoteReply
       @mu.synchronize do
         step_down_locked(msg.term) if msg.term > @current_term
@@ -835,15 +862,81 @@ module TrashPandaDB::Replication
       end
     end
 
-    # Spin-wait until last_applied reaches target_index. Yields the fiber on
-    # each iteration so the apply loop can make progress. Returns false on timeout.
-    private def wait_applied(target_index : Int64, deadline_ms : Int32 = 500) : Bool
-      deadline = Time.instant + deadline_ms.milliseconds
-      while @mu.synchronize { @last_applied } < target_index
-        return false if Time.instant > deadline
-        Fiber.yield
+    # Default budget for a read-index wait. The previous 500ms was tied to
+    # the Fiber.yield spin: on a busy apply loop, 500ms of wall time could
+    # pass with very little applied progress, producing spurious
+    # "read-index wait timed out" errors for reads that were about to
+    # succeed. With real signalling the waiter sleeps until the apply
+    # loop wakes it, so the budget only needs to cover worst-case apply
+    # lag (a full uncheckpointed batch plus fsyncs); 30s is generous
+    # without masking a genuinely wedged apply loop forever.
+    private WAIT_APPLIED_TIMEOUT_MS = 30000
+
+    # Block until last_applied reaches target_index. Returns false on
+    # timeout (or node stop).
+    #
+    # Missed-wakeup safety: the condition is checked under @mu while
+    # holding @applied_waiters_mu, and notify_applied_progress advances
+    # @last_applied under @mu while holding @applied_waiters_mu in the
+    # same order. An advance therefore either completes before the
+    # check (seen directly) or after registration (its signal reaches
+    # this waiter's channel); it can never slip in between. Spurious
+    # wakeups are impossible by construction (only notify_applied_progress
+    # and stop send on these channels, and only once per registration),
+    # but the loop re-checks the condition after every wakeup anyway, so
+    # correctness does not depend on that.
+    #
+    # The waiter is unregistered in an ensure so a timeout/stop exit
+    # never leaves a stale entry that a later notify would signal.
+    # Public only so specs can exercise the timeout/wakeup contract
+    # directly; production callers go through query's read-index path.
+    def wait_applied(target_index : Int64, deadline_ms : Int32 = WAIT_APPLIED_TIMEOUT_MS) : Bool
+      signal = Channel(Nil).new(1)
+      registered = false
+      begin
+        @applied_waiters_mu.synchronize do
+          return false if @applied_stopped
+          return true if @mu.synchronize { @last_applied } >= target_index
+          @applied_waiters << {target_index, signal}
+          registered = true
+        end
+        deadline = Time.instant + deadline_ms.milliseconds
+        loop do
+          remaining = deadline - Time.instant
+          break false if remaining <= 0.seconds
+          select
+          when signal.receive
+            return true if @mu.synchronize { @last_applied } >= target_index
+            # Spurious or early wakeup (e.g. stop, or a notify for a lower
+            # target): loop and re-block on the remaining budget. If the
+            # node was stopped, the flag check makes this return at once.
+            return false if @applied_waiters_mu.synchronize { @applied_stopped }
+          when timeout(remaining)
+            break false
+          end
+        end
+      ensure
+        if registered
+          @applied_waiters_mu.synchronize do
+            @applied_waiters.delete({target_index, signal})
+          end
+        end
       end
-      true
+    end
+
+    # Wake every waiter whose target @last_applied has now reached.
+    # MUST be called after every advance of @last_applied, and must hold
+    # @applied_waiters_mu while re-reading @last_applied under @mu (see
+    # wait_applied), so no registration/check can interleave with the
+    # advance it needs to observe. Sends are non-blocking: each waiter's
+    # channel has capacity 1 and it is signalled at most once here (it is
+    # removed from the list), so send cannot block under the mutex.
+    private def notify_applied_progress
+      @applied_waiters_mu.synchronize do
+        applied = @mu.synchronize { @last_applied }
+        ready, @applied_waiters = @applied_waiters.partition { |target, _| target <= applied }
+        ready.each { |_, ch| ch.send(nil) rescue nil }
+      end
     end
 
     # Non-blocking apply signal. If the channel is already full there are at
@@ -911,6 +1004,10 @@ module TrashPandaDB::Replication
             @sql_db.recreate_pager!
             @last_applied = base
           end
+          # The reset may itself satisfy a waiter (base can be >= target);
+          # a waiter must never be left parked past a state where its
+          # condition already holds.
+          notify_applied_progress
         end
         break if @last_applied >= commit
         # Restrict this iteration to what the log can actually provide, so we
@@ -976,6 +1073,11 @@ module TrashPandaDB::Replication
         end
         # Final flush at the end of the batch.
         @sql_db.commit_pager
+        # Wake read-index waiters now that this batch's entries are applied
+        # and flushed. A waiter must not observe @last_applied >= target
+        # before the flushed state backs it, so signalling goes here,
+        # after commit_pager, rather than per entry.
+        notify_applied_progress
         should_snapshot = @mu.synchronize do
           save_persistent_state
           @role == Role::Leader && @last_applied - @snapshot_last_index >= SNAPSHOT_INTERVAL
@@ -1293,6 +1395,10 @@ module TrashPandaDB::Replication
 
         save_persistent_state
       end
+      # @last_applied jumped to the snapshot boundary; wake any waiter
+      # whose target it now satisfies (called outside @mu: the helper
+      # takes @applied_waiters_mu then @mu itself).
+      notify_applied_progress
 
       InstallSnapshotReply.new(current_term, true)
     end

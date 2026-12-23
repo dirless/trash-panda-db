@@ -111,6 +111,101 @@ class RaftNodeSingleNodeNoPeersTest < TPDBTest
   end
 end
 
+class RaftNodeWaitAppliedTest < TPDBTest
+  @node : RaftNode?
+
+  def teardown
+    @node.try &.stop rescue nil
+  end
+
+  private def started_single_node : RaftNode
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    node
+  end
+
+  # Concurrent linearizable readers must all complete while the apply
+  # loop is working through a burst of writes: no reader may see the
+  # old spurious "read-index wait timed out" failure.
+  def test_concurrent_readers_during_apply_burst_complete_without_timeout
+    node = started_single_node
+    node.propose("CREATE TABLE burst (id INTEGER PRIMARY KEY)")
+
+    errors = Channel(Exception?).new(64)
+    readers = 8
+    reads_each = 25
+    readers.times do
+      spawn do
+        begin
+          reads_each.times { node.query("SELECT COUNT(*) FROM burst") }
+          errors.send(nil)
+        rescue ex
+          errors.send(ex)
+        end
+      end
+    end
+
+    200.times { |i| node.propose("INSERT INTO burst VALUES (#{i + 1})") }
+
+    readers.times do
+      select
+      when err = errors.receive
+        assert_nil err, "concurrent reader failed: #{err.try(&.message)}"
+      when timeout(30.seconds)
+        flunk "concurrent readers did not finish during apply burst"
+      end
+    end
+
+    assert_equal 200_i64, node.query("SELECT COUNT(*) FROM burst").rows.first.first
+  end
+
+  def test_wait_applied_returns_immediately_when_target_already_reached
+    node = started_single_node
+    node.propose("CREATE TABLE t (id INTEGER)")
+    started = Time.instant
+    assert node.wait_applied(node.last_applied)
+    assert (Time.instant - started) < 1.second
+  end
+
+  def test_wait_applied_times_out_when_target_never_reached
+    node = started_single_node
+    started = Time.instant
+    refute node.wait_applied(node.last_applied + 1000, 200)
+    elapsed = Time.instant - started
+    assert elapsed >= 200.milliseconds, "timed out too early: #{elapsed}"
+    assert elapsed < 5.seconds, "timed out too late: #{elapsed}"
+  end
+
+  # A waiter parked before the target is applied must be woken by the
+  # apply loop's signal, well before its deadline expires.
+  def test_wait_applied_wakes_when_apply_reaches_target
+    node = started_single_node
+    node.propose("CREATE TABLE t (id INTEGER)")
+    target = node.last_applied + 5
+
+    woke = Channel(Bool).new(1)
+    spawn do
+      woke.send(node.wait_applied(target, 30_000))
+    end
+    # Give the waiter a moment to register before advancing the log.
+    sleep 100.milliseconds
+
+    started = Time.instant
+    5.times { |i| node.propose("INSERT INTO t VALUES (#{i})") }
+
+    select
+    when ok = woke.receive
+      assert ok, "wait_applied returned false after target was applied"
+      assert (Time.instant - started) < 10.seconds
+    when timeout(10.seconds)
+      flunk "wait_applied was not woken when the apply loop reached its target"
+    end
+  end
+end
+
 class RaftNodeRpcTimeoutsTest < TPDBTest
   @node : RaftNode?
 
