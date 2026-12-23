@@ -134,9 +134,21 @@ module TrashPandaDB::SQL
       end
     end
     def col_index(name : String) : Int32
-      @cols.index { |c| c.name == name } ||
-        @cols.index { |c| c.name.ends_with?(".#{name}") } ||
-        raise DB::Error.new("no such column: #{name}")
+      if idx = @cols.index { |c| c.name == name }
+        return idx
+      end
+      suffix = ".#{name}"
+      matches = [] of Tuple(String, Int32)
+      @cols.each_with_index do |c, i|
+        next unless c.name.ends_with?(suffix)
+        prefix = c.name[0, c.name.size - suffix.size]
+        matches << {prefix, i}
+      end
+      if matches.map { |prefix, _| prefix }.uniq!.size > 1
+        raise DB::Error.new("ambiguous column name: #{name}")
+      end
+      return matches.first[1] unless matches.empty?
+      raise DB::Error.new("no such column: #{name}")
     end
   end
 
@@ -2512,6 +2524,14 @@ module TrashPandaDB::SQL
         if expr.tbl.nil? && (off = find_output_col_for_alias(stmt, expr.col, schema))
           return projected[off]?
         end
+        if expr.tbl.nil?
+          idx = schema.col_index(expr.col)
+          if idx < col_names.size
+            col = schema.cols[idx]
+            cidx = col_names.index(col.name) || col_names.index { |n| n == col.name.split('.').last }
+            return projected[cidx]? if cidx
+          end
+        end
         idx = col_names.index(expr.col) || col_names.index { |n| n.ends_with?(".#{expr.col}") }
         return projected[idx]? if idx
       end
@@ -2567,7 +2587,7 @@ module TrashPandaDB::SQL
       indices = (0...rows.size).to_a
       keys = indices.map do |i|
         stmt.order_by.map do |item|
-          projected_order_key(item, stmt, rows[i], col_names)
+          projected_order_key(item, stmt, rows[i], col_names, schema)
         end
       end
       sorted = indices.sort do |a, b|
@@ -2581,7 +2601,7 @@ module TrashPandaDB::SQL
       sorted.map { |i| rows[i] }
     end
 
-    private def projected_order_key(item : AST::OrderItem, stmt : AST::Select, row : Row, col_names : Array(String)) : Value
+    private def projected_order_key(item : AST::OrderItem, stmt : AST::Select, row : Row, col_names : Array(String), schema : TableSchema? = nil) : Value
       if ord = order_expr_ordinal(item.expr)
         raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > col_names.size
         return row[ord - 1]?
@@ -2595,6 +2615,12 @@ module TrashPandaDB::SQL
               return row[ci]?
             end
           end
+        end
+        if expr.tbl.nil? && schema
+          sidx = schema.col_index(expr.col)
+          col = schema.cols[sidx]
+          cidx = col_names.index(col.name) || col_names.index { |n| n == col.name.split('.').last }
+          return row[cidx]? if cidx
         end
         idx = col_names.index(expr.col) || col_names.index { |n| n.ends_with?(".#{expr.col}") }
         return row[idx]? if idx

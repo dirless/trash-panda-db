@@ -156,6 +156,69 @@ class JoinSupportAggregateOnJoinTest < TPDBTest
   end
 end
 
+class AmbiguousJoinColumnTest < TPDBTest
+  private def setup_tables(db)
+    db.exec "CREATE TABLE j1 (c INTEGER, a TEXT)"
+    db.exec "CREATE TABLE j2 (c INTEGER, b TEXT)"
+    db.exec "INSERT INTO j1 (c, a) VALUES (1, 'one')"
+    db.exec "INSERT INTO j2 (c, b) VALUES (1, 'uno')"
+  end
+
+  def test_ambiguous_select_raises
+    with_mem_db do |db|
+      setup_tables(db)
+      assert_raises_matching(DB::Error, /ambiguous column name: c/) do
+        db.query_all("SELECT c FROM j1 JOIN j2 ON j1.c = j2.c", as: Int64)
+      end
+    end
+  end
+
+  def test_ambiguous_where_raises
+    with_mem_db do |db|
+      setup_tables(db)
+      assert_raises_matching(DB::Error, /ambiguous column name: c/) do
+        db.query_all("SELECT a FROM j1 JOIN j2 ON j1.c = j2.c WHERE c = 1", as: String)
+      end
+    end
+  end
+
+  def test_ambiguous_order_by_raises
+    with_mem_db do |db|
+      setup_tables(db)
+      assert_raises_matching(DB::Error, /ambiguous column name: c/) do
+        db.query_all("SELECT a FROM j1 JOIN j2 ON j1.c = j2.c ORDER BY c", as: String)
+      end
+    end
+  end
+
+  def test_qualified_works
+    with_mem_db do |db|
+      setup_tables(db)
+      assert_equal "one", db.query_one("SELECT j1.a FROM j1 JOIN j2 ON j1.c = j2.c WHERE j2.c = 1", as: String)
+      assert_equal 1_i64, db.query_one("SELECT j2.c FROM j1 JOIN j2 ON j1.c = j2.c", as: Int64)
+    end
+  end
+
+  def test_unambiguous_join_col_works
+    with_mem_db do |db|
+      setup_tables(db)
+      assert_equal "uno", db.query_one("SELECT b FROM j1 JOIN j2 ON j1.c = j2.c", as: String)
+    end
+  end
+
+  def test_self_join_ambiguous_and_qualified
+    with_mem_db do |db|
+      db.exec "CREATE TABLE emp (id INTEGER PRIMARY KEY, mgr INTEGER, name TEXT)"
+      db.exec "INSERT INTO emp (id, mgr, name) VALUES (1, NULL, 'boss')"
+      db.exec "INSERT INTO emp (id, mgr, name) VALUES (2, 1, 'worker')"
+      assert_raises_matching(DB::Error, /ambiguous column name: name/) do
+        db.query_all("SELECT name FROM emp e1 JOIN emp e2 ON e1.mgr = e2.id", as: String)
+      end
+      assert_equal "worker", db.query_one("SELECT e1.name FROM emp e1 JOIN emp e2 ON e1.mgr = e2.id", as: String)
+    end
+  end
+end
+
 class JoinSupportChainedJOINsTest < TPDBTest
   def test_three_table_join
     with_mem_db do |db|
