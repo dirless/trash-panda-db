@@ -71,6 +71,14 @@ module TrashPandaDB::Replication
   private PROPOSE_TIMEOUT_MS = 30000
   private FRAME_PROBE_TIMEOUT_MS =        500
   private FRAME_IDLE_TIMEOUT     = 30.seconds
+  # Budget for collecting one round of PreVote/RequestVote replies.
+  # send_rpc is bounded per peer (500ms connect + 1s read), and all peers are
+  # contacted concurrently, so a reply round can legitimately take up to
+  # CONNECT+READ (1.5s) worst case. The collection wait adds a small margin
+  # over that (1.6s) and stays strictly below ELECTION_TIMEOUT_MIN (2s): an
+  # election stuck waiting on already-timed-out RPCs must still return and
+  # retry on a fresh timeout instead of freezing the election fiber.
+  private VOTE_COLLECT_TIMEOUT_MS       = 1600
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -765,9 +773,10 @@ module TrashPandaDB::Replication
     private def start_election
       # Pre-vote phase: confirm we can win before incrementing term and disrupting
       # the cluster. If we don't get pre-votes from a majority, stay follower.
+      # Runs a bounded RPC round outside @mu (see request_pre_votes).
       return unless request_pre_votes
 
-      @mu.synchronize do
+      term, last_idx, last_term, peer_addrs = @mu.synchronize do
         @role = Role::Candidate
         @current_term += 1
         @voted_for = @node_id
@@ -778,32 +787,48 @@ module TrashPandaDB::Replication
           become_leader_locked
           return
         end
+        # Peer snapshot for this vote round, captured under the same lock
+        # hold as the term bump: solicitation, majority, and collection all
+        # derive from this list, so a concurrent apply_add_node growing
+        # @peers mid-round cannot shift the majority of a round the new
+        # peer was never solicited in.
+        {@current_term, @log.last_index, @log.last_term, @peers.values}
       end
-
-      term, last_idx, last_term = @mu.synchronize { {@current_term, @log.last_index, @log.last_term} }
 
       votes  = Atomic(Int32).new(1)
-      needed = (@peers.size + 1) // 2 + 1
+      needed = (peer_addrs.size + 1) // 2 + 1
+      # Buffered to the captured peer count: if the collection wait below
+      # times out, a late sender must still complete its send and exit
+      # instead of blocking on an unbuffered channel forever.
+      done = Channel(Nil).new(peer_addrs.size)
 
-      @peers.each do |_peer_id, addr|
+      peer_addrs.each do |addr|
         spawn do
           msg   = RequestVote.new(term, @node_id, last_idx, last_term)
-          reply = send_rpc(addr, msg.to_wire)
-          next unless reply
-          begin
-            rv = RequestVoteReply.from_json(reply)
-            @mu.synchronize do
-              if rv.term > @current_term
-                step_down_locked(rv.term)
-              elsif rv.vote_granted && @role == Role::Candidate && @current_term == term
-                new_count = votes.add(1) + 1
-                become_leader_locked if new_count >= needed
+            reply = send_rpc(addr, msg.to_wire)
+            if reply
+              rv = RequestVoteReply.from_json(reply)
+              @mu.synchronize do
+                if rv.term > @current_term
+                  step_down_locked(rv.term)
+                elsif rv.vote_granted && @role == Role::Candidate && @current_term == term
+                  new_count = votes.add(1) + 1
+                  become_leader_locked if new_count >= needed
+                end
               end
             end
-          rescue
-          end
+        rescue
+        ensure
+          done.send(nil) rescue nil
         end
       end
+
+      # Bounded collection: every sender signals `done` on every path, and
+      # the wait expires at VOTE_COLLECT_TIMEOUT_MS, so start_election
+      # returns to the election fiber even if a peer stalls (send_rpc
+      # itself already bounds each peer, but the wait must not depend on
+      # that).
+      collect_peer_replies(done, peer_addrs.size)
     end
 
     private def become_leader_locked
@@ -896,35 +921,75 @@ module TrashPandaDB::Replication
     # ── Pre-vote ─────────────────────────────────────────────────────────────
 
     private def request_pre_votes : Bool
-      return true if @peers.empty?
-
-      term, last_idx, last_term = @mu.synchronize { {@current_term, @log.last_index, @log.last_term} }
-      needed    = (@peers.size + 1) // 2 + 1
+      # Capture the peer list, the log position, and the majority once,
+      # atomically under @mu (peer_snapshot). The solicit loop and the
+      # collection count both derive from this snapshot: a concurrent
+      # apply_add_node growing @peers mid-round must not make the wait
+      # expect a reply from a peer that was never solicited, which
+      # blocked the election fiber forever on an extra done.receive.
+      term, last_idx, last_term, peer_addrs = peer_snapshot
+      return true if peer_addrs.empty?
+      needed = (peer_addrs.size + 1) // 2 + 1
 
       votes = Atomic(Int32).new(1)  # self-vote
-      done  = Channel(Nil).new
+      # Buffered to the captured peer count: if the collection wait below
+      # times out, a late sender must still complete its send and exit
+      # instead of blocking on an unbuffered channel forever.
+      done = Channel(Nil).new(peer_addrs.size)
 
-      @peers.each do |_peer_id, addr|
+      peer_addrs.each do |addr|
         spawn do
           msg   = PreVoteRequest.new(term, @node_id, last_idx, last_term)
-          reply = send_rpc(addr, msg.to_wire)
-          if reply
-            begin
+            reply = send_rpc(addr, msg.to_wire)
+            if reply
               pv = PreVoteReply.from_json(reply)
               if pv.term > term
                 @mu.synchronize { step_down_locked(pv.term) if pv.term > @current_term }
               elsif pv.vote_granted
                 votes.add(1)
               end
-            rescue
             end
-          end
-          done.send(nil)
+        rescue
+        ensure
+          done.send(nil) rescue nil
         end
       end
 
-      @peers.size.times { done.receive }
+      # Bounded collection (see VOTE_COLLECT_TIMEOUT_MS): each sender
+      # signals exactly once, and the overall wait expires so a stalled
+      # peer cannot pin the election fiber past the minimum election
+      # timeout — the next timeout simply retries the round.
+      collect_peer_replies(done, peer_addrs.size)
       votes.get >= needed
+    end
+
+    # Atomic (term, last index, last term, peer addresses) snapshot under
+    # @mu. Vote rounds solicit exactly `peer_addrs` and derive their
+    # majority from its size, so a membership change applied concurrently
+    # (apply_add_node / propose_add_node grow @peers under @mu) can neither
+    # shrink the solicited set under the loop nor inflate the expected
+    # reply count past the number of senders spawned.
+    private def peer_snapshot : {Int64, Int64, Int64, Array(String)}
+      @mu.synchronize { {@current_term, @log.last_index, @log.last_term, @peers.values} }
+    end
+
+    # Wait for up to `count` reply signals, but never longer than
+    # VOTE_COLLECT_TIMEOUT_MS overall. Callers spawn exactly `count`
+    # senders on a channel buffered to `count`, so the wait normally ends
+    # when every sender has signalled; the deadline only fires when peers
+    # stall past send_rpc's own bounds, and late senders still drain into
+    # the buffer and exit.
+    private def collect_peer_replies(done : Channel(Nil), count : Int32) : Nil
+      deadline = Time.instant + VOTE_COLLECT_TIMEOUT_MS.milliseconds
+      count.times do
+        remaining = deadline - Time.instant
+        break if remaining <= 0.seconds
+        select
+        when done.receive
+        when timeout(remaining)
+          break
+        end
+      end
     end
 
     # ── RPC handlers ──────────────────────────────────────────────────────────

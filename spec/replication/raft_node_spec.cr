@@ -2109,3 +2109,99 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
   end
 end
+
+# Issue #99: request_pre_votes used to snapshot @peers for the solicit loop
+# but re-read @peers.size for the reply count. A peer added (apply_add_node)
+# while a pre-vote round was in flight therefore made the election fiber
+# wait for one more reply than was ever spawned, hanging forever. The
+# election fiber is the node's only election driver, so the node could
+# never campaign again. The fix captures the peer list once (solicit,
+# majority, and count all derive from it) and bounds the collection wait
+# at VOTE_COLLECT_TIMEOUT_MS.
+class RaftNodePreVotePeerAdditionTest < TPDBTest
+  @node : RaftNode?
+  @staller : TCPServer?
+  @node_port : Int32 = 0
+
+  def teardown
+    @node.try &.stop rescue nil
+    @staller.try &.close rescue nil
+  end
+
+  def test_vote_collect_timeout_bounds_a_round_but_allows_rpc_timeouts
+    assert VOTE_COLLECT_TIMEOUT_MS < ELECTION_TIMEOUT_MIN,
+      "vote collection must expire before the minimum election timeout"
+    assert VOTE_COLLECT_TIMEOUT_MS > RPC_CONNECT_TIMEOUT_MS + RPC_READ_TIMEOUT_MS,
+      "vote collection must outwait one full send_rpc round"
+  end
+
+  # A peer that accepts TCP but never replies to PreVoteRequest stalls
+  # every pre-vote round at the read timeout. While one round is stalled,
+  # a committed "add" entry grows @peers (the exact interleaving that
+  # used to hang the election fiber). The round must still conclude:
+  # observed as the node completing a later election cycle (becoming
+  # leader once the staller is replaced by a real node) instead of being
+  # pinned forever.
+  def test_peer_added_during_stalled_pre_vote_does_not_hang_election
+    staller = TCPServer.new("127.0.0.1", 0)
+    @staller = staller
+    stalled_port = staller.local_address.port
+    received = Atomic(Int32).new(0)
+    spawn do
+      begin
+        loop do
+          sock = staller.accept?
+          break unless sock
+          received.add(1)
+          spawn do
+            begin
+              sock.gets
+              sleep 30.seconds # never reply: send_rpc times out at 1s
+            rescue
+            ensure
+              sock.close rescue nil
+            end
+          end
+        end
+      rescue
+      end
+    end
+
+    db = TrashPandaDB::SQL::Database.new
+    @node_port = find_free_port
+    node = RaftNode.new("n1", "127.0.0.1:#{@node_port}",
+      ["n2=127.0.0.1:#{stalled_port}"],
+      sql_db: db)
+    @node = node
+    node.start
+
+    # Wait until the first election round has solicited the stalled peer.
+    assert wait_until(6000) { received.get >= 1 }, "pre-vote never solicited the stalled peer"
+
+    # Grow @peers mid-round via the wire: a committed "add" AppendEntries
+    # (term 1, leader_commit 1) from a fake leader. apply_add_node runs on
+    # the apply fiber and adds n3 while the pre-vote wait is outstanding.
+    add_entry = LogEntry.add_node(1_i64, 1_i64, "n3", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}")
+    wire = AppendEntries.new(1_i64, "fakeleader", 0_i64, 0_i64, [add_entry], 1_i64).to_wire
+    sock = TCPSocket.new("127.0.0.1", @node_port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.puts wire
+    assert sock.gets, "node did not ack the membership AppendEntries"
+    sock.close rescue nil
+
+    assert wait_until(6000) { node.members.has_key?("n3") },
+      "mid-round peer addition was not applied"
+
+    # The stalled round must conclude (bounded wait) and the node must
+    # keep cycling elections: each round solicits the stalled peer again,
+    # so the received count keeps growing. A wedged election fiber (the
+    # old extra done.receive) would freeze it at 1.
+    assert wait_until(14000) { received.get >= 3 },
+      "election fiber wedged after mid-pre-vote peer addition (received #{received.get})"
+
+    node.stop rescue nil
+    @node = nil
+    staller.close rescue nil
+    @staller = nil
+  end
+end
