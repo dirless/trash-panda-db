@@ -1873,6 +1873,10 @@ module TrashPandaDB::SQL
           r = eval_with_group(expr.right, group_rows, schema, binder)
           return nil.as(Value) if l.nil? || r.nil?
           (l.to_s + r.to_s).as(Value)
+        when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod
+          r = eval_with_group(expr.right, group_rows, schema, binder)
+          return nil.as(Value) if l.nil? || r.nil?
+          eval_arithmetic(expr.op, l, r)
         else
           r = eval_with_group(expr.right, group_rows, schema, binder)
           cmp_result(expr.op, l, r)
@@ -2332,7 +2336,7 @@ module TrashPandaDB::SQL
         r = eval_expr(expr.right, row, schema, binder, excluded_row)
         return nil.as(Value) if l.nil? || r.nil?
         (l.to_s + r.to_s).as(Value)
-      when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div
+      when AST::BinOp::Op::Add, AST::BinOp::Op::Sub, AST::BinOp::Op::Mul, AST::BinOp::Op::Div, AST::BinOp::Op::Mod
         l = eval_expr(expr.left, row, schema, binder, excluded_row)
         r = eval_expr(expr.right, row, schema, binder, excluded_row)
         return nil.as(Value) if l.nil? || r.nil?
@@ -2363,6 +2367,9 @@ module TrashPandaDB::SQL
         when AST::BinOp::Op::Div
           return nil.as(Value) if ri == 0_i64
           (li // ri).as(Value)  # integer division (truncate toward negative infinity)
+        when AST::BinOp::Op::Mod
+          return nil.as(Value) if ri == 0_i64
+          (li - (li.to_f64 / ri).trunc.to_i64 * ri).as(Value)
         else nil.as(Value)
         end
       else
@@ -2383,6 +2390,9 @@ module TrashPandaDB::SQL
         when AST::BinOp::Op::Div
           return nil.as(Value) if rf == 0.0
           (lf / rf).as(Value)
+        when AST::BinOp::Op::Mod
+          return nil.as(Value) if rf == 0.0
+          (lf - (lf / rf).trunc * rf).as(Value)
         else nil.as(Value)
         end
       end

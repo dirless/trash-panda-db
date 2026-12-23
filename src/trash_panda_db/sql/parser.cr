@@ -786,6 +786,9 @@ module TrashPandaDB::SQL
         when TokenKind::Slash
           advance
           left = AST::BinOp.new(AST::BinOp::Op::Div, left, parse_unary)
+        when TokenKind::Percent
+          advance
+          left = AST::BinOp.new(AST::BinOp::Op::Mod, left, parse_unary)
         else
           break
         end
@@ -964,6 +967,10 @@ module TrashPandaDB::SQL
         AST::Param.new(idx)
       when TokenKind::KwNull
         advance; AST::Lit.new(nil.as(Value))
+      when TokenKind::KwTrue
+        advance; AST::Lit.new(1_i64.as(Value))
+      when TokenKind::KwFalse
+        advance; AST::Lit.new(0_i64.as(Value))
       when TokenKind::IntLit
         tok = advance; AST::Lit.new(tok.value.to_i64.as(Value))
       when TokenKind::FloatLit
@@ -1167,7 +1174,7 @@ module TrashPandaDB::SQL
            TokenKind::KwVacuum, TokenKind::KwJoin, TokenKind::KwLeft,
            TokenKind::KwInner, TokenKind::KwOuter, TokenKind::KwCross,
            TokenKind::KwBetween, TokenKind::KwGroup, TokenKind::KwHaving,
-           TokenKind::KwIn
+           TokenKind::KwIn, TokenKind::KwTrue, TokenKind::KwFalse
         true
       else
         false
