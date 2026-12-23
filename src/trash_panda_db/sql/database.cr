@@ -4577,14 +4577,37 @@ module TrashPandaDB::SQL
         when Nil     then "NULL"
         when String  then "'#{expr.val.as(String).gsub("'", "''")}'"
         when Int64   then expr.val.to_s
-        when Float64 then expr.val.to_s
+        when Float64
+          if expr.val.as(Float64).finite?
+            expr.val.to_s
+          else
+            raise DB::Error.new("non-finite float literal in DEFAULT expression")
+          end
         when Bool    then expr.val.as(Bool) ? "1" : "0"
-        else "NULL"
+        when Bytes
+          "X'#{expr.val.as(Bytes).hexstring}'"
+        else
+          raise DB::Error.new("unsupported literal in DEFAULT expression: #{expr.val.class}")
         end
+      when AST::Param
+        raise DB::Error.new("parameter placeholder in DEFAULT expression")
       when AST::FnCall
-        "#{expr.fn}(#{expr.args.map { |a| expr_to_sql(a) }.join(",")})"
+        if ct = expr.cast_type
+          raise DB::Error.new("CAST requires exactly one argument in DEFAULT expression") unless expr.args.size == 1
+          "CAST(#{expr_to_sql(expr.args[0])} AS #{ct})"
+        else
+          "#{expr.fn}(#{expr.args.map { |a| expr_to_sql(a) }.join(",")})"
+        end
+      when AST::Star
+        "*"
+      when AST::QualifiedStar
+        "#{quote_ident(expr.tbl)}.*"
       when AST::ColRef
-        expr.tbl ? "#{expr.tbl}.#{expr.col}" : expr.col
+        tbl = ""
+        if t = expr.tbl
+          tbl = "#{quote_ident(t)}."
+        end
+        "#{tbl}#{quote_ident(expr.col, expr.quoted)}"
       when AST::BinOp
         op = case expr.op
         when .concat? then "||"
@@ -4596,12 +4619,105 @@ module TrashPandaDB::SQL
         when .gt?     then ">"
         when .le?     then "<="
         when .ge?     then ">="
-        else "?"
+        when .add?    then "+"
+        when .sub?    then "-"
+        when .mul?    then "*"
+        when .div?    then "/"
+        when .mod?    then "%"
+        when .bit_and? then "&"
+        when .bit_or?  then "|"
+        when .shl?     then "<<"
+        when .shr?     then ">>"
         end
         "(#{expr_to_sql(expr.left)}#{op}#{expr_to_sql(expr.right)})"
+      when AST::BitNot
+        "(~#{expr_to_sql(expr.expr)})"
+      when AST::IsNull
+        expr.negated ? "(#{expr_to_sql(expr.expr)} IS NOT NULL)" : "(#{expr_to_sql(expr.expr)} IS NULL)"
+      when AST::LikeExpr
+        kw = expr.glob ? "GLOB" : (expr.regexp ? "REGEXP" : "LIKE")
+        neg = expr.negated ? "NOT " : ""
+        sql = "(#{expr_to_sql(expr.expr)} #{neg}#{kw} #{expr_to_sql(expr.pattern)}"
+        sql += " ESCAPE #{expr_to_sql(expr.escape.not_nil!)}" if esc = expr.escape
+        "#{sql})"
+      when AST::InExpr
+        neg = expr.negated ? "NOT " : ""
+        if sq = expr.subquery
+          "(#{expr_to_sql(expr.expr)} #{neg}IN (#{select_to_sql(sq)}))"
+        else
+          "(#{expr_to_sql(expr.expr)} #{neg}IN (#{expr.values.map { |v| expr_to_sql(v) }.join(",")}))"
+        end
+      when AST::CaseExpr
+        sql = String.build { |io|
+          io << "CASE"
+          io << " #{expr_to_sql(expr.operand.not_nil!)}" if op = expr.operand
+          expr.whens.each do |cond, result|
+            io << " WHEN #{expr_to_sql(cond)} THEN #{expr_to_sql(result)}"
+          end
+          io << " ELSE #{expr_to_sql(expr.else_expr.not_nil!)}" if e = expr.else_expr
+          io << " END"
+        }
+        "(#{sql})"
+      when AST::Subquery
+        "(#{select_to_sql(expr.stmt)})"
+      when AST::WindowExpr
+        raise DB::Error.new("window function in DEFAULT expression")
       else
-        "NULL"
+        raise DB::Error.new("unsupported expression in DEFAULT expression: #{expr.class}")
       end
+    end
+
+    private def quote_ident(name : String, quoted : Bool = false) : String
+      return name unless quoted || !name.matches?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+      "\"#{name.gsub("\"", "\"\"")}\""
+    end
+
+    private def select_to_sql(sel : AST::Select) : String
+      sql = String.build { |io|
+        io << "SELECT"
+        io << " DISTINCT" if sel.distinct
+        io << " "
+        io << sel.sel_cols.map { |sc|
+          s = expr_to_sql(sc.expr)
+          s += " AS #{quote_ident(sc.alias_name.not_nil!)}" if sc.alias_name
+          s
+        }.join(", ")
+        if fsq = sel.from_subquery
+          io << " FROM (#{select_to_sql(fsq)})"
+          io << " AS #{quote_ident(sel.from_alias.not_nil!)}" if sel.from_alias
+        elsif ft = sel.from_tbl
+          io << " FROM #{quote_ident(ft)}"
+          io << " AS #{quote_ident(sel.from_alias.not_nil!)}" if sel.from_alias
+          sel.joins.each do |j|
+            kw = case j.join_type
+                 when .inner? then "INNER JOIN"
+                 when .left?  then "LEFT JOIN"
+                 when .right? then "RIGHT JOIN"
+                 when .full?  then "FULL JOIN"
+                 when .cross? then "CROSS JOIN"
+                 end
+            io << " #{kw} #{quote_ident(j.tbl)}"
+            io << " AS #{quote_ident(j.alias_name.not_nil!)}" if j.alias_name
+            io << " ON #{expr_to_sql(j.on_expr.not_nil!)}" if j.on_expr
+          end
+        end
+        io << " WHERE #{expr_to_sql(sel.where_expr.not_nil!)}" if sel.where_expr
+        io << " GROUP BY #{sel.group_by.map { |e| expr_to_sql(e) }.join(", ")}" unless sel.group_by.empty?
+        io << " HAVING #{expr_to_sql(sel.having_expr.not_nil!)}" if sel.having_expr
+        unless sel.order_by.empty?
+          io << " ORDER BY #{sel.order_by.map { |oi|
+            s = expr_to_sql(oi.expr)
+            s += oi.asc ? " ASC" : " DESC"
+            if nf = oi.nulls_first
+              s += nf ? " NULLS FIRST" : " NULLS LAST"
+            end
+            s
+          }.join(", ")}"
+        end
+        io << " LIMIT #{expr_to_sql(sel.limit_expr.not_nil!)}" if sel.limit_expr
+        io << " OFFSET #{expr_to_sql(sel.offset_expr.not_nil!)}" if sel.offset_expr
+      }
+      sql
     end
   end
 end
