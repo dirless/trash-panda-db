@@ -486,7 +486,7 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   def test_index_key_empty_string_column_round_trips_rowid
     key = RC.encode_index_key("".as(TrashPandaDB::SQL::Value), -7_i64)
     assert_equal(-7_i64, RC.decode_index_rowid(key))
-    assert_equal Bytes[0_u8].to_a, RC.encode_index_prefix("".as(TrashPandaDB::SQL::Value)).to_a
+    assert_equal Bytes[0x20_u8, 0_u8, 0_u8].to_a, RC.encode_index_prefix("".as(TrashPandaDB::SQL::Value)).to_a
   end
 
   def test_index_key_multi_column_prefix_of_first_column_only
