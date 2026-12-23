@@ -1755,46 +1755,22 @@ module TrashPandaDB::SQL
           current_rows = Array(Row).new
           join_parts[0][2].scan { |_, v| current_rows << codec.decode(v) }
 
+          # All partial schemas and decoded right rows up front: each inner
+          # table is scanned and decoded exactly once per join execution
+          # (previously once per outer row), and each prefix schema is
+          # built once instead of being rebuilt inside the row loops.
+          partial_schemas = partial_join_schemas(join_parts)
+          right_entries = join_right_rows(join_parts)
+
           # Expand through each JOIN
           stmt.joins.each_with_index do |join, i|
-            _, j_schema2, j_bt2 = join_parts[i + 1]
+            _, j_schema2, _ = join_parts[i + 1]
             j_cols = j_schema2.cols.size
-            partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
+            partial_schema = partial_schemas[i + 1]
 
-            next_rows = Array(Row).new
             right_preserved = join.join_type == AST::JoinClause::Type::Right || join.join_type == AST::JoinClause::Type::Full
             left_preserved = join.join_type == AST::JoinClause::Type::Left || join.join_type == AST::JoinClause::Type::Full
-            matched_right_keys = Set(Bytes).new if right_preserved
-            current_rows.each do |cur_row|
-              matched = false
-              j_bt2.scan do |j_key, v2|
-                j_row = codec.decode(v2)
-                combined = cur_row + j_row
-                on_ok = if on_expr = join.on_expr
-                  truthy?(eval_expr(on_expr, combined, partial_schema, binder))
-                else
-                  true
-                end
-                next unless on_ok
-                matched = true
-                matched_right_keys.try(&.add(j_key.dup))
-                next_rows << combined
-              end
-              if !matched && left_preserved
-                next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
-              end
-            end
-            if right_preserved
-              # NULL-extend every right row never matched in this step. The
-              # accumulated side is all join parts before this one, so its
-              # width is the partial schema minus this join's columns.
-              left_cols = partial_schema.cols.size - j_cols
-              j_bt2.scan do |j_key, v2|
-                next if matched_right_keys.not_nil!.includes?(j_key)
-                next_rows << Array(Value).new(left_cols, nil.as(Value)) + codec.decode(v2)
-              end
-            end
-            current_rows = next_rows
+            current_rows = join_step(join, current_rows, right_entries[i], j_cols, partial_schema, binder, left_preserved, right_preserved)
           end
 
           # Apply WHERE
@@ -1991,22 +1967,25 @@ module TrashPandaDB::SQL
         target_pairs = [] of Tuple(Int64, Row)
         bt.scan { |k, v| target_pairs << {codec.decode_key(k), codec.decode(v)} }
 
+        # Schemas and decoded FROM rows built once for the whole statement,
+        # not once per target row.
+        partial_schemas = partial_join_schemas(join_parts)
+        right_entries = join_right_rows(join_parts)
+        probes = stmt.from_joins.map_with_index do |join, i|
+          build_join_probe(join, right_entries[i], join_parts, partial_schemas, i + 1)
+        end
+
         target_pairs.each do |rowid, target_row|
           current = [target_row] of Row
           stmt.from_joins.each_with_index do |join, i|
-            _, _, j_bt2 = join_parts[i + 1]
-            partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
+            partial_schema = partial_schemas[i + 1]
             next_rows = [] of Row
             current.each do |cur_row|
-              j_bt2.scan do |_, v2|
-                j_row = codec.decode(v2)
-                combined = cur_row + j_row
-                on_ok = if on_expr = join.on_expr
-                  truthy?(eval_expr(on_expr, combined, partial_schema, binder))
-                else
-                  true
-                end
-                next_rows << combined if on_ok
+              j_cols = join_parts[i + 1][1].cols.size
+              probe_join_candidates(probes[i], cur_row) do |entry|
+                combined = cur_row + entry.row
+                next unless on_ok?(join, combined, partial_schema, binder)
+                next_rows << combined
               end
             end
             current = next_rows
@@ -2119,6 +2098,13 @@ module TrashPandaDB::SQL
         joined_schema = build_joined_schema(join_parts.map { |a, s, _| {a, s} })
 
         seen_keys = Set(Int64).new
+        # Schemas and decoded USING rows built once for the whole statement,
+        # not once per target row.
+        partial_schemas = partial_join_schemas(join_parts)
+        right_entries = join_right_rows(join_parts)
+        probes = stmt.using_joins.map_with_index do |join, i|
+          build_join_probe(join, right_entries[i], join_parts, partial_schemas, i + 1)
+        end
         bt.scan do |k, v|
           rowid = codec.decode_key(k)
           next if seen_keys.includes?(rowid)
@@ -2126,19 +2112,13 @@ module TrashPandaDB::SQL
           current = [target_row] of Row
 
           stmt.using_joins.each_with_index do |join, i|
-            _, _, j_bt2 = join_parts[i + 1]
-            partial_schema = build_joined_schema(join_parts[0..i + 1].map { |a, s, _| {a, s} })
+            partial_schema = partial_schemas[i + 1]
             next_rows = [] of Row
             current.each do |cur_row|
-              j_bt2.scan do |_, v2|
-                j_row = codec.decode(v2)
-                combined = cur_row + j_row
-                on_ok = if on_expr = join.on_expr
-                  truthy?(eval_expr(on_expr, combined, partial_schema, binder))
-                else
-                  true
-                end
-                next_rows << combined if on_ok
+              probe_join_candidates(probes[i], cur_row) do |entry|
+                combined = cur_row + entry.row
+                next unless on_ok?(join, combined, partial_schema, binder)
+                next_rows << combined
               end
             end
             current = next_rows
@@ -2226,6 +2206,308 @@ module TrashPandaDB::SQL
         schema.cols.map { |c| ColSchema.new("#{tbl_alias}.#{c.name}", c.type_str, c.not_null) }
       }
       TableSchema.new("_join_", combined_cols, [] of String)
+    end
+
+    # One decoded inner-table row plus its btree key (key retained for
+    # RIGHT/FULL outer-join bookkeeping).
+    private record JoinEntry, key : Bytes, row : Row
+
+    # A pre-built join probe: either the full decoded right side (nested
+    # loop) or a hash index over a smaller side (equi-join) keyed by the
+    # canonical hash-join key of the right column(s).
+    private class JoinProbe
+      getter entries : Array(JoinEntry)
+      getter hash : Hash(String, Array(JoinEntry))?
+      getter left_idxs : Array(Int32)
+      getter right_idxs : Array(Int32)
+
+      def initialize(@entries : Array(JoinEntry), @hash : Hash(String, Array(JoinEntry))?, @left_idxs : Array(Int32), @right_idxs : Array(Int32))
+      end
+    end
+
+    # Prefix schemas for every join step: result[i] is the joined schema of
+    # join_parts[0..i]. Built once per statement instead of per outer row.
+    private def partial_join_schemas(join_parts : Array(Tuple(String, TableSchema, Storage::BTree))) : Array(TableSchema)
+      (0...join_parts.size).map do |i|
+        build_joined_schema(join_parts[0..i].map { |a, s, _| {a, s} })
+      end
+    end
+
+    # Scan and decode every join partner table exactly once per join
+    # execution. Result[i] holds the decoded rows of join_parts[i+1].
+    private def join_right_rows(join_parts : Array(Tuple(String, TableSchema, Storage::BTree))) : Array(Array(JoinEntry))
+      codec = Storage::RowCodec
+      join_parts[1..].map do |_, _, bt2|
+        entries = Array(JoinEntry).new
+        bt2.scan { |k, v| entries << JoinEntry.new(k.dup, codec.decode(v)) }
+        entries
+      end
+    end
+
+    # Indices into the partial joined schema (prefix of join_parts up to
+    # and including the newly joined table) for a column reference. The
+    # resolution mirrors eval_col_ref: qualified "alias.col" first, then the
+    # unique unqualified match (raising the same ambiguity error). A
+    # reference to a table outside the prefix raises "no such column", which
+    # the equi-join detector treats as "not a hashable equality".
+    private def join_col_index(schema : TableSchema, expr : AST::ColRef) : Int32
+      if tbl = expr.tbl
+        qualified = "#{tbl}.#{expr.col}"
+        if idx = schema.cols.index { |c| c.name == qualified }
+          return idx
+        end
+      end
+      schema.col_index(expr.col)
+    end
+
+    # Extract equi-join equalities `left_col = right_col` from an ON
+    # expression. Only a top-level `=` (or `col = col AND ...`) whose two
+    # sides are column references, one belonging to the accumulated prefix
+    # and one to the newly joined table, qualify. Returns nil when no
+    # usable equality exists (plain nested loop). NULL never matches under
+    # `=` semantics, so NULL keys are excluded by the hash itself. Returns
+    # {prefix idxs, right-table idxs} where prefix idxs are absolute
+    # positions in the partial schema and right idxs are positions within
+    # the right rows.
+    private def equi_join_keys(on_expr : AST::Expr?, partial_schema : TableSchema, left_width : Int32) : Tuple(Array(Int32), Array(Int32))?
+      return nil unless on_expr
+      pairs = Array(Tuple(Int32, Int32)).new
+      collect_equi_pairs(on_expr, partial_schema, left_width, pairs)
+      return nil if pairs.empty?
+      # A prefix column referenced by two equalities would need the hash
+      # key built from one column matched against two right columns; keep
+      # the mapping one-to-one by dropping later duplicates per side.
+      seen_left = Set(Int32).new
+      seen_right = Set(Int32).new
+      left_idxs = [] of Int32
+      right_idxs = [] of Int32
+      pairs.each do |l, r|
+        next if seen_left.includes?(l) || seen_right.includes?(r)
+        seen_left << l
+        seen_right << r
+        left_idxs << l
+        right_idxs << r
+      end
+      return nil if left_idxs.empty?
+      {left_idxs, right_idxs}
+    end
+
+    private def collect_equi_pairs(expr : AST::Expr, partial_schema : TableSchema, left_width : Int32, pairs : Array(Tuple(Int32, Int32))) : Nil
+      case expr
+      when AST::BinOp
+        if expr.op == AST::BinOp::Op::And
+          collect_equi_pairs(expr.left, partial_schema, left_width, pairs)
+          collect_equi_pairs(expr.right, partial_schema, left_width, pairs)
+        elsif expr.op == AST::BinOp::Op::Eq
+          l = expr.left.as?(AST::ColRef)
+          r = expr.right.as?(AST::ColRef)
+          if l && r
+            begin
+              li = join_col_index(partial_schema, l)
+              ri = join_col_index(partial_schema, r)
+            rescue DB::Error
+              return
+            end
+            # One side must be in the accumulated prefix, the other in the
+            # newly joined (right) table.
+            if li < left_width && ri >= left_width
+              pairs << {li, ri - left_width}
+            elsif ri < left_width && li >= left_width
+              pairs << {ri, li - left_width}
+            end
+          end
+        end
+      end
+    end
+
+    # Canonical string key for hash-join equality, consistent with
+    # compare_values semantics: numerics compare across Int64/Float64/Bool
+    # (so 1, 1.0 and true share a key), TEXT ranks above numerics, BLOBs
+    # rank above TEXT, and NULL never matches (nil keys are not inserted).
+    private def join_hash_key(vals : Array(Value)) : String?
+      return nil if vals.any?(&.nil?)
+      String.build do |io|
+        vals.each_with_index do |v, i|
+          io << '#' << i << ':'
+          case v
+          when Bool
+            io << 'n' << (v ? "1" : "0")
+          when Int64
+            io << 'n' << v.to_s
+          when Float64
+            if v.finite? && v == v.trunc && v.abs < 9.223372036854776e18
+              io << 'n' << v.to_i64.to_s
+            else
+              io << 'n' << v.to_s
+            end
+          when String
+            io << 't' << v.size << ':' << v
+          else
+            b = v.as(Bytes)
+            io << 'b' << b.size << ':'
+            io.write(b)
+          end
+        end
+      end
+    end
+
+    # Build the probe for one join step: a hash index over the right
+    # entries for an equi-join, or the raw entries for a nested loop.
+    # (SELECT chooses the smaller side to hash in join_step; UPDATE/DELETE
+    # probe per target row, so the right side is always the built side.)
+    private def build_join_probe(join : AST::JoinClause, right : Array(JoinEntry), join_parts : Array(Tuple(String, TableSchema, Storage::BTree)), partial_schemas : Array(TableSchema), part_idx : Int32) : JoinProbe
+      left_width = partial_schemas[part_idx].cols.size - join_parts[part_idx][1].cols.size
+      keys = equi_join_keys(join.on_expr, partial_schemas[part_idx], left_width)
+      unless keys
+        return JoinProbe.new(right, nil, [] of Int32, [] of Int32)
+      end
+      left_idxs, right_idxs = keys
+      hash = Hash(String, Array(JoinEntry)).new
+      right.each do |entry|
+        vals = right_idxs.map { |ri| entry.row[ri]? || nil.as(Value) }
+        k = join_hash_key(vals)
+        next unless k
+        (hash[k] ||= [] of JoinEntry) << entry
+      end
+      JoinProbe.new(right, hash, left_idxs, right_idxs)
+    end
+
+    # Yield candidate right entries for one accumulated row: the matching
+    # hash bucket for an equi-join probe, or every entry for a nested loop.
+    private def probe_join_candidates(probe : JoinProbe, cur_row : Row) : Nil
+      if h = probe.hash
+        vals = probe.left_idxs.map { |li| cur_row[li]? || nil.as(Value) }
+        k = join_hash_key(vals)
+        return unless k
+        bucket = h[k]?
+        return unless bucket
+        bucket.each { |entry| yield entry }
+      else
+        probe.entries.each { |entry| yield entry }
+      end
+    end
+
+    private def on_ok?(join : AST::JoinClause, combined : Row, schema : TableSchema, binder : ParamBinder) : Bool
+      if on_expr = join.on_expr
+        truthy?(eval_expr(on_expr, combined, schema, binder))
+      else
+        true
+      end
+    end
+
+    # One SELECT join step over already-decoded right entries, with full
+    # LEFT/RIGHT/FULL preservation. An equi-join ON clause is hash-joined
+    # on the smaller side: both the accumulated rows and the right entries
+    # are counted, and the smaller is hashed. Output order is preserved:
+    # matched rows follow accumulated-row order (and right-table order
+    # within a bucket), NULL-extended left rows stay in place, and
+    # unmatched right rows are appended in table order.
+    private def join_step(join : AST::JoinClause, current_rows : Array(Row), right : Array(JoinEntry), j_cols : Int32, partial_schema : TableSchema, binder : ParamBinder, left_preserved : Bool, right_preserved : Bool) : Array(Row)
+      left_width = partial_schema.cols.size - j_cols
+      keys = equi_join_keys(join.on_expr, partial_schema, left_width)
+
+      if keys && current_rows.size > right.size && right.size > 0
+        # Accumulated side is larger: hash it (the smaller side) and probe
+        # with each right entry. Output order must still follow the
+        # accumulated side, so matches are collected per right entry and
+        # re-emitted row-major afterwards.
+        left_idxs, right_idxs = keys
+        hash = Hash(String, Array(Tuple(Int32, Row))).new
+        current_rows.each_with_index do |row, idx|
+          vals = left_idxs.map { |li| row[li]? || nil.as(Value) }
+          k = join_hash_key(vals)
+          next unless k
+          (hash[k] ||= [] of Tuple(Int32, Row)) << {idx, row}
+        end
+        matched_right = Array(Bool).new(right.size, false)
+        matched_left = Array(Bool).new(current_rows.size, false)
+        by_left = Array(Array(Row)).new(current_rows.size) { [] of Row }
+        right.each_with_index do |entry, ridx|
+          vals = right_idxs.map { |ri| entry.row[ri]? || nil.as(Value) }
+          k = join_hash_key(vals)
+          next unless k
+          bucket = hash[k]?
+          next unless bucket
+          bucket.each do |lidx, cur_row|
+            combined = cur_row + entry.row
+            next unless on_ok?(join, combined, partial_schema, binder)
+            matched_right[ridx] = true
+            matched_left[lidx] = true
+            by_left[lidx] << combined
+          end
+        end
+        next_rows = Array(Row).new
+        current_rows.each_with_index do |cur_row, idx|
+          if matched_left[idx]
+            next_rows.concat(by_left[idx])
+          elsif left_preserved
+            next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
+          end
+        end
+        if right_preserved
+          right.each_with_index do |entry, ridx|
+            next if matched_right[ridx]
+            next_rows << Array(Value).new(left_width, nil.as(Value)) + entry.row
+          end
+        end
+        return next_rows
+      end
+
+      # Nested-loop probe over cached entries, accelerated by a hash index
+      # on the right side for equi-joins (right side is the smaller/equal
+      # side here, or empty). Buckets carry the right-row index so
+      # RIGHT/FULL bookkeeping stays O(1) per match.
+      buckets = nil.as(Hash(String, Array(Tuple(Int32, JoinEntry)))?)
+      left_idxs = [] of Int32
+      if keys
+        left_idxs, right_idxs = keys
+        h = Hash(String, Array(Tuple(Int32, JoinEntry))).new
+        right.each_with_index do |entry, ridx|
+          vals = right_idxs.map { |ri| entry.row[ri]? || nil.as(Value) }
+          k = join_hash_key(vals)
+          next unless k
+          (h[k] ||= [] of Tuple(Int32, JoinEntry)) << {ridx, entry}
+        end
+        buckets = h
+      end
+      next_rows = Array(Row).new
+      matched_right = Array(Bool).new(right.size, false) if right_preserved
+      current_rows.each do |cur_row|
+        matched = false
+        if buckets
+          vals = left_idxs.map { |li| cur_row[li]? || nil.as(Value) }
+          k = join_hash_key(vals)
+          bucket = k ? buckets.not_nil![k]? : nil
+          bucket.try &.each do |ridx, entry|
+            combined = cur_row + entry.row
+            next unless on_ok?(join, combined, partial_schema, binder)
+            matched = true
+            matched_right.not_nil![ridx] = true if right_preserved
+            next_rows << combined
+          end
+        else
+          right.each_with_index do |entry, ridx|
+            combined = cur_row + entry.row
+            next unless on_ok?(join, combined, partial_schema, binder)
+            matched = true
+            matched_right.not_nil![ridx] = true if right_preserved
+            next_rows << combined
+          end
+        end
+        if !matched && left_preserved
+          next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
+        end
+      end
+      if right_preserved
+        # NULL-extend every right row never matched in this step. The
+        # accumulated side is all join parts before this one, so its
+        # width is the partial schema minus this join's columns.
+        right.each_with_index do |entry, ridx|
+          next if matched_right.not_nil![ridx]
+          next_rows << Array(Value).new(left_width, nil.as(Value)) + entry.row
+        end
+      end
+      next_rows
     end
 
     # Returns the btree key for a simple "int_pk_col = value" WHERE predicate.
