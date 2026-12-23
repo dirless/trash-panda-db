@@ -136,6 +136,31 @@ class TrashPandaDBStoragePagerCacheBoundTest < TPDBTest
     end
   end
 
+  def test_checkpoint_refreshes_cached_page_without_aliasing_wal_bytes
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0_u8)
+      buf[0] = 1_u8
+      pager.write_page(1_u32, buf)
+      pager.commit
+      pager.checkpoint
+      assert_equal 1_u8, pager.read_page(1_u32)[0]
+      assert_equal 1_u32, pager.cache_size
+
+      buf = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE, 0_u8)
+      buf[0] = 2_u8
+      pager.wal.write_page(1_u32, buf)
+      pager.wal.commit
+      wal_bytes = pager.wal.committed[1_u32]
+      pager.checkpoint
+      assert_equal 2_u8, pager.read_page(1_u32)[0]
+
+      wal_bytes[0] = 3_u8
+      assert_equal 2_u8, pager.read_page(1_u32)[0]
+      pager.close
+    end
+  end
+
   def test_in_memory_mode_never_populates_evictable_cache_and_data_survives
     pager = TrashPandaDB::Storage::Pager.new(nil)
     count = (MAX + 16).to_i
