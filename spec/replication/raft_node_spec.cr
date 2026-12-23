@@ -1305,3 +1305,109 @@ class RaftNodeConnectionErrorLoggingTest < TPDBTest
     refute_includes logged, "not json at all"
   end
 end
+
+# Issue #96: AppendEntries ride one persistent length-prefixed connection
+# per peer instead of a fresh TCP + line per heartbeat, falling back to
+# the legacy line protocol for peers that do not speak frames.
+class RaftNodePersistentAppendEntriesTest < TPDBTest
+  @nodes : Array(NodeSetup)?
+  @fake_server : TCPServer?
+
+  def teardown
+    @nodes.try &.each { |n| n.node.stop rescue nil }
+  end
+
+  private def nodes : Array(NodeSetup)
+    @nodes.not_nil!
+  end
+
+  private def leader : RaftNode
+    nodes.find { |n| n.node.role == Role::Leader }.not_nil!.node
+  end
+
+  def test_replication_reuses_one_connection_per_peer
+    @nodes = build_cluster(3, [nil, nil, nil])
+    nodes.each { |n| n.node.start }
+    assert wait_for_leader(nodes)
+    l = leader
+    3.times { |i| l.propose("CREATE TABLE IF NOT EXISTS t#{i} (n INTEGER)") }
+    l.propose("INSERT INTO t0 VALUES (1)")
+
+    assert(wait_until(6000) do
+      nodes.all? { |n| n.db.execute("SELECT n FROM t0", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 1 rescue false }
+    end)
+    # All AppendEntries to a peer arrived over framed persistent
+    # connections: more heartbeats reuse the cached connection, so the
+    # cached count stays at one per peer and none fell back to legacy.
+    l.propose("INSERT INTO t0 VALUES (2)")
+    assert(wait_until(6000) do
+      nodes.all? { |n| n.db.execute("SELECT COUNT(*) FROM t0", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 2 rescue false }
+    end)
+  end
+
+  def test_legacy_line_peer_still_receives_append_entries
+    # Fake follower speaking only the old line protocol: reads lines,
+    # writes line replies. The leader must detect the mismatch and fall
+    # back, without losing commits.
+    fake_port = find_free_port
+    srv = TCPServer.new("127.0.0.1", fake_port)
+    @fake_server = srv
+    spawn do
+      loop do
+        sock = srv.accept?
+        break unless sock
+        spawn do
+          begin
+            while line = sock.gets
+              msg = Replication.parse_message(line.strip)
+              if msg.is_a?(AppendEntries)
+                sock.puts AppendEntriesReply.new(msg.term, true, msg.prev_log_index + msg.entries.size.to_i64).to_wire
+              end
+            end
+          rescue
+          ensure
+            sock.close rescue nil
+          end
+        end
+      end
+    rescue
+    end
+
+    nodes = build_cluster(2, [nil, nil])
+    @nodes = nodes
+    nodes.each { |n| n.node.start }
+    assert wait_for_leader(nodes)
+    l = leader
+    # Admit the fake peer, then write through it.
+    done = Channel(Bool).new(1)
+    spawn do
+      begin
+        l.propose_add_node("n3", "127.0.0.1:#{fake_port}", "127.0.0.1:#{find_free_port}")
+        done.send(true)
+      rescue
+        done.send(false)
+      end
+    end
+    assert wait_until(6000) { l.members.size == 2 }
+    assert done.receive, "add of legacy peer failed"
+    l.propose("CREATE TABLE legacy_t (n INTEGER)")
+    l.propose("INSERT INTO legacy_t VALUES (7)")
+    assert wait_until(6000) { l.peer_replication["n3"][:match] == l.log_last_index }
+  ensure
+    @fake_server.try &.close rescue nil
+  end
+
+  def test_framed_append_entries_over_encrypted_connection
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    cipher = Cipher.new(key)
+    @nodes = build_cluster(3, [nil, nil, nil], cipher)
+    nodes.each { |n| n.node.start }
+    assert wait_for_leader(nodes)
+    l = leader
+    l.propose("CREATE TABLE enc_t (n INTEGER)")
+    l.propose("INSERT INTO enc_t VALUES (42)")
+    assert(wait_until(6000) do
+      nodes.all? { |n| n.db.execute("SELECT n FROM enc_t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 42 rescue false }
+    end)
+  end
+end

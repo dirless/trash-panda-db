@@ -28,6 +28,17 @@ module TrashPandaDB::Replication
   # one snapshot chunk, and send_rpc on the other side times its read out at
   # the same 1s, so a longer budget here only delays cleanup.
   private RAFT_REPLY_WRITE_TIMEOUT_MS = 1000
+  # Length-prefixed framing for persistent AppendEntries connections (issue
+  # #96): [4-byte BE length][payload]. Payload is the wire bytes as today
+  # (JSON, or raw AEAD ciphertext when a cipher is configured -- no base64
+  # layer, unlike the legacy line protocol). The first length byte doubles
+  # as the mode discriminator on a fresh connection: it is 0x00 for any
+  # frame under 16 MiB, a byte JSON ('{') and base64 ciphertext never
+  # start with, so one accept loop can serve framed persistent clients
+  # and legacy one-request-per-connection clients on the same port.
+  private MAX_FRAME_SIZE         = 16_777_215
+  private FRAME_PROBE_TIMEOUT_MS =        500
+  private FRAME_IDLE_TIMEOUT     = 30.seconds
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -69,6 +80,21 @@ module TrashPandaDB::Replication
     getter last_included_term : Int64
 
     def initialize(@last_included_index : Int64, @last_included_term : Int64); end
+  end
+
+  # One persistent framed connection to a peer, carrying sequential
+  # AppendEntries RPCs. `mu` serializes the single in-flight request, so
+  # request/response correlation needs no ids: a reply always belongs to
+  # the request the lock holder just wrote. `legacy` is set once this
+  # connection falls back to one-shot line mode (see send_append_entries).
+  class PeerConnection
+    getter sock : TCPSocket
+    getter mu : Mutex
+    property legacy : Bool
+
+    def initialize(@sock : TCPSocket, @legacy : Bool = false)
+      @mu = Mutex.new
+    end
   end
 
   class RaftNode
@@ -131,6 +157,21 @@ module TrashPandaDB::Replication
     # return false instead of blocking until their deadline on a node
     # whose apply loop will never signal again.
     @applied_stopped : Bool
+    # Persistent framed connections for the AppendEntries hot path, keyed by
+    # peer address. One RPC in flight per connection (guarded by the
+    # connection's own mutex); replicate_to already serializes per peer via
+    # @replicating, so the lock is uncontended in practice.
+    @peer_conns : Hash(String, PeerConnection)
+    @peer_conns_mu : Mutex
+    # Accepted sockets, closed by stop() so a restarted node (same process
+    # or not) cannot keep answering on a zombie connection from its
+    # previous incarnation: peer senders see EOF and reconnect.
+    @accepted_socks : Set(TCPSocket)
+    @accepted_mu : Mutex
+    # Addresses that failed a first framed attempt but answered legacy
+    # line RPCs (old builds, test fakes): stick to per-RPC legacy for them
+    # instead of paying a probe timeout on every heartbeat.
+    @legacy_peers : Set(String)
 
     # peers:        Array of "node_id=host:raft_port"
     # client_peers: Hash of node_id => "host:client_port" (for write forwarding)
@@ -196,6 +237,11 @@ module TrashPandaDB::Replication
       @applied_waiters    = [] of Tuple(Int64, Channel(Nil))
       @applied_waiters_mu = Mutex.new
       @applied_stopped    = false
+      @peer_conns = Hash(String, PeerConnection).new
+      @peer_conns_mu = Mutex.new
+      @accepted_socks = Set(TCPSocket).new
+      @accepted_mu = Mutex.new
+      @legacy_peers = Set(String).new
       load_persistent_state
       snapshot_applied = apply_snapshot_if_present
       unless snapshot_applied
@@ -255,6 +301,8 @@ module TrashPandaDB::Replication
     def stop : Nil
       @stop_channel.close rescue nil
       @tcp_server.try &.close rescue nil
+      close_peer_connections
+      close_accepted_sockets
       @log.close
       err = DB::Error.new("node stopped")
       @pending_mu.synchronize do
@@ -386,6 +434,7 @@ module TrashPandaDB::Replication
         loop do
           sock = server.accept?
           break unless sock
+          @accepted_mu.synchronize { @accepted_socks.add(sock) }
           spawn handle_connection(sock)
         rescue
           break
@@ -402,28 +451,90 @@ module TrashPandaDB::Replication
     def log_io=(@log_io : IO)
     end
 
+    # One accepted connection. Its first byte selects the protocol: 0x00
+    # starts a length-prefixed frame on a persistent connection (loop until
+    # the peer hangs up); anything else is a legacy line request, answered
+    # once and closed exactly as before this pass. Reading the discriminator
+    # byte-wise routes around BufferedIO's byte buffer: `gets` after a raw
+    # `read` there would lose buffered bytes, so framed mode never mixes
+    # the two, and the legacy path keeps its original single `gets`.
     private def handle_connection(sock : TCPSocket)
+      peer_addr : Socket::Address? = nil
+      begin
+        peer_addr = sock.remote_address rescue nil
+        sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
+        sock.read_timeout = FRAME_PROBE_TIMEOUT_MS.milliseconds
+        first = Bytes.new(1)
+        n = sock.read(first)
+        if n == 1 && first[0] == 0_u8
+          sock.read_timeout = FRAME_IDLE_TIMEOUT
+          handle_framed_connection(sock, first[0], peer_addr)
+        elsif n == 1
+          sock.read_timeout = 2.seconds
+          # Legacy peer: the first byte is already consumed, so restore it
+          # in front of the rest of the line.
+          rest = sock.gets
+          return unless rest
+          handle_line_request(sock, String.new(first) + rest, peer_addr)
+        end
+        # n == 0: peer connected and hung up without sending (e.g. a health
+        # probe); nothing to log, matching the old `return unless line`.
+      rescue ex
+        log_connection_error(peer_addr, nil, ex)
+      ensure
+        @accepted_mu.synchronize { @accepted_socks.delete(sock) }
+        sock.close rescue nil
+      end
+    end
+
+    # Persistent framed loop: read one frame, dispatch, write one reply
+    # frame, repeat. A malformed frame closes the connection (logged);
+    # the sender drops its cached connection, retries the RPC over a
+    # fresh one, and the heartbeat schedule supplies the next attempt if
+    # that fails too.
+    private def handle_framed_connection(sock : TCPSocket, first_byte : UInt8, peer_addr : Socket::Address?)
+      msg_type : String? = nil
+      loop do
+        raw_frame = read_frame(sock, first_byte)
+        first_byte = nil
+        return unless raw_frame
+        wire = decrypt_frame_bytes(raw_frame)
+        return unless wire
+        msg = Replication.parse_message(wire)
+        msg_type = msg.class.to_s
+        reply_wire = dispatch_rpc(msg)
+        return unless reply_wire
+        write_framed(sock, encrypt_frame_bytes(reply_wire))
+      rescue ex
+        log_connection_error(peer_addr, msg_type, ex)
+        return
+      end
+    end
+
+    # Legacy one-request-per-connection path, unchanged semantics: decrypt
+    # the line, dispatch, reply with one line. Kept for votes, snapshots,
+    # and peers on older builds.
+    private def handle_line_request(sock : TCPSocket, line : String, peer_addr : Socket::Address?)
       msg_type : String? = nil
       begin
-        sock.read_timeout = 2.seconds
-        sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
-        line = sock.gets
-        return unless line
         decrypted = decrypt_wire(line.strip)
         return unless decrypted
         msg = Replication.parse_message(decrypted)
         msg_type = msg.class.to_s
-        reply_wire = case msg
+        reply_wire = dispatch_rpc(msg)
+        sock.puts(encrypt_wire(reply_wire)) if reply_wire
+      rescue ex
+        log_connection_error(peer_addr, msg_type, ex)
+      end
+    end
+
+    private def dispatch_rpc(msg) : String?
+      case msg
                      when RequestVote     then handle_request_vote(msg).to_wire
                      when PreVoteRequest  then handle_pre_vote_request(msg).to_wire
                      when AppendEntries   then handle_append_entries(msg).to_wire
                      when InstallSnapshot then handle_install_snapshot(msg).to_wire
-                     end
-        sock.puts(encrypt_wire(reply_wire)) if reply_wire
-      rescue ex
-        log_connection_error(sock.remote_address, msg_type, ex)
-      ensure
-        sock.close rescue nil
+      else                      nil
       end
     end
 
@@ -433,7 +544,7 @@ module TrashPandaDB::Replication
     # message type when it was parsed, and the error class/message. Never log
     # the wire line itself: it may carry SQL payloads or, when encrypted,
     # ciphertext that must not leak into logs.
-    private def log_connection_error(peer : Socket::Address, msg_type : String?, ex : Exception)
+    private def log_connection_error(peer : Socket::Address?, msg_type : String?, ex : Exception)
       message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")
       @log_io.puts "[#{@node_id}] connection error from #{peer} msg=#{msg_type || "none"}: #{ex.class}: #{message}"
     rescue
@@ -747,7 +858,7 @@ module TrashPandaDB::Replication
       end
 
       msg = AppendEntries.new(term, @node_id, next_idx - 1, prev_term, entries, commit)
-      raw = send_rpc(addr, msg.to_wire)
+      raw = send_append_entries(addr, msg.to_wire)
       return unless raw
 
       begin
@@ -1301,7 +1412,7 @@ module TrashPandaDB::Replication
           encoded = Base64.strict_encode(buf[0, n])
           msg = InstallSnapshot.new(term, @node_id, last_inc_idx, last_inc_term,
                                     encoded, chunk_offset, done)
-          raw = send_rpc(addr, msg.to_wire)
+          raw = send_append_entries(addr, msg.to_wire)
           return unless raw
 
           @mu.synchronize do
@@ -1449,6 +1560,173 @@ module TrashPandaDB::Replication
     end
 
     # ── Networking ────────────────────────────────────────────────────────────
+
+    # AppendEntries over a persistent length-prefixed connection (issue #96,
+    # the 50ms heartbeat hot path): one connection per peer address, one RPC
+    # in flight, request/response paired by the connection itself. Falls
+    # back to the legacy per-RPC line protocol when the peer does not speak
+    # frames: a framed attempt that dies before any reply bytes arrive is
+    # retried once as a legacy line RPC (the request may never have reached
+    # the peer), and the peer address is remembered as legacy-only. Any
+    # later failure on a framed connection drops it without a blind retry:
+    # half-read reply bytes could desync the stream, and AppendEntries is
+    # idempotent, so the next heartbeat tick re-sends. Votes and snapshots
+    # stay on send_rpc for now; the server loops framed connections, so
+    # migrating them later needs no protocol change.
+    private def send_append_entries(addr : String, wire : String) : String?
+      legacy_only = @peer_conns_mu.synchronize { @legacy_peers.includes?(addr) }
+      return send_rpc(addr, wire) if legacy_only
+
+      conn = peer_connection(addr)
+      return send_rpc(addr, wire) unless conn # oversized frame; legacy path
+
+      result = conn.mu.synchronize do
+        reply = framed_rpc(conn.sock, wire)
+        reply.nil? ? :failed : reply
+      rescue
+        :failed
+      end
+      return result if result.is_a?(String)
+
+      drop_peer_connection(addr, conn)
+      conn.legacy = true
+      mark_legacy_peer(addr)
+      send_rpc(addr, wire)
+    end
+
+    private def peer_connection(addr : String) : PeerConnection?
+      @peer_conns_mu.synchronize do
+        if existing = @peer_conns[addr]?
+          return existing
+        end
+        host, port = split_addr(addr)
+        sock = TCPSocket.new(host, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
+        sock.read_timeout = RPC_READ_TIMEOUT_MS.milliseconds
+        sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
+        conn = PeerConnection.new(sock)
+        @peer_conns[addr] = conn
+        conn
+      end
+    rescue
+      nil
+    end
+
+    private def drop_peer_connection(addr : String, conn : PeerConnection)
+      @peer_conns_mu.synchronize do
+        @peer_conns.delete(addr) if @peer_conns[addr]?.same?(conn)
+      end
+      conn.sock.close rescue nil
+    end
+
+    private def mark_legacy_peer(addr : String)
+      @peer_conns_mu.synchronize { @legacy_peers.add(addr) }
+    end
+
+    private def close_accepted_sockets
+      socks = @accepted_mu.synchronize do
+        drained = @accepted_socks.to_a
+        @accepted_socks.clear
+        drained
+      end
+      socks.each { |s| s.close rescue nil }
+    end
+
+    private def close_peer_connections
+      conns = @peer_conns_mu.synchronize do
+        drained = @peer_conns.values
+        @peer_conns.clear
+        drained
+      end
+      conns.each { |c| c.sock.close rescue nil }
+    end
+
+    # One framed request/response on an established connection. The caller
+    # holds the connection lock, so the reply read below can only belong to
+    # this request. Returns nil on EOF before any reply byte; raises on
+    # timeout or a mid-reply drop, either of which desyncs the stream, so
+    # the caller must drop the connection rather than reuse it.
+    private def framed_rpc(sock : TCPSocket, wire : String) : String?
+      payload = encrypt_frame_bytes(wire)
+      return nil if payload.size > MAX_FRAME_SIZE
+      write_framed(sock, payload)
+      raw = read_frame_from_socket(sock, nil)
+      return nil unless raw
+      decrypt_frame_bytes(raw)
+    end
+
+    private def write_framed(sock : TCPSocket, payload : Bytes)
+      header = Bytes.new(4)
+      len = payload.size.to_u32
+      header[0] = (len >> 24).to_u8
+      header[1] = (len >> 16).to_u8
+      header[2] = (len >> 8).to_u8
+      header[3] = len.to_u8
+      sock.write(header)
+      sock.write(payload) if payload.size > 0
+      sock.flush
+    end
+
+    # Read one frame. `first_byte` carries an already-consumed length byte
+    # on the server's first frame; nil means read the length fresh (client
+    # side, and every server frame after the first). Returns nil only on a
+    # clean EOF before the first length byte; a truncated frame raises so
+    # the caller tears the connection down instead of interpreting garbage.
+    private def read_frame_from_socket(sock : TCPSocket, first_byte : UInt8?) : Bytes?
+      header = Bytes.new(4)
+      if fb = first_byte
+        header[0] = fb
+        read_exactly(sock, header[1, 3])
+      else
+        return nil if read_exactly(sock, header) == 0
+      end
+      len = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) |
+            (header[2].to_u32 << 8) | header[3].to_u32
+      raise "frame too large: #{len}" if len > MAX_FRAME_SIZE
+      payload = Bytes.new(len)
+      read_exactly(sock, payload) if len > 0
+      payload
+    end
+
+    private def read_frame(sock : TCPSocket, first_byte : UInt8?) : Bytes?
+      read_frame_from_socket(sock, first_byte)
+    end
+
+    # Fill `buf` completely. Returns the byte count only when the peer
+    # closes before the first byte (clean EOF, distinguishable from a
+    # truncated frame, which raises).
+    private def read_exactly(sock : TCPSocket, buf : Bytes) : Int32
+      total = 0
+      while total < buf.size
+        n = sock.read(buf[total, buf.size - total])
+        if n == 0
+          return total if total == 0
+          raise "connection closed mid-frame"
+        end
+        total += n
+      end
+      total
+    end
+
+    # Framed payloads are raw ciphertext when encrypted (no base64), raw
+    # JSON otherwise. The legacy line protocol keeps its base64 form.
+    private def encrypt_frame_bytes(s : String) : Bytes
+      if c = @cipher
+        c.encrypt(s.to_slice)
+      else
+        s.to_slice
+      end
+    end
+
+    private def decrypt_frame_bytes(data : Bytes) : String?
+      if c = @cipher
+        plain = c.decrypt(data)
+        plain ? String.new(plain) : nil
+      else
+        String.new(data)
+      end
+    rescue
+      nil
+    end
 
     private def send_rpc(addr : String, wire : String) : String?
       host, port = split_addr(addr)
