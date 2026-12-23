@@ -122,6 +122,40 @@ class SqlBitwiseLimitTest < TPDBTest
     end
   end
 
+  def test_concat_binds_tighter_than_remaining_comparisons
+    with_mem_db do |db|
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' < 'c' AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('a' || 'b' <> 'ab' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' != 'zz' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' <= 'ab' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' >= 'ab' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' || 'c' = 'abc' AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('a' || 'b' IS NULL AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' IS NOT NULL AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 'b' IN ('ab', 'x') AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('a' || 'b' NOT IN ('ab', 'x') AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('x' NOT LIKE 'y' || '' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' NOT GLOB 'b' || '' AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST('ab' NOT REGEXP 'a' || 'b' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST(5 NOT BETWEEN 1 || 0 AND 9 AS INTEGER)", as: Int64)
+      assert_equal 0_i64, db.query_one("SELECT CAST(10 NOT BETWEEN 1 AND 2 || 0 AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('a' || 0 BETWEEN 'a0' AND 'a9' AS INTEGER)", as: Int64)
+      assert_equal 1_i64, db.query_one("SELECT CAST('x%' LIKE 'x\\%' ESCAPE '\\' || '' AS INTEGER)", as: Int64)
+    end
+  end
+
+  def test_concat_in_where_clause_binds_tighter_than_comparison
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('ab')"
+      db.exec "INSERT INTO t VALUES ('a')"
+      db.exec "INSERT INTO t VALUES ('abc')"
+      assert_equal ["ab"], db.query_all("SELECT s FROM t WHERE s = 'a' || 'b'", as: String)
+      assert_equal ["ab"], db.query_all("SELECT s FROM t WHERE 'a' || 'b' = s", as: String)
+      assert_equal ["ab"], db.query_all("SELECT s FROM t WHERE s || '' = 'ab'", as: String)
+    end
+  end
+
   def test_bitwise_in_where_insert_and_aggregate
     with_mem_db do |db|
       db.exec "CREATE TABLE t (n INTEGER)"
