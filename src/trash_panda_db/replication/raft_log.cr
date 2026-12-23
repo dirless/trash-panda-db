@@ -125,6 +125,32 @@ module TrashPandaDB::Replication
       @entries[slot].term
     end
 
+    # First index carrying `term`, or last_index + 1 when the log holds no
+    # entry of that term. The AppendEntries conflict hint (issue #101):
+    # a leader probing at prev_log_index can jump straight to the start of
+    # the follower's conflicting term instead of stepping back one RPC
+    # window at a time. Snapshot-compacted prefixes are invisible here: if
+    # the term only exists at or below the base, the base sentinel's term
+    # is compared, so the answer never goes below base_index.
+    def first_index_of_term(term : Int64) : Int64
+      @mu.synchronize do
+        slot = @entries.index { |e| e.term == term }
+        slot ? @base_index + slot.to_i64 : last_index_unlocked + 1
+      end
+    end
+
+    # Highest index in the log carrying a term <= `term` (a leader may hold
+    # that term at or after the conflicting index), or base_index when no
+    # entry qualifies. Pairs with first_index_of_term so the leader can
+    # skip a whole follower term the leader never held (Raft §5.3-style
+    # fast backup, cf. MIT 6.824 lab guidance).
+    def last_index_at_least(term : Int64) : Int64
+      @mu.synchronize do
+        slot = @entries.rindex { |e| e.term <= term }
+        slot ? @base_index + slot.to_i64 : @base_index
+      end
+    end
+
     def entry_at(index : Int64) : LogEntry?
       @mu.synchronize { entry_at_unlocked(index) }
     end

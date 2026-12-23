@@ -56,7 +56,22 @@ module TrashPandaDB::Replication
     getter success : Bool
     getter match_index : Int64  # highest index verified by this RPC: prev_log_index + entries.size on success
 
-    def initialize(@term, @success, @match_index); end
+    # Rejection hints (issue #101): on failure, conflict_index/conflict_term
+    # tell the leader where to resume instead of stepping back blindly.
+    # conflict_term is the follower's term at prev_log_index (when its log
+    # covers it) or the term at its last index (when it is too short), and
+    # conflict_index is the first index of that term, resp. last_index + 1
+    # when the log is too short. Nullable with emit_null: false so a new
+    # leader talking to an old follower (which never sends the fields)
+    # parses them as nil and falls back to exponential backoff, and an old
+    # leader talking to a new follower simply ignores the extra fields
+    # (JSON::Serializable tolerates unknown keys).
+    @[JSON::Field(emit_null: false)]
+    getter conflict_index : Int64?
+    @[JSON::Field(emit_null: false)]
+    getter conflict_term : Int64?
+
+    def initialize(@term, @success, @match_index, @conflict_index : Int64? = nil, @conflict_term : Int64? = nil); end
 
     def to_wire : String
       %({"type":"AppendEntriesReply",) + to_json[1..]

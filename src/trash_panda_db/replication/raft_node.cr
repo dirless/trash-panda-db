@@ -248,6 +248,12 @@ module TrashPandaDB::Replication
 
       @next_index  = Hash(String, Int64).new
       @match_index = Hash(String, Int64).new
+      # Per-peer consecutive-rejection step for the hintless fallback in
+      # replicate_to (issue #101): doubles on each rejection without a
+      # usable conflict hint, reset on success or when next_index moves
+      # for another reason. Keyed by peer so one lagging follower does
+      # not widen another's step.
+      @reject_step = Hash(String, Int64).new
 
       @pending    = Hash(Int64, Tuple(Int64, Channel(SQL::ExecuteResult | Exception))).new
       @pending_mu = Mutex.new
@@ -312,6 +318,10 @@ module TrashPandaDB::Replication
 
     def snapshot_last_index : Int64
       @snapshot_last_index
+    end
+
+    def log_term_at(index : Int64) : Int64
+      @log.term_at(index)
     end
 
     def has_snapshot_file : Bool
@@ -973,7 +983,21 @@ module TrashPandaDB::Replication
         prev_last_index = @log.last_index
         conflict_from = first_conflict_index(msg.prev_log_index, msg.entries)
         unless @log.append_entries(msg.prev_log_index, msg.prev_log_term, msg.entries)
-          return AppendEntriesReply.new(@current_term, false, @log.last_index)
+          # Conflict hint (issue #101): tell the leader where to resume so
+          # a far-behind or divergent follower converges in a handful of
+          # RPCs instead of one MAX_ENTRIES_PER_RPC step per retry. When
+          # the log is too short for prev_log_index, resume at
+          # last_index + 1 in the follower's last term; when the term at
+          # prev_log_index merely disagrees, resume at the first index of
+          # that term. Requires the @mu -> log @mu lock order already used
+          # by every other call under @mu here.
+          conflict_term = @log.term_at({msg.prev_log_index, @log.last_index}.min)
+          conflict_index = if msg.prev_log_index > @log.last_index
+                               @log.last_index + 1
+                             else
+                               @log.first_index_of_term(conflict_term)
+                             end
+          return AppendEntriesReply.new(@current_term, false, @log.last_index, conflict_index, conflict_term)
         end
 
         # Entries at or beyond the first conflicting incoming index were
@@ -1080,19 +1104,73 @@ module TrashPandaDB::Replication
             new_match = {reply.match_index, verified}.min
             @match_index[peer_id] = new_match if new_match > (@match_index[peer_id]? || 0_i64)
             @next_index[peer_id]  = new_match + 1
+            @reject_step.delete(peer_id)
             advance_commit_index_locked
           else
             # reply.match_index is not a verified prefix on rejection (no
             # agreement was established), so it must never raise match_index.
-            # set @next_index to it directly we'd loop forever.  Instead, jump
-            # back by MAX_ENTRIES_PER_RPC from the current next_index so we
-            # binary-sweep backward, finding the first matching term in O(n/200)
-            # rounds rather than O(n).
+            #
+            # Fast resumption (issue #101): a follower that reports a
+            # conflict hint jumps next_index straight to the first index
+            # of its conflicting term; if the leader never held that term
+            # it skips to just after its own last entry of any earlier
+            # term, so each rejection discards at least one whole term
+            # (or, when the follower is merely short, lands within one
+            # RPC of its log end) instead of re-serializing up to
+            # MAX_ENTRIES_PER_RPC entries per retry over O(n/200) rounds.
+            # Hints are clamped to [base_index + 1, current): never below
+            # the snapshot boundary (replicate_to switches that peer to
+            # InstallSnapshot) and never at or above the next_index that
+            # was just rejected, so a buggy peer cannot pin next_index or
+            # make it oscillate upward. Old followers send no hint; there
+            # the step doubles per consecutive rejection (200, 400, 800,
+            # ...) so convergence is O(log n) rounds, reset on success.
+            # Entries are sliced once per attempt in replicate_to above.
             current = @next_index[peer_id]? || next_idx
-            @next_index[peer_id] = {current - MAX_ENTRIES_PER_RPC, 1_i64}.max
+            floor = @log.base_index + 1
+            hinted = resume_from_conflict(reply, current)
+            if hinted && hinted >= floor && hinted < current
+              @next_index[peer_id] = hinted
+              @reject_step.delete(peer_id)
+            else
+              step = @reject_step[peer_id]? || MAX_ENTRIES_PER_RPC.to_i64
+              stepped = {current - step, floor}.max
+              # A hint that failed the clamp (buggy peer) still rewinds;
+              # fall through to the stepped value rather than stalling.
+              stepped = {stepped, @log.base_index + 1}.max
+              @next_index[peer_id] = stepped
+              @reject_step[peer_id] = {step * 2, current}.min if stepped > floor
+              @reject_step.delete(peer_id) if stepped <= floor
+            end
           end
         end
       rescue
+      end
+    end
+
+    # Leader side of the conflict hint (issue #101), called under @mu.
+    # Returns the next_index to resume from, or nil when the reply carries
+    # no usable hint (old follower, or both hint fields missing).
+    #
+    # When the leader holds the follower's conflicting term, resume at the
+    # follower's first index of that term: every entry before it agrees by
+    # the Log Matching Property, so the next probe lands on common ground
+    # in one round trip. When the leader never held that term, resume just
+    # after the leader's last entry of an earlier term; the follower's
+    # conflicting term is skipped wholesale. A hint naming only a term
+    # (no index) degrades to the leader's first index of that term, and a
+    # hint naming only an index is trusted verbatim; the caller clamps
+    # either way.
+    private def resume_from_conflict(reply : AppendEntriesReply, current : Int64) : Int64?
+      if ct = reply.conflict_term
+        first = @log.first_index_of_term(ct)
+        if first <= @log.last_index
+          first
+        else
+          @log.last_index_at_least(ct - 1) + 1
+        end
+      else
+        reply.conflict_index
       end
     end
 

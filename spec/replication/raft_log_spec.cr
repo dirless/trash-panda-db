@@ -60,6 +60,24 @@ class RaftLogInMemoryTest < TPDBTest
     assert_equal 1, log.last_index
   end
 
+  # Issue #101: helpers behind the AppendEntries conflict hint.
+  def test_first_index_of_term_and_last_index_at_least
+    log = RaftLog.new
+    log.append(1_i64, "A")          # index 1, term 1
+    log.append(1_i64, "B")          # index 2, term 1
+    log.append(2_i64, "C")          # index 3, term 2
+    log.append(3_i64, "D")          # index 4, term 3
+
+    assert_equal 1_i64, log.first_index_of_term(1_i64)
+    assert_equal 3_i64, log.first_index_of_term(2_i64)
+    assert_equal 4_i64, log.first_index_of_term(3_i64)
+    assert_equal 5_i64, log.first_index_of_term(9_i64)   # absent: last + 1
+
+    assert_equal 4_i64, log.last_index_at_least(3_i64)
+    assert_equal 2_i64, log.last_index_at_least(1_i64)
+    assert_equal 0_i64, log.last_index_at_least(0_i64)
+  end
+
   def test_append_entries_rejects_mismatched_entry_index
     log = RaftLog.new
     log.append(1_i64, "X")

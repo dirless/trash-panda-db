@@ -61,6 +61,26 @@ class ReplicationMessagesAppendEntriesReplyTest < TPDBTest
     assert r2.success
     assert_equal 7, r2.match_index
   end
+  # Issue #101: conflict hints must round-trip, and both mixed-version
+  # directions must parse — an old leader ignores the new fields, a new
+  # leader reads an old reply's missing fields as nil.
+  def test_round_trips_conflict_hint_and_tolerates_old_wire_format
+    r = AppendEntriesReply.new(4_i64, false, 9_i64, 3_i64, 2_i64)
+    r2 = AppendEntriesReply.from_json(r.to_wire)
+    refute r2.success
+    assert_equal 3_i64, r2.conflict_index
+    assert_equal 2_i64, r2.conflict_term
+
+    wire = r.to_wire
+    parsed = JSON.parse(wire)
+    assert_equal 3, parsed["conflict_index"].as_i64
+    assert_equal 2, parsed["conflict_term"].as_i64
+
+    old_wire = %({"type":"AppendEntriesReply","term":4,"success":false,"match_index":9})
+    old = AppendEntriesReply.from_json(old_wire)
+    assert_nil old.conflict_index
+    assert_nil old.conflict_term
+  end
 end
 
 class ReplicationMessagesInstallSnapshotTest < TPDBTest

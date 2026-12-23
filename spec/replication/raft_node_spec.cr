@@ -1197,6 +1197,39 @@ class RaftNodeMatchIndexVerifiedAgreementTest < TPDBTest
     assert_equal 3_i64, follower.log_last_index
   end
 
+  # Issue #101: rejection replies carry a resume hint so the leader does
+  # not step back one 200-entry window per retry.
+  def test_rejection_hint_points_at_follower_log_end_when_too_short
+    seed_divergent_suffix
+
+    # prev index 99 is past the follower's end (3): resume at 4, in the
+    # follower's last term.
+    reply = append_to_follower(10_i64, 99_i64, 10_i64, [] of LogEntry)
+
+    refute reply.success
+    assert_equal 4_i64, reply.conflict_index
+    assert_equal 10_i64, reply.conflict_term
+    assert_equal 3_i64, reply.match_index
+  end
+
+  def test_rejection_hint_points_at_first_index_of_conflicting_term
+    # Follower: indices 1..2 term 10, indices 3..5 term 11.
+    seed = append_to_follower(10_i64, 0_i64, 0_i64,
+      [LogEntry.new(10_i64, 1_i64, ""), LogEntry.new(10_i64, 2_i64, "")])
+    assert seed.success
+    seed2 = append_to_follower(11_i64, 2_i64, 10_i64,
+      [LogEntry.new(11_i64, 3_i64, ""), LogEntry.new(11_i64, 4_i64, ""), LogEntry.new(11_i64, 5_i64, "")])
+    assert seed2.success
+
+    # Leader probes with the wrong term at index 4: resume at 3 (first
+    # index of the follower's term-11 run), not 200 entries back.
+    reply = append_to_follower(12_i64, 4_i64, 10_i64, [] of LogEntry)
+
+    refute reply.success
+    assert_equal 11_i64, reply.conflict_term
+    assert_equal 3_i64, reply.conflict_index
+  end
+
   def test_leader_clamps_inflated_match_index_to_verified_prefix_sent
     # Fake n3 follower: acks every AppendEntries with match_index 999, far
     # beyond anything the leader sent it.
@@ -1740,5 +1773,115 @@ class RaftNodePersistentStateLoadTest < TPDBTest
     node2 = build_node
     @node = node2
     assert_equal term_before_restart, node2.current_term
+  end
+end
+
+# Issue #101: a leader must converge on a far-behind follower in a bounded
+# number of AppendEntries RPCs, not O(n/200) rejections each re-serializing
+# 200 entries. The leader drives a fake peer whose log is a short divergent
+# tail behind a long common prefix; the fake answers with real conflict
+# hints (too-short and conflicting-term cases), and the spec counts RPCs
+# until the leader's match_index reaches the fake's verified prefix.
+class RaftNodeConflictHintBackoffTest < TPDBTest
+  @leader : RaftNode?
+  @follower : RaftNode?
+  @follower_port : Int32 = 0
+  @fake_port : Int32 = 0
+  @fake_server : TCPServer?
+
+  def setup
+    @follower_port = find_free_port
+    @fake_port = find_free_port
+
+    leader = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [
+      "n2=127.0.0.1:#{@follower_port}",
+      "n3=127.0.0.1:#{@fake_port}",
+    ], sql_db: TrashPandaDB::SQL::Database.new)
+    @leader = leader
+
+    follower = RaftNode.new("n2", "127.0.0.1:#{@follower_port}",
+      ["n1=127.0.0.1:0"], sql_db: TrashPandaDB::SQL::Database.new, joining: true)
+    @follower = follower
+
+    follower.start
+    leader.start
+    assert wait_role(leader, Role::Leader, 5000)
+  end
+
+  def teardown
+    @fake_server.try &.close rescue nil
+    @leader.try &.stop rescue nil
+    @follower.try &.stop rescue nil
+  end
+
+  private def leader : RaftNode
+    @leader.not_nil!
+  end
+
+  def test_leader_converges_on_far_behind_divergent_follower_in_bounded_rpcs
+    # 700 common entries (indices 1..700) at the leader's term, then the
+    # follower diverges: indices 701..703 at a term the leader never held.
+    # Plus one CREATE TABLE at index 1, so the leader log holds 701 entries
+    # and the common prefix the fake verifies is 1..700 plus that entry.
+    counts = Atomic(Int32).new(0)
+    rejections = Atomic(Int32).new(0)
+    srv = TCPServer.new("127.0.0.1", @fake_port)
+    @fake_server = srv
+    spawn do
+      loop do
+        sock = srv.accept?
+        break unless sock
+        spawn do
+          begin
+            while line = sock.gets
+              msg = Replication.parse_message(line.strip)
+              next unless msg.is_a?(AppendEntries)
+              counts.add(1)
+              reply = fake_reply(msg)
+              rejections.add(1) unless reply.success
+              sock.puts reply.to_wire
+            end
+          rescue
+          ensure
+            sock.close rescue nil
+          end
+        end
+      end
+    rescue
+    end
+
+    total = 700
+    leader.propose("CREATE TABLE t (n INTEGER)")
+    (1..total).each do |i|
+      leader.propose("INSERT INTO t VALUES (#{i})")
+    end
+    assert wait_until(20000) { leader.log_last_index >= (total + 1).to_i64 }
+
+    state_ok = wait_until(20000) do
+      s = leader.peer_replication["n3"]
+      s[:match] >= (total + 1).to_i64
+    end
+    assert state_ok, "leader never converged on fake follower; rpcs=#{counts.get} rejections=#{rejections.get} state=#{leader.peer_replication["n3"].inspect}"
+
+    # Bounded: at most a handful of rejections once replication starts.
+    # The pre-fix arithmetic was O(n/200) rejections *before* the first
+    # success, each carrying 200 serialized entries.
+    assert rejections.get <= 6,
+      "expected <=6 rejections to converge, got #{rejections.get} (rpcs=#{counts.get})"
+    assert leader.peer_replication["n3"][:match] >= (total + 1).to_i64
+  end
+
+  # Fake follower log: indices 1..701 are the leader's entries, 702..704
+  # are a divergent term-1_000_000 tail. Answers exactly like
+  # handle_append_entries.
+  private def fake_reply(msg : AppendEntries) : AppendEntriesReply
+    if msg.prev_log_index > 704_i64
+      return AppendEntriesReply.new(msg.term, false, 704_i64, 705_i64, 1_000_000_i64)
+    end
+    if msg.prev_log_index > 701_i64
+      return AppendEntriesReply.new(msg.term, false, 704_i64, 702_i64, 1_000_000_i64)
+    end
+    verified = {msg.prev_log_index + msg.entries.size.to_i64, leader.log_last_index}.min
+    AppendEntriesReply.new(msg.term, true, verified)
   end
 end
