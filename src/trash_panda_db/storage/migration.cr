@@ -37,6 +37,16 @@ module TrashPandaDB::Storage
     def self.migrate_v1_file(path : String) : Result
       raise DB::Error.new("no such file: #{path}") unless File.exists?(path)
 
+      wal_path = "#{path}-wal"
+      stale_wal = "#{path}.migrate-old-wal"
+      # Recover an interrupted swap: if the previous attempt renamed the v1
+      # WAL aside but crashed before installing the new main file, put it back
+      # so this retry reads the uncheckpointed v1 frames instead of losing them.
+      if !File.exists?(wal_path) && File.exists?(stale_wal) && v1_file?(path)
+        File.rename(stale_wal, wal_path)
+        Durability.fsync_dir(path)
+      end
+
       _page_count, payload = read_v1_payload(path)
       parsed = parse_v1_payload(payload)
 
@@ -62,9 +72,6 @@ module TrashPandaDB::Storage
       # aside by rename to a .migrate-old name before installing, fsync,
       # then delete after install.  Rename is atomic; crash either side
       # keeps one complete WAL under a known name.
-      wal_path = "#{path}-wal"
-      stale_wal = "#{path}.migrate-old-wal"
-      File.delete(stale_wal) rescue nil
       had_wal = File.exists?(wal_path)
       File.rename(wal_path, stale_wal) if had_wal
       Durability.fsync_dir(path) if had_wal
@@ -76,12 +83,25 @@ module TrashPandaDB::Storage
         Durability.fsync_dir(path) rescue nil
         raise ex
       end
-      # New DB installed durably; drop its (empty, checkpointed) WAL if any
-      # was recreated, then the stale generation.
+      # New DB installed durably; drop its (empty, checkpointed) temp WAL,
+      # any recreated live WAL, and the stale generation.
       File.delete(wal_path) rescue nil
+      File.delete("#{tmp_path}-wal") rescue nil
       File.delete(stale_wal) rescue nil
       Durability.fsync_dir(path)
       result
+    end
+
+    private def self.v1_file?(path : String) : Bool
+      return false unless File.exists?(path)
+      return false if File.directory?(path)
+      return false if File.size(path) < DB_HEADER_SIZE
+      buf = Bytes.new(12)
+      File.open(path, "rb") { |f| f.read_fully?(buf) }
+      return false unless String.new(buf[0, 8]) == DB_MAGIC
+      IO::ByteFormat::LittleEndian.decode(UInt32, buf[8, 4]) == DB_VERSION_JSON
+    rescue
+      false
     end
 
     # Reads the effective v1 page image (main file pages overlaid by any
@@ -168,12 +188,10 @@ module TrashPandaDB::Storage
           f.read_fully?(fh)
           page_no = IO::ByteFormat::LittleEndian.decode(UInt32, fh[0, 4])
           flags = IO::ByteFormat::LittleEndian.decode(UInt32, fh[4, 4])
-          raise DB::Error.new("corrupt v1 WAL: frame page #{page_no} exceeds resource limit") if page_no > 1_000_000_u32
+          break if page_no > 1_000_000_u32
           data = Bytes.new(PAGE_SIZE.to_i)
           f.read_fully?(data)
-          next if page_no == 0
-
-          pending[page_no] = data
+          pending[page_no] = data if page_no != 0
           if (flags & V1_WAL_FRAME_COMMIT) != 0
             pending.each do |no, page|
               pages[no] = page
@@ -269,7 +287,9 @@ module TrashPandaDB::Storage
           raise DB::Error.new("corrupt v1 file: table '#{name}' has duplicate rowid #{rowid}")
         end
         seen_rowids << rowid
-        next_rowid = rowid + 1 if rowid >= next_rowid
+        if rowid >= next_rowid
+          next_rowid = rowid == Int64::MAX ? Int64::MAX : rowid + 1
+        end
         rows << row
         rowids << rowid
       end
