@@ -13,8 +13,8 @@ Requires(pre):  shadow-utils
 
 %description
 TrashPandaDB is a pure Crystal embedded SQL database with Raft consensus
-replication and crystal-db compatibility. No C bindings. No system library
-dependencies beyond libpcre2.
+replication and crystal-db compatibility. No C bindings. Fully static
+binary, no runtime dependencies.
 
 The trashpandadb binary provides a standalone replicated cluster with a
 JSON-over-TCP client API, follower-to-leader write forwarding, and DNS-based
