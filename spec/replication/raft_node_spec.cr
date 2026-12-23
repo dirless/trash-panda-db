@@ -610,17 +610,59 @@ class RaftNode3NodeClusterTest < TPDBTest
     old_term = leader.current_term
 
     # Send a RequestVote with a higher term directly to the leader's TCP port.
+    # The candidate must be a current cluster member: votes from non-members
+    # are rejected before any term ratchet (see the non-member test below).
+    member_id = setups.map(&.node.node_id).find! { |id| id != leader.node_id }
     high_term = old_term + 10
-    msg = RequestVote.new(high_term, "fake-candidate", 0_i64, 0_i64).to_wire
+    msg = RequestVote.new(high_term, member_id, 0_i64, 0_i64).to_wire
     sock = TCPSocket.new("127.0.0.1", leader_port, connect_timeout: 1.second)
     sock.puts(msg)
-    sock.gets  # read reply (we don't care about its content)
+    reply = sock.gets
     sock.close
+    refute_nil reply
 
     # Leader should have stepped down to Follower with updated term.
     assert wait_until(6000) { leader.role == Role::Follower && leader.current_term == high_term }
     assert_equal Role::Follower, leader.role
     assert_equal high_term, leader.current_term
+
+    setups.each { |s| s.node.stop }
+  end
+
+  def test_leader_ignores_higher_term_vote_from_non_member
+    setups = build_cluster(3, [nil, nil, nil])
+    @setups = setups
+    setups.each { |s| s.node.start }
+
+    leader_setup = wait_for_leader(setups, 6000)
+    refute_nil leader_setup
+    leader = leader_setup.not_nil!.node
+    leader_port = leader_setup.not_nil!.port
+
+    old_term = leader.current_term
+    high_term = old_term + 100
+
+    # A non-member candidate (e.g. any host that can reach the Raft port)
+    # must not ratchet the term, force a step-down, or be granted a vote,
+    # via either RequestVote or PreVote.
+    [
+      RequestVote.new(high_term, "fake-candidate", 0_i64, 0_i64).to_wire,
+      PreVoteRequest.new(high_term, "fake-candidate", 0_i64, 0_i64).to_wire,
+    ].each do |wire|
+      sock = TCPSocket.new("127.0.0.1", leader_port, connect_timeout: 1.second)
+      sock.puts(wire)
+      reply_line = sock.gets
+      sock.close
+      refute_nil reply_line
+      reply = JSON.parse(reply_line.not_nil!)
+      assert_equal old_term, reply["term"].as_i64
+      assert_equal false, reply["vote_granted"].as_bool
+    end
+
+    # The handler runs synchronously before replying, so by now the leader
+    # must be untouched: still leader, still on the old term.
+    assert_equal Role::Leader, leader.role
+    assert_equal old_term, leader.current_term
 
     setups.each { |s| s.node.stop }
   end

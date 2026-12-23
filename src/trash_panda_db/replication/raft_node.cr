@@ -596,9 +596,27 @@ module TrashPandaDB::Replication
 
     # ── RPC handlers ──────────────────────────────────────────────────────────
 
+    # Must be called under @mu. A candidate is a member if it is this node or
+    # a current peer. A node admitted via --join is added to the leader's
+    # @peers immediately in propose_add_node (before the config entry
+    # commits) and then to followers' @peers when they apply that entry, so
+    # by the time finish_joining re-enables its elections every current
+    # member already lists it as a peer. A joining node that has not been
+    # admitted yet never campaigns (joining:true suppresses elections), so
+    # rejecting non-members here cannot block a legitimate join.
+    private def member_locked?(candidate_id : String) : Bool
+      candidate_id == @node_id || @peers.has_key?(candidate_id)
+    end
 
     private def handle_request_vote(msg : RequestVote) : RequestVoteReply
       @mu.synchronize do
+        # Reject non-member candidates before touching term/role: stepping
+        # down on msg.term here would let any host that can reach the Raft
+        # port force endless leader changes with ever-higher terms, without
+        # ever being able to win an election. Reply with the unchanged term
+        # and no vote so the sender gets no signal to ratchet against.
+        return RequestVoteReply.new(@current_term, false) unless member_locked?(msg.candidate_id)
+
         step_down_locked(msg.term) if msg.term > @current_term
 
         grant = false
@@ -626,6 +644,11 @@ module TrashPandaDB::Replication
       # @mu is held to get a consistent snapshot of current_term and log state
       # (consistent with every other RPC handler).
       @mu.synchronize do
+        # Same membership gate as handle_request_vote: a non-member must not
+        # learn our term/log state or be granted a pre-vote it could use to
+        # time a disruptive real RequestVote. Pre-vote never mutates state,
+        # so this is defence in depth rather than term protection.
+        return PreVoteReply.new(@current_term, false) unless member_locked?(msg.candidate_id)
         return PreVoteReply.new(@current_term, false) if msg.term < @current_term
 
         grant = msg.last_log_term > @log.last_term ||
