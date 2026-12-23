@@ -962,8 +962,7 @@ module TrashPandaDB::SQL
     end
 
     # CHECK constraints: NULL result passes (SQLite semantics); FALSE fails.
-    # cmp_result returns non-nil false for NULL comparisons in this engine,
-    # so a NULL column value skips its own column CHECK entirely.
+    # The row's own column being NULL also skips its column CHECK entirely.
     private def enforce_checks(schema : TableSchema, row : Row, binder : ParamBinder) : Nil
       schema.cols.each_with_index do |col, i|
         next unless csql = col.check_sql
@@ -2755,6 +2754,18 @@ module TrashPandaDB::SQL
         pat = eval_with_group(expr.pattern, group_rows, schema, binder)
         esc = expr.escape ? eval_with_group(expr.escape.not_nil!, group_rows, schema, binder) : nil.as(Value)
         eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated, expr.regexp)
+      when AST::InExpr
+        val = eval_with_group(expr.expr, group_rows, schema, binder)
+        members = if sq = expr.subquery
+          result = exec_select(sq, binder)
+          result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
+        else
+          expr.values.map { |e| eval_with_group(e, group_rows, schema, binder) }
+        end
+        found = !val.nil? && members.any? { |m| !m.nil? && compare_values(val, m) == 0 }
+        has_null = val.nil? || members.any? { |m| m.nil? }
+        return nil.as(Value) if !found && has_null
+        (expr.negated ? !found : found).as(Value)
       else
         row = group_rows.first? || [] of Value
         eval_expr(expr, row, schema, binder)
@@ -2839,6 +2850,20 @@ module TrashPandaDB::SQL
       eval_expr(item.expr, src_row, schema, binder)
     end
 
+    private def compare_order_keys(a_keys : Array(Value), b_keys : Array(Value), order_by : Array(AST::OrderItem), a_orig : Int32, b_orig : Int32) : Int32
+      order_by.each_with_index do |item, k|
+        c = compare_order_values(a_keys[k], b_keys[k], item)
+        return c if c != 0
+      end
+      a_orig <=> b_orig
+    end
+
+    private def stable_sort_indices(keys : Array(Array(Value)), order_by : Array(AST::OrderItem)) : Array(Int32)
+      (0...keys.size).to_a.sort do |a, b|
+        compare_order_keys(keys[a], keys[b], order_by, a, b)
+      end
+    end
+
     private def sort_rows_by_order(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Array(Row)
       return rows if stmt.order_by.empty?
       width = order_output_width(stmt, nil, schema)
@@ -2847,15 +2872,8 @@ module TrashPandaDB::SQL
           raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > width
         end
       end
-      decorated = rows.map { |row| {row, stmt.order_by.map { |item| order_key_for_source(item, stmt, row, schema, binder) }} }
-      decorated.sort { |(ra, ka), (rb, kb)|
-        c = 0
-        stmt.order_by.each_with_index do |item, i|
-          c = compare_order_values(ka[i], kb[i], item)
-          break if c != 0
-        end
-        c
-      }.map { |row, _| row }
+      keys = rows.map { |row| stmt.order_by.map { |item| order_key_for_source(item, stmt, row, schema, binder) } }
+      stable_sort_indices(keys, stmt.order_by).map { |i| rows[i] }
     end
 
     private def order_key_for_source(item : AST::OrderItem, stmt : AST::Select, row : Row, schema : TableSchema, binder : ParamBinder) : Value
@@ -2896,14 +2914,7 @@ module TrashPandaDB::SQL
           eff_group_order_value(item, stmt, proj, group_reps[i], schema, binder, col_names)
         end
       end
-      (0...result_rows.size).to_a.sort do |a, b|
-        c = 0
-        stmt.order_by.each_with_index do |item, k|
-          c = compare_order_values(keys[a][k], keys[b][k], item)
-          break if c != 0
-        end
-        c
-      end
+      stable_sort_indices(keys, stmt.order_by)
     end
 
     private def eff_group_order_value(item : AST::OrderItem, stmt : AST::Select, projected : Row, group_rows : Array(Row), schema : TableSchema, binder : ParamBinder, col_names : Array(String)) : Value
@@ -2961,15 +2972,7 @@ module TrashPandaDB::SQL
           keys = indices.map do |i|
             stmt.order_by.map { |item| effective_order_value(item, stmt, rows[i], src_rows[i], schema, binder, col_names) }
           end
-          sorted = indices.sort do |a, b|
-            c = 0
-            stmt.order_by.each_with_index do |item, k|
-              c = compare_order_values(keys[a][k], keys[b][k], item)
-              break if c != 0
-            end
-            c
-          end
-          return sorted.map { |i| rows[i] }
+          return stable_sort_indices(keys, stmt.order_by).map { |i| rows[i] }
         end
       end
       if col_names.empty?
@@ -2981,15 +2984,7 @@ module TrashPandaDB::SQL
           projected_order_key(item, stmt, rows[i], col_names, schema)
         end
       end
-      sorted = indices.sort do |a, b|
-        c = 0
-        stmt.order_by.each_with_index do |item, k|
-          c = compare_order_values(keys[a][k], keys[b][k], item)
-          break if c != 0
-        end
-        c
-      end
-      sorted.map { |i| rows[i] }
+      stable_sort_indices(keys, stmt.order_by).map { |i| rows[i] }
     end
 
     private def projected_order_key(item : AST::OrderItem, stmt : AST::Select, row : Row, col_names : Array(String), schema : TableSchema? = nil) : Value
@@ -3088,16 +3083,11 @@ module TrashPandaDB::SQL
 
       partition_groups.each do |_, indices|
         sorted = if w.order_by.present?
-          indices.sort { |a, b|
-            cmp = 0
-            w.order_by.each do |item|
-              va = eval_expr(item.expr, rows[a], schema, binder)
-              vb = eval_expr(item.expr, rows[b], schema, binder)
-              cmp = compare_order_values(va, vb, item)
-              break if cmp != 0
-            end
-            cmp
-          }
+          win_keys = {} of Int32 => Array(Value)
+          indices.each do |idx|
+            win_keys[idx] = w.order_by.map { |item| eval_expr(item.expr, rows[idx], schema, binder) }
+          end
+          indices.sort { |a, b| compare_order_keys(win_keys[a], win_keys[b], w.order_by, a, b) }
         else
           indices.dup
         end
@@ -3368,8 +3358,10 @@ module TrashPandaDB::SQL
         else
           expr.values.map { |e| eval_expr(e, row, schema, binder, excluded_row) }
         end
-        is_in = members.any? { |m| !val.nil? && compare_values(val, m) == 0 }
-        (expr.negated ? !is_in : is_in).as(Value)
+        found = !val.nil? && members.any? { |m| !m.nil? && compare_values(val, m) == 0 }
+        has_null = val.nil? || members.any? { |m| m.nil? }
+        return nil.as(Value) if !found && has_null
+        (expr.negated ? !found : found).as(Value)
       when AST::LikeExpr
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         pat = eval_expr(expr.pattern, row, schema, binder, excluded_row)
@@ -3609,6 +3601,7 @@ module TrashPandaDB::SQL
     end
 
     private def cmp_result(op : AST::BinOp::Op, l : Value, r : Value) : Value
+      return nil.as(Value) if l.nil? || r.nil?
       cmp = compare_values(l, r)
       result = case op
       when AST::BinOp::Op::Eq then cmp == 0
