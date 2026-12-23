@@ -433,5 +433,93 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_equal large, tree.search(codec.encode_key(2_i64)).not_nil!
     assert_equal small, tree.search(codec.encode_key(3_i64)).not_nil!
   end
+
+  def test_scan_from_yields_exact_start_key_inclusive
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    5.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[i.to_u8]) }
+    keys = [] of Int64
+    tree.scan_from(codec.encode_key(2_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert_equal [2_i64, 3, 4], keys
+  end
+
+  def test_scan_from_between_keys_starts_at_next_key
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    [0_i64, 10_i64, 20_i64].each { |i| tree.insert(codec.encode_key(i), Bytes[1]) }
+    keys = [] of Int64
+    tree.scan_from(codec.encode_key(3_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert_equal [10_i64, 20], keys
+  end
+
+  def test_scan_from_before_first_and_after_last
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    3.times { |i| tree.insert(codec.encode_key(i.to_i64), Bytes[i.to_u8]) }
+    keys = [] of Int64
+    tree.scan_from(codec.encode_key(-100_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert_equal [0_i64, 1, 2], keys
+    keys.clear
+    tree.scan_from(codec.encode_key(100_i64)) { |k, _| keys << codec.decode_key(k) }
+    assert keys.empty?
+  end
+
+  def test_scan_from_empty_tree_yields_nothing
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    count = 0
+    tree.scan_from(codec.encode_key(0_i64)) { |_, _| count += 1 }
+    assert_equal 0, count
+  end
+
+  def test_scan_from_across_splits_and_overflow_values
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    big = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x5C_u8)
+    200.times do |i|
+      val = i == 150 ? big : Bytes.new(100, (i % 256).to_u8)
+      tree.insert(codec.encode_key(i.to_i64), val)
+    end
+    keys = [] of Int64
+    vals = Hash(Int64, Bytes).new
+    tree.scan_from(codec.encode_key(120_i64)) do |k, v|
+      id = codec.decode_key(k)
+      keys << id
+      vals[id] = v
+    end
+    assert_equal (120...200).map(&.to_i64), keys
+    assert_equal big, vals[150]
+  end
+
+  def test_scan_from_prefix_range_excludes_other_prefixes
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    # Index-style keys: prefix("a") + rowid, prefix("b") + rowid.
+    {"a", "b"}.each do |p|
+      3.times do |i|
+        key = codec.encode_index_key(p.as(TrashPandaDB::SQL::Value), i.to_i64)
+        tree.insert(key, Bytes[i.to_u8])
+      end
+    end
+    rows = [] of Int64
+    prefix_a = codec.encode_index_prefix("a".as(TrashPandaDB::SQL::Value))
+    tree.scan_from(prefix_a) do |k, _|
+      break unless k[0, prefix_a.size].to_a == prefix_a.to_a
+      rows << codec.decode_index_rowid(k)
+    end
+    assert_equal [0_i64, 1, 2], rows
+  end
 end
 

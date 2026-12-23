@@ -410,4 +410,63 @@ class TrashPandaDBStorageRowCodecTest < TPDBTest
   def test_decode_index_rowid_rejects_short_key
     assert_raises_matching(DB::Error, /corrupt index key/) { RC.decode_index_rowid(Bytes[1_u8, 2_u8]) }
   end
+
+  def test_index_key_orders_by_column_then_rowid
+    key = ->(col : TrashPandaDB::SQL::Value, rowid : Int64) { RC.encode_index_key(col, rowid) }
+    a1 = key.call("a".as(TrashPandaDB::SQL::Value), 1_i64)
+    a2 = key.call("a".as(TrashPandaDB::SQL::Value), 2_i64)
+    b0 = key.call("b".as(TrashPandaDB::SQL::Value), 0_i64)
+    assert (a1 <=> a2) < 0
+    assert (a2 <=> b0) < 0
+    n1 = key.call((-5_i64).as(TrashPandaDB::SQL::Value), 9_i64)
+    n2 = key.call((-5_i64).as(TrashPandaDB::SQL::Value), 10_i64)
+    assert (n1 <=> n2) < 0
+    m10 = key.call((-10_i64).as(TrashPandaDB::SQL::Value), 0_i64)
+    assert (m10 <=> n1) < 0
+  end
+
+  def test_index_prefix_terminator_orders_shorter_string_first
+    short = RC.encode_index_prefix("a".as(TrashPandaDB::SQL::Value))
+    long = RC.encode_index_prefix("aa".as(TrashPandaDB::SQL::Value))
+    assert (short <=> long) < 0
+    assert_equal 0_u8, short[short.size - 1]
+  end
+
+  def test_index_key_empty_string_column_round_trips_rowid
+    key = RC.encode_index_key("".as(TrashPandaDB::SQL::Value), -7_i64)
+    assert_equal(-7_i64, RC.decode_index_rowid(key))
+    assert_equal Bytes[0_u8].to_a, RC.encode_index_prefix("".as(TrashPandaDB::SQL::Value)).to_a
+  end
+
+  def test_index_key_multi_column_prefix_of_first_column_only
+    prefix = RC.encode_index_prefix(10_i64.as(TrashPandaDB::SQL::Value))
+    k1 = RC.encode_index_key([10_i64.as(TrashPandaDB::SQL::Value), "x".as(TrashPandaDB::SQL::Value)] of TrashPandaDB::SQL::Value, 1_i64)
+    k2 = RC.encode_index_key([10_i64.as(TrashPandaDB::SQL::Value), "y".as(TrashPandaDB::SQL::Value)] of TrashPandaDB::SQL::Value, 2_i64)
+    other = RC.encode_index_key([11_i64.as(TrashPandaDB::SQL::Value), "x".as(TrashPandaDB::SQL::Value)] of TrashPandaDB::SQL::Value, 1_i64)
+    assert_equal prefix.to_a, k1[0, prefix.size].to_a
+    assert_equal prefix.to_a, k2[0, prefix.size].to_a
+    refute_equal prefix.to_a, other[0, prefix.size].to_a
+    assert (k1 <=> k2) < 0
+    assert (k2 <=> other) < 0
+    assert_equal 1_i64, RC.decode_index_rowid(k1)
+    assert_equal 2_i64, RC.decode_index_rowid(k2)
+  end
+
+  def test_decode_index_rowid_exactly_eight_bytes_is_rowid_only
+    assert_equal 42_i64, RC.decode_index_rowid(RC.encode_key(42_i64))
+    assert_raises_matching(DB::Error, /corrupt index key/) { RC.decode_index_rowid(Bytes.new(7, 1_u8)) }
+    assert_raises_matching(DB::Error, /corrupt index key/) { RC.decode_index_rowid(Bytes.empty) }
+  end
+
+  def test_encode_index_prefix_empty_array_is_empty
+    assert_equal 0, RC.encode_index_prefix([] of TrashPandaDB::SQL::Value).size
+  end
+
+  def test_encode_key_negative_and_extreme_ordering
+    keys = [Int64::MIN, -1_i64, 0_i64, 1_i64, Int64::MAX].map { |v| RC.encode_key(v) }
+    keys.each_cons(2) { |pair| assert (pair[0] <=> pair[1]) < 0, "expected #{pair[0].to_a} < #{pair[1].to_a}" }
+    [Int64::MIN, -1_i64, 0_i64, 1_i64, Int64::MAX].each do |v|
+      assert_equal v, RC.decode_key(RC.encode_key(v))
+    end
+  end
 end
