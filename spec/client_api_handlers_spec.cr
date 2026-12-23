@@ -562,6 +562,19 @@ class CheckSnapshotTest < TPDBTest
     assert_includes output_text, "Error opening snapshot"
   end
 
+  def test_does_not_mutate_live_snapshot_files
+    dir = fixture_dir
+    write_snapshot_db(dir, with_hammer: true)
+    File.write(File.join(dir, "raft_snapshot.db.vacuum-tmp"), "stale")
+    before = Dir.glob(File.join(dir, "*")).sort.map { |f| {f, File.read(f)} }.to_h
+
+    ok, output_text = check_snapshot_run(dir)
+    assert ok, "check_snapshot failed: #{output_text}"
+
+    after = Dir.glob(File.join(dir, "*")).sort.map { |f| {f, File.read(f)} }.to_h
+    assert_equal before, after
+  end
+
   def test_empty_dir_is_reported_not_fatal
     dir = fixture_dir
 

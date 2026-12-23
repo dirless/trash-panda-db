@@ -36,26 +36,42 @@ end
 
 puts "\n=== Opening snapshot DB ==="
 begin
-  pager = TrashPandaDB::Storage::Pager.new(snap_path)
-  db = TrashPandaDB::SQL::Database.new(pager)
-  r = db.execute("SELECT name FROM __tpdb_catalog WHERE type = 'table'", [] of TrashPandaDB::SQL::Value)
-  case r
-  when TrashPandaDB::SQL::QueryResult
-    puts "  Tables: #{r.rows.map { |row| row[0] }.join(", ")}"
-  else
-    puts "  Unexpected result type: #{r.class}"
-  end
-
+  # Pager has no read-only mode: it opens r+b, replays (and can checkpoint
+  # over) the WAL, and deletes stale VACUUM temp files next to the DB, so
+  # opening the live snapshot in place could mutate a running node's files.
+  # Inspect a throwaway copy of the snapshot (plus its WAL, if any) instead.
+  tmp_dir  = File.join(Dir.tempdir, "tpdb_check_snapshot_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+  tmp_path = File.join(tmp_dir, "raft_snapshot.db")
   begin
-    c = db.execute("SELECT COUNT(*) FROM hammer", [] of TrashPandaDB::SQL::Value)
-    case c
-    when TrashPandaDB::SQL::QueryResult
-      puts "  hammer rows: #{c.rows[0][0]}"
-    else
-      puts "  hammer: no rows returned"
+    Dir.mkdir_p(tmp_dir)
+    if File.exists?(snap_path)
+      File.copy(snap_path, tmp_path)
+      File.copy("#{snap_path}-wal", "#{tmp_path}-wal") if File.exists?("#{snap_path}-wal")
     end
-  rescue ex
-    puts "  hammer: MISSING - #{ex.message}"
+    pager = TrashPandaDB::Storage::Pager.new(tmp_path)
+    db = TrashPandaDB::SQL::Database.new(pager)
+    r = db.execute("SELECT name FROM __tpdb_catalog WHERE type = 'table'", [] of TrashPandaDB::SQL::Value)
+    case r
+    when TrashPandaDB::SQL::QueryResult
+      puts "  Tables: #{r.rows.map { |row| row[0] }.join(", ")}"
+    else
+      puts "  Unexpected result type: #{r.class}"
+    end
+
+    begin
+      c = db.execute("SELECT COUNT(*) FROM hammer", [] of TrashPandaDB::SQL::Value)
+      case c
+      when TrashPandaDB::SQL::QueryResult
+        puts "  hammer rows: #{c.rows[0][0]}"
+      else
+        puts "  hammer: no rows returned"
+      end
+    rescue ex
+      puts "  hammer: MISSING - #{ex.message}"
+    end
+  ensure
+    Dir.glob(File.join(tmp_dir, "*")).each { |f| File.delete(f) rescue nil }
+    Dir.delete(tmp_dir) rescue nil
   end
 rescue ex
   puts "  Error opening snapshot: #{ex.class}: #{ex.message}"
