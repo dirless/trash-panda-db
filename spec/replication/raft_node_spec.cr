@@ -1621,3 +1621,63 @@ class RaftNodePendingProposeFailureTest < TPDBTest
     assert_includes outcome.not_nil!, "stepped down"
   end
 end
+
+# Issue #88: a corrupt raft_state.json must not silently reset current_term
+# to 0 / voted_for to nil on load; that would let the node vote again in an
+# old term. Missing file is still a fresh start; a valid file round-trips.
+class RaftNodePersistentStateLoadTest < TPDBTest
+  @node : RaftNode?
+  @dir : String = ""
+
+  def setup
+    @dir = File.join(Dir.tempdir, "tpdb_pstate_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    system("rm -rf #{@dir}") rescue nil
+    Dir.mkdir_p(@dir)
+  end
+
+  def teardown
+    @node.try &.stop rescue nil
+    system("rm -rf #{@dir}") rescue nil
+  end
+
+  private def build_node
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, data_dir: @dir)
+  end
+
+  def test_missing_state_file_starts_fresh
+    node = build_node
+    @node = node
+    assert_equal 0_i64, node.current_term
+  end
+
+  def test_corrupt_state_file_raises_on_construction
+    File.write(File.join(@dir, "raft_state.json"), "{not json")
+    assert_raises_matching(RaftLog::CorruptError, /cannot load persistent Raft state/) { build_node }
+  end
+
+  def test_state_file_with_missing_fields_raises_on_construction
+    File.write(File.join(@dir, "raft_state.json"), %({"current_term":3}))
+    assert_raises_matching(RaftLog::CorruptError, /cannot load persistent Raft state/) { build_node }
+  end
+
+  def test_valid_state_file_round_trips_term_and_vote
+    node = build_node
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    assert node.current_term >= 1
+    node.stop
+    @node = nil
+
+    state_path = File.join(@dir, "raft_state.json")
+    assert File.exists?(state_path), "state file not persisted"
+    persisted = File.read(state_path)
+    assert_includes persisted, %("voted_for":"n1")
+    term_before_restart = node.current_term
+
+    node2 = build_node
+    @node = node2
+    assert_equal term_before_restart, node2.current_term
+  end
+end

@@ -1734,6 +1734,12 @@ module TrashPandaDB::Replication
       raise ex
     end
 
+    # An absent file is legitimate (fresh node, never persisted). But an
+    # existing file we cannot parse must fail loudly: silently resetting
+    # current_term to 0 and voted_for to nil would let this node vote again
+    # in a term it already voted in and rejoin at term 0, breaking Raft's
+    # election safety. write_json_atomic writes via tmp+rename+dir fsync, so
+    # a torn file here is genuine corruption, not a crash remnant.
     private def load_persistent_state
       path = @state_path || return
       return unless File.exists?(path)
@@ -1742,7 +1748,11 @@ module TrashPandaDB::Replication
       @voted_for    = state.voted_for
       @commit_index = state.commit_index
       @last_applied = state.last_applied
-    rescue
+    rescue ex
+      raise RaftLog::CorruptError.new(
+        "cannot load persistent Raft state from #{path}: #{ex.message || ex.class.name}." \
+        "Refusing to start with a reset term/vote; fix or remove the corrupt file explicitly."
+      )
     end
 
     # ── Networking ────────────────────────────────────────────────────────────
