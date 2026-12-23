@@ -1,23 +1,40 @@
 [Unit]
 Description=TrashPandaDB Raft node
 Documentation=https://github.com/dirless/trash-panda-db
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
 User=trashpandadb
 Group=trashpandadb
 EnvironmentFile=-/etc/trashpandadb/env
-ExecStart=/bin/sh -c 'exec /usr/bin/trashpandadb \
-    --raft 0.0.0.0:${RAFT_PORT} \
-    --client 0.0.0.0:${CLIENT_PORT} \
-    --data-dir /var/lib/trashpandadb \
-    ${DNS_PEERS:+--dns-peers "$DNS_PEERS"} \
-    ${DNS_MINIMUM_CLUSTER_SIZE:+--dns-minimum-cluster-size "$DNS_MINIMUM_CLUSTER_SIZE"}'
+ExecStart=/usr/bin/trashpandadb --data-dir ${DATA_DIR}
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal
 StandardError=journal
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RemoveIPC=true
+UMask=0077
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectHostname=true
+ReadWritePaths=/var/lib/trashpandadb
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

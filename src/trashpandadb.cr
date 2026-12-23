@@ -462,17 +462,44 @@ module RaftNodeServer
     sock.close rescue nil
   end
 
+  def self.env_or(name : String, fallback : String) : String
+    value = ENV[name]?
+    value.nil? || value.empty? ? fallback : value
+  end
+
+  def self.env_present(name : String) : String?
+    value = ENV[name]?
+    value.nil? || value.empty? ? nil : value
+  end
+
+  def self.env_int(name : String, fallback : Int32) : Int32
+    value = ENV[name]?
+    return fallback if value.nil? || value.empty?
+    parsed = value.to_i?
+    parsed.nil? ? fallback : parsed
+  end
+
+  def self.env_list(name : String) : Array(String)
+    value = ENV[name]?
+    return [] of String if value.nil? || value.empty?
+    value.split(',').map(&.strip).reject(&.empty?)
+  end
+
   def self.run(argv : Array(String))
-    node_id         = ""
-    raft_addr       = "0.0.0.0:9001"
-    client_addr     = "0.0.0.0:9002"
-    peers           = [] of String
+    node_id         = env_or("NODE_ID", "")
+    raft_addr       = "0.0.0.0:#{env_int("RAFT_PORT", 9001)}"
+    client_addr     = "0.0.0.0:#{env_int("CLIENT_PORT", 9002)}"
+    peers           = env_list("RAFT_PEERS")
     client_peers    = Hash(String, String).new
-    data_dir        = nil.as(String?)
-    dns_peers_host  = nil.as(String?)
-    dns_raft_port   = 9001
-    dns_client_port = 9002
-    dns_min_cluster_size = 3
+    env_list("CLIENT_PEERS").each do |spec|
+      id, addr = spec.split("=", 2)
+      client_peers[id] = addr if addr
+    end
+    data_dir        = env_present("DATA_DIR")
+    dns_peers_host  = env_present("DNS_PEERS")
+    dns_raft_port   = env_int("DNS_RAFT_PORT", 9001)
+    dns_client_port = env_int("DNS_CLIENT_PORT", 9002)
+    dns_min_cluster_size = env_int("DNS_MINIMUM_CLUSTER_SIZE", 3)
     join_addr       = nil.as(String?)
 
     OptionParser.parse(argv) do |opts|
