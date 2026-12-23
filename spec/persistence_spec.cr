@@ -12,28 +12,49 @@ private def cleanup_persist
 end
 
 class ReturningPersistenceTest < TPDBTest
-  def test_dml_returning_commits_before_close
-    path = File.join(Dir.tempdir, "tpdb_returning_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}.tpdb")
+  private def assert_returning_commits(prefix : String, dml : String, check_sql : String, seed : Bool = false, &)
+    path = File.join(Dir.tempdir, "tpdb_returning_#{prefix}_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}.tpdb")
     pager1 = TrashPandaDB::Storage::Pager.new(path)
     pager2 : TrashPandaDB::Storage::Pager? = nil
     begin
       db1 = TrashPandaDB::SQL::Database.new(pager1)
       empty = [] of TrashPandaDB::SQL::Value
       db1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", empty)
-      qr = db1.execute("INSERT INTO t (v) VALUES ('returning') RETURNING id", empty)
-      assert_equal 1_i64, qr.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+      db1.execute("INSERT INTO t (v) VALUES ('seed')", empty) if seed
+      qr = db1.execute(dml, empty)
+      assert_equal 1, qr.as(TrashPandaDB::SQL::QueryResult).rows.size
 
       # Simulate a crash: read the WAL back through a fresh pager without
       # closing the first one. Uncommitted dirty frames are not replayed.
       pager2 = TrashPandaDB::Storage::Pager.new(path)
       db2 = TrashPandaDB::SQL::Database.new(pager2)
-      count = db2.execute("SELECT COUNT(*) FROM t", empty).as(TrashPandaDB::SQL::QueryResult).rows.first.first
-      assert_equal 1_i64, count
+      yield db2.execute(check_sql, empty).as(TrashPandaDB::SQL::QueryResult).rows.first.first
     ensure
       pager2.try(&.close) rescue nil
       pager1.close rescue nil
       File.delete(path) rescue nil
       File.delete("#{path}-wal") rescue nil
+    end
+  end
+
+  def test_dml_returning_commits_before_close
+    assert_returning_commits("insert", "INSERT INTO t (v) VALUES ('returning') RETURNING id",
+      "SELECT COUNT(*) FROM t") do |count|
+      assert_equal 1_i64, count
+    end
+  end
+
+  def test_update_returning_commits_before_close
+    assert_returning_commits("update", "UPDATE t SET v = 'updated' WHERE id = 1 RETURNING v",
+      "SELECT v FROM t WHERE id = 1", seed: true) do |v|
+      assert_equal "updated", v
+    end
+  end
+
+  def test_delete_returning_commits_before_close
+    assert_returning_commits("delete", "DELETE FROM t WHERE id = 1 RETURNING v",
+      "SELECT COUNT(*) FROM t", seed: true) do |count|
+      assert_equal 0_i64, count
     end
   end
 end
