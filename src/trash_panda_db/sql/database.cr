@@ -759,10 +759,18 @@ module TrashPandaDB::SQL
       @mutex.synchronize do
         db_path = @pager.path
         raise "pager has no file path" unless db_path
-        @pager.close
-        wal_path = db_path + "-wal"
-        File.delete(wal_path) rescue nil
-        File.copy(path, db_path)
+        tmp_path = db_path + ".replace-tmp"
+        begin
+          File.copy(path, tmp_path)
+          File.open(tmp_path, "r") { |f| f.fsync }
+          @pager.close
+          File.delete(db_path + "-wal") rescue nil
+          File.rename(tmp_path, db_path)
+          fsync_dir(db_path)
+        rescue ex
+          File.delete(tmp_path) rescue nil
+          raise ex
+        end
         @pager = Storage::Pager.new(db_path)
         load_catalog
       end
@@ -774,7 +782,7 @@ module TrashPandaDB::SQL
       @mutex.synchronize do
         old_path = @pager.path
         @pager.close
-        if old_path && File.exists?(old_path)
+        if old_path
           wal_path = old_path + "-wal"
           File.delete(old_path) rescue nil
           File.delete(wal_path) rescue nil

@@ -2321,6 +2321,31 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     refute reply.success
     refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
   end
+
+  # R-12: a leader that lost a chunk reply restarts at offset 0 with the
+  # same transfer identity; that is a retry, not a conflicting transfer.
+  def test_same_identity_chunk_zero_restart_is_accepted
+    path = make_db_file("restart.db", "restart")
+    first, rest = chunked(path)
+    assert send_chunk(3_i64, "legit", 70_i64, 3_i64, 0_i64, first, false).success
+    assert send_chunk(3_i64, "legit", 70_i64, 3_i64, 0_i64, first, false).success
+    assert send_chunk(3_i64, "legit", 70_i64, 3_i64, first.bytesize.to_i64, rest, true).success
+    assert_equal 70_i64, @node.not_nil!.snapshot_last_index
+  end
+
+  # R-12: a duplicate snapshot at an already committed/applied index must be
+  # rejected before replacing the live pager with its bytes.
+  def test_redundant_snapshot_at_committed_index_does_not_replace_pager
+    path1 = make_db_file("first.db", "first")
+    assert send_chunk(3_i64, "legit", 80_i64, 3_i64, 0_i64, File.read(path1), true).success
+    assert_equal 80_i64, @node.not_nil!.snapshot_last_index
+
+    path2 = make_db_file("second.db", "second")
+    reply = send_chunk(3_i64, "legit", 80_i64, 3_i64, 0_i64, File.read(path2), true)
+    refute reply.success
+    result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
+    assert_equal "first", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+  end
 end
 
 # C-01 residual: dial_peer must never resolve a hostname synchronously.
@@ -2414,8 +2439,8 @@ class RaftNodePreVotePeerAdditionTest < TPDBTest
   end
 
   def test_vote_collect_timeout_bounds_a_round_but_allows_rpc_timeouts
-    assert_equal 5000, VOTE_COLLECT_TIMEOUT_MS,
-      "vote collection must remain bounded even though it exceeds the old minimum"
+    assert VOTE_COLLECT_TIMEOUT_MS < ELECTION_TIMEOUT_MIN,
+      "vote collection must expire before the minimum election timeout"
     assert VOTE_COLLECT_TIMEOUT_MS > RPC_CONNECT_TIMEOUT_MS + RPC_READ_TIMEOUT_MS,
       "vote collection must outwait one full send_rpc round"
   end
@@ -2492,5 +2517,611 @@ class RaftNodePreVotePeerAdditionTest < TPDBTest
     @node = nil
     staller.close rescue nil
     @staller = nil
+  end
+end
+
+# R-01/R-02/R-03/R-04/R-05/R-06/R-07/R-08/R-09/R-11/R-13/R-14/R-16 regression
+# tests. Helpers are kept local to this block with unique names.
+
+private def review_wire_rpc(port : Int32, msg) : String
+  sock : TCPSocket? = nil
+  begin
+    s = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock = s
+    s.read_timeout = 5.seconds
+    s.puts msg.to_wire
+    s.gets || raise "no reply"
+  ensure
+    sock.try &.close rescue nil
+  end
+end
+
+private def review_make_db_file(path : String, marker : String = "snap") : String
+  db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(path))
+  db.execute("CREATE TABLE snap_t (v TEXT)", [] of TrashPandaDB::SQL::Value)
+  db.execute("INSERT INTO snap_t VALUES (?)", [marker] of TrashPandaDB::SQL::Value)
+  db.flush_and_checkpoint
+  db.pager.close
+  path
+end
+
+private def review_tmp_dir(tag : String) : String
+  dir = File.join(Dir.tempdir, "tpdb_#{tag}_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+  Dir.mkdir_p(dir)
+  dir
+end
+
+private class SlowApplyDatabase < TrashPandaDB::SQL::Database
+  getter entered = Channel(Nil).new(1)
+  getter release = Channel(Nil).new(1)
+
+  def execute(sql : String, args : Array(TrashPandaDB::SQL::Value), in_txn : Bool = false) : TrashPandaDB::SQL::ExecuteResult
+    if sql.includes?("SLOW_APPLY_MARK")
+      @entered.send(nil) rescue nil
+      @release.receive rescue nil
+    end
+    super
+  end
+end
+
+private class SlowCopyDatabase < TrashPandaDB::SQL::Database
+  getter copying = Channel(Nil).new(1)
+  getter resume = Channel(Nil).new(1)
+
+  def copy_db_file(dest : String) : Nil
+    @copying.send(nil) rescue nil
+    @resume.receive rescue nil
+    super
+  end
+end
+
+# Minimal peer speaking both the framed and line protocols, used to drive
+# framing/read-index/election behaviours deterministically.
+private class ReviewProtocolPeer
+  getter port : Int32
+  getter framed_connections = Atomic(Int32).new(0)
+  getter line_connections = Atomic(Int32).new(0)
+  getter higher_term_on_line_ae = Atomic(Bool).new(false)
+
+  def initialize(@close_framed_after_reply : Bool)
+    @port = find_free_port
+    @server = TCPServer.new("127.0.0.1", @port)
+    spawn { accept_loop }
+  end
+
+  def close
+    @server.close rescue nil
+  end
+
+  private def accept_loop
+    loop do
+      sock = @server.accept?
+      break unless sock
+      spawn handle(sock)
+    end
+  rescue
+  end
+
+  private def handle(sock : TCPSocket)
+    sock.read_timeout = 5.seconds
+    sock.write_timeout = 5.seconds
+    first = Bytes.new(1)
+    return if sock.read(first) == 0
+    if first[0] == 0_u8
+      @framed_connections.add(1)
+      header = Bytes.new(4)
+      header[0] = first[0]
+      return unless read_exact(sock, header[1, 3])
+      loop do
+        len = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) | (header[2].to_u32 << 8) | header[3].to_u32
+        payload = Bytes.new(len)
+        return unless read_exact(sock, payload)
+        msg = Replication.parse_message(String.new(payload))
+        reply = reply_for(msg, framed: true)
+        return unless reply
+        write_frame(sock, reply.to_wire)
+        return if @close_framed_after_reply
+        return unless read_exact(sock, header)
+      end
+    else
+      @line_connections.add(1)
+      rest = sock.gets || ""
+      msg = Replication.parse_message((String.new(first) + rest).strip)
+      reply = reply_for(msg, framed: false)
+      sock.puts reply.to_wire if reply
+    end
+  rescue
+  ensure
+    sock.close rescue nil
+  end
+
+  private def reply_for(msg, framed : Bool)
+    case msg
+    when RequestVote
+      RequestVoteReply.new(msg.term, true)
+    when PreVoteRequest
+      PreVoteReply.new(msg.term, true)
+    when AppendEntries
+      if !framed && @higher_term_on_line_ae.get
+        AppendEntriesReply.new(msg.term + 50_i64, false, 0_i64)
+      else
+        AppendEntriesReply.new(msg.term, true, msg.prev_log_index + msg.entries.size.to_i64)
+      end
+    when InstallSnapshot
+      InstallSnapshotReply.new(msg.term, true)
+    else
+      nil
+    end
+  end
+
+  private def write_frame(sock : TCPSocket, wire : String) : Nil
+    bytes = wire.to_slice
+    len = bytes.size.to_u32
+    header = Bytes.new(4)
+    header[0] = (len >> 24).to_u8
+    header[1] = (len >> 16).to_u8
+    header[2] = (len >> 8).to_u8
+    header[3] = len.to_u8
+    sock.write(header)
+    sock.write(bytes)
+    sock.flush
+  end
+
+  private def read_exact(sock : TCPSocket, buf : Bytes) : Bool
+    total = 0
+    while total < buf.size
+      n = sock.read(buf[total, buf.size - total])
+      return false if n == 0
+      total += n
+    end
+    true
+  rescue
+    false
+  end
+end
+
+class RaftNodeReviewFixesProtocolTest < TPDBTest
+  @node : RaftNode?
+  @nodes : Array(RaftNode) = [] of RaftNode
+  @dirs : Array(String) = [] of String
+  @peers : Array(ReviewProtocolPeer) = [] of ReviewProtocolPeer
+
+  def teardown
+    @nodes.each { |n| n.stop rescue nil }
+    @peers.each &.close
+    @node.try &.stop rescue nil
+    @dirs.each { |d| system("rm -rf #{d}") rescue nil }
+  end
+
+  private def track(node : RaftNode) : RaftNode
+    @nodes << node
+    node
+  end
+
+  private def track_dir(tag : String) : String
+    d = review_tmp_dir(tag)
+    @dirs << d
+    d
+  end
+
+  private def track_peer(close_framed_after_reply : Bool = false) : ReviewProtocolPeer
+    peer = ReviewProtocolPeer.new(close_framed_after_reply)
+    @peers << peer
+    peer
+  end
+
+  private def follower_with_leader(tag : String) : Tuple(RaftNode, TrashPandaDB::SQL::Database, Int32, String)
+    dir = track_dir(tag)
+    port = find_free_port
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = track(RaftNode.new("f", "127.0.0.1:#{port}", ["leader=127.0.0.1:#{find_free_port}"], sql_db: db, data_dir: dir, joining: true))
+    node.start
+    {node, db, port, dir}
+  end
+
+  # R-01: an empty heartbeat must cap commit_index at the last entry the RPC
+  # verified (prev_log_index + entries.size), not the follower's potentially
+  # longer divergent suffix.
+  def test_heartbeat_does_not_commit_unverified_divergent_suffix
+    node, db, port, _dir = follower_with_leader("r01")
+    e1 = LogEntry.new(1_i64, 1_i64, "CREATE TABLE t (id INTEGER)")
+    e2 = LogEntry.new(1_i64, 2_i64, "INSERT INTO t VALUES (1)")
+    reply = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [e1, e2], 1_i64)))
+    assert reply.success
+    assert wait_until(3000) { node.commit_index == 1_i64 && node.last_applied >= 1_i64 }
+
+    heartbeat = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(2_i64, "leader", 1_i64, 1_i64, [] of LogEntry, 2_i64)))
+    assert heartbeat.success
+    sleep 150.milliseconds
+    assert_equal 1_i64, node.commit_index
+    count = db.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 0_i64, count
+
+    replacement = LogEntry.new(2_i64, 2_i64, "INSERT INTO t VALUES (99)")
+    review_wire_rpc(port, AppendEntries.new(2_i64, "leader", 1_i64, 1_i64, [replacement], 2_i64))
+    assert wait_until(3000) { node.commit_index == 2_i64 && node.last_applied >= 2_i64 }
+    count = db.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 1_i64, count
+    value = db.execute("SELECT id FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 99_i64, value
+  end
+
+  # R-11: a truncation that resets applied state must wake the apply fiber
+  # even when leader_commit does not advance past commit_index.
+  def test_apply_reset_notifies_without_commit_advance
+    node, db, port, _dir = follower_with_leader("r11")
+    e1 = LogEntry.new(1_i64, 1_i64, "CREATE TABLE t (id INTEGER)")
+    e2 = LogEntry.new(1_i64, 2_i64, "INSERT INTO t VALUES (1)")
+    review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [e1, e2], 2_i64))
+    assert wait_until(3000) { node.last_applied >= 2_i64 }
+    assert_equal 1_i64, db.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+
+    truncated = LogEntry.new(2_i64, 1_i64, "CREATE TABLE other (x INTEGER)")
+    review_wire_rpc(port, AppendEntries.new(2_i64, "leader", 0_i64, 0_i64, [truncated], 0_i64))
+    gone = wait_until(3000) do
+      begin
+        db.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value)
+        false
+      rescue
+        true
+      end
+    end
+    assert gone, "phantom rows from truncated suffix were not cleared after apply_reset"
+    assert_equal 0_i64, node.commit_index
+  end
+
+  # R-04: a snapshot whose last_included_index/term does not match a local
+  # entry must discard the suffix rather than retain non-monotonic terms.
+  def test_install_snapshot_discards_suffix_without_matching_term
+    node, _db, port, dir = follower_with_leader("r04a")
+    entries = [
+      LogEntry.new(5_i64, 1_i64, "CREATE TABLE a (x INTEGER)"),
+      LogEntry.new(5_i64, 2_i64, "INSERT INTO a VALUES (1)"),
+      LogEntry.new(5_i64, 3_i64, "INSERT INTO a VALUES (2)"),
+    ]
+    review_wire_rpc(port, AppendEntries.new(5_i64, "leader", 0_i64, 0_i64, entries, 0_i64))
+    assert_equal 3_i64, node.log_last_index
+
+    snap = review_make_db_file(File.join(dir, "snap.db"), "snap")
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port, InstallSnapshot.new(6_i64, "leader", 1_i64, 6_i64, Base64.strict_encode(File.read(snap)), 0_i64, true)))
+    assert reply.success
+    assert_equal 1_i64, node.log_last_index
+    assert_equal 0_i64, node.log_term_at(2_i64)
+  end
+
+  # R-04: a matching sentinel term retains the following suffix.
+  def test_install_snapshot_keeps_suffix_with_matching_term
+    node, _db, port, dir = follower_with_leader("r04b")
+    entries = [
+      LogEntry.new(5_i64, 1_i64, "CREATE TABLE a (x INTEGER)"),
+      LogEntry.new(5_i64, 2_i64, "INSERT INTO a VALUES (1)"),
+      LogEntry.new(5_i64, 3_i64, "INSERT INTO a VALUES (2)"),
+    ]
+    review_wire_rpc(port, AppendEntries.new(5_i64, "leader", 0_i64, 0_i64, entries, 0_i64))
+    snap = review_make_db_file(File.join(dir, "snap.db"), "snap")
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port, InstallSnapshot.new(5_i64, "leader", 1_i64, 5_i64, Base64.strict_encode(File.read(snap)), 0_i64, true)))
+    assert reply.success
+    assert_equal 3_i64, node.log_last_index
+    assert_equal 5_i64, node.log_term_at(2_i64)
+  end
+
+  # R-03: while the apply fiber holds the apply gate, an InstallSnapshot on a
+  # connection fiber must not bypass it and replace the live pager.
+  def test_install_snapshot_cannot_bypass_gate_held_by_apply_fiber
+    dir = track_dir("r03")
+    port = find_free_port
+    db = SlowApplyDatabase.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = track(RaftNode.new("f", "127.0.0.1:#{port}", ["leader=127.0.0.1:#{find_free_port}"], sql_db: db, data_dir: dir, joining: true))
+    node.start
+
+    review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [LogEntry.new(1_i64, 1_i64, "CREATE TABLE SLOW_APPLY_MARK (id INTEGER)")], 1_i64))
+    entered = false
+    select
+    when db.entered.receive
+      entered = true
+    when timeout(3.seconds)
+    end
+    assert entered, "apply fiber never entered the slow statement"
+
+    snap = review_make_db_file(File.join(dir, "snap.db"), "snap")
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port, InstallSnapshot.new(1_i64, "leader", 10_i64, 1_i64, Base64.strict_encode(File.read(snap)), 0_i64, true)))
+    refute reply.success, "InstallSnapshot bypassed the apply gate held by the apply fiber"
+    assert_equal 0_i64, node.snapshot_last_index
+
+    db.release.send(nil) rescue nil
+    assert wait_until(3000) { node.last_applied >= 1_i64 }
+  end
+
+  # R-05: negative numeric arguments must not turn into SQL line comments.
+  def test_inline_args_wraps_negative_numbers_and_rejects_non_finite_floats
+    db = TrashPandaDB::SQL::Database.new
+    node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db))
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    node.propose("CREATE TABLE t (id INTEGER, x INTEGER)")
+    node.propose("INSERT INTO t VALUES (1, 100)")
+    node.propose("INSERT INTO t VALUES (2, 200)")
+    node.propose("UPDATE t SET x = 10-? WHERE id = ?", [-5_i64, 1_i64] of TrashPandaDB::SQL::Value)
+    rows = node.query("SELECT id, x FROM t ORDER BY id").rows
+    assert_equal 15_i64, rows[0][1]
+    assert_equal 200_i64, rows[1][1]
+
+    node.propose("INSERT INTO t VALUES (?, -?)", [3_i64, -7_i64] of TrashPandaDB::SQL::Value)
+    value = node.query("SELECT x FROM t WHERE id = 3").rows.first.first
+    assert_equal 7_i64, value
+
+    node.propose("INSERT INTO t VALUES (5, ?)", [Int64::MIN] of TrashPandaDB::SQL::Value)
+    min_value = node.query("SELECT x FROM t WHERE id = 5").rows.first.first
+    assert_equal Int64::MIN, min_value
+
+    assert_raises_matching(ArgumentError, /non-finite/) do
+      node.propose("INSERT INTO t VALUES (4, ?)", [Float64::NAN] of TrashPandaDB::SQL::Value)
+    end
+    assert_raises_matching(ArgumentError, /non-finite/) do
+      node.propose("INSERT INTO t VALUES (4, ?)", [Float64::INFINITY] of TrashPandaDB::SQL::Value)
+    end
+  end
+
+  # R-16: transaction control hidden behind leading SQL comments is still
+  # rejected before entering the Raft log.
+  def test_transaction_control_rejects_leading_comments
+    db = TrashPandaDB::SQL::Database.new
+    node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db))
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    node.propose("CREATE TABLE t (x INTEGER)")
+    before = node.log_last_index
+
+    ["/*x*/ BEGIN", "-- lead\nBEGIN TRANSACTION", "/* multi\nline */ ROLLBACK", "/*x*/ SAVEPOINT s1", "/*x*/ COMMIT"].each do |sql|
+      assert_raises_matching(DB::Error, /transaction control/) { node.propose(sql) }
+    end
+    assert_equal before, node.log_last_index
+
+    node.propose("/* ok */ INSERT INTO t VALUES (1)")
+    assert_equal 1_i64, node.query("SELECT COUNT(*) FROM t").rows.first.first
+  end
+
+  # R-13: an empty TPDB_REPLICATION_KEY must mean "unencrypted", not a crash.
+  def test_empty_replication_key_env_does_not_crash_construction
+    old = ENV["TPDB_REPLICATION_KEY"]?
+    begin
+      ENV["TPDB_REPLICATION_KEY"] = ""
+      db = TrashPandaDB::SQL::Database.new
+      node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db))
+      node.start
+      assert wait_role(node, Role::Leader, 5000)
+      node.propose("CREATE TABLE k (x INTEGER)")
+      assert_equal 0_i64, node.query("SELECT COUNT(*) FROM k").rows.first.first
+    ensure
+      if old
+        ENV["TPDB_REPLICATION_KEY"] = old
+      else
+        ENV.delete("TPDB_REPLICATION_KEY")
+      end
+    end
+  end
+
+  # R-08: after a membership-change timeout the abandoned add_node entry is
+  # neutralized by a following config entry, so it cannot re-admit the peer.
+  def test_timed_out_add_node_cannot_readmit_peer_from_log
+    db = TrashPandaDB::SQL::Database.new
+    node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db))
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    assert_raises_matching(DB::Error, /timed out/) do
+      node.propose_add_node("ghost", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}", deadline_ms: 300)
+    end
+    assert wait_until(5000) { node.commit_index >= node.log_last_index && node.last_applied >= node.log_last_index }
+    sleep 100.milliseconds
+    refute node.members.has_key?("ghost"), "timed-out add_node was re-applied from the log"
+    assert node.log_last_index >= 2_i64, "expected a compensating config entry after the abandoned add_node"
+  end
+
+  # R-02: a prefix-snapshot InstallSnapshot taken before admission must be
+  # accepted by a --join node (including after finish_joining cleared @joining).
+  def test_joining_node_after_snapshot_catches_up_and_is_admitted
+    dir = track_dir("r02_leader")
+    port1 = find_free_port
+    db1 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    leader = track(RaftNode.new("n1", "127.0.0.1:#{port1}", [] of String, sql_db: db1, data_dir: dir))
+    leader.start
+    assert wait_role(leader, Role::Leader, 5000)
+    leader.propose("CREATE TABLE join_t (n INTEGER)")
+    (0...256).each { |i| leader.propose("INSERT INTO join_t VALUES (#{i})") }
+    assert wait_until(10000) { leader.snapshot_last_index > 0 }, "leader never took a snapshot"
+
+    port2 = find_free_port
+    dir2 = track_dir("r02_joiner")
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir2, "data.db")))
+    joiner = track(RaftNode.new(node_id: "n2", listen_addr: "127.0.0.1:#{port2}", peers: [] of String, sql_db: db2, data_dir: dir2, joining: true))
+    joiner.start
+    # Simulate the admission RPC returning before the snapshot arrives.
+    joiner.finish_joining
+
+    leader.propose_add_node("n2", "127.0.0.1:#{port2}", "127.0.0.1:#{find_free_port}", deadline_ms: 15000)
+    assert leader.members.has_key?("n2")
+    caught_up = wait_until(10000) do
+      db2.execute("SELECT COUNT(*) FROM join_t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first == 256_i64
+    rescue
+      false
+    end
+    assert caught_up, "joining node never installed the pre-join snapshot and caught up"
+  end
+
+  # R-09: one framed connection error must not permanently downgrade a peer
+  # to the legacy line protocol.
+  def test_framed_connection_drop_does_not_permanently_downgrade_peer
+    peer = track_peer(close_framed_after_reply: true)
+    db = TrashPandaDB::SQL::Database.new
+    node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db))
+    node.start
+    assert wait_role(node, Role::Leader, 6000)
+    recovered = wait_until(8000) { peer.framed_connections.get >= 2 }
+    assert recovered, "peer stayed permanently on the legacy line protocol (framed connections=#{peer.framed_connections.get})"
+  end
+
+  # R-14: a read heartbeat reply carrying a higher term must step the leader
+  # down immediately rather than leaving it acting as leader.
+  def test_read_heartbeat_higher_term_steps_down
+    peer = track_peer(close_framed_after_reply: false)
+    db = TrashPandaDB::SQL::Database.new
+    node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db))
+    node.start
+    assert wait_role(node, Role::Leader, 6000)
+    old_term = node.current_term
+    peer.higher_term_on_line_ae.set(true)
+
+    assert_raises_matching(DB::Error, /could not confirm quorum/) { node.query("SELECT 1") }
+    stepped = wait_until(1500) { node.role == Role::Follower && node.current_term > old_term }
+    assert stepped, "leader did not step down after a higher-term read-heartbeat reply"
+  end
+
+  # R-06: an exception during an election round (here a failed state write)
+  # must not kill the election fiber.
+  def test_election_fiber_survives_round_exception
+    dir = track_dir("r06")
+    port = find_free_port
+    peer = track_peer(close_framed_after_reply: false)
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db, data_dir: dir)
+    track(node)
+    log_io = IO::Memory.new
+    node.log_io = log_io
+
+    state_path = File.join(dir, "raft_state.json")
+    File.delete(state_path) rescue nil
+    Dir.mkdir_p(state_path)
+    node.start
+    saw_error = wait_until(8000) { log_io.to_s.includes?("election error") }
+    assert saw_error, "election round did not fail as staged"
+    File.delete(state_path + ".tmp") rescue nil
+    Dir.delete(state_path) rescue nil
+
+    assert wait_role(node, Role::Leader, 10000), "election fiber died after a failed election round"
+  end
+
+  # R-07: a stale snapshot boundary invalidated during the unlocked DB copy
+  # must not publish a pointer or canonical snapshot over the previous one.
+  def test_take_snapshot_does_not_publish_when_boundary_invalidated
+    dir = track_dir("r07")
+    port = find_free_port
+    peer = track_peer(close_framed_after_reply: false)
+    db = SlowCopyDatabase.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = track(RaftNode.new("n1", "127.0.0.1:#{port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db, data_dir: dir))
+    node.start
+    assert wait_role(node, Role::Leader, 6000)
+
+    node.propose("CREATE TABLE snap_guard (n INTEGER)")
+    # The leader's no-op entry plus this table and 254 inserts fill exactly
+    # 256 applied entries so the last propose returns before the snapshot copy.
+    (0...254).each { |i| node.propose("INSERT INTO snap_guard VALUES (#{i})") }
+
+    copying = false
+    select
+    when db.copying.receive
+      copying = true
+    when timeout(10.seconds)
+    end
+    assert copying, "snapshot copy never started"
+
+    # Invalidate the snapshot boundary while the unlocked copy is blocked.
+    review_wire_rpc(port, AppendEntries.new(node.current_term + 1, "n2", 0_i64, 0_i64, [LogEntry.new(node.current_term + 1, 1_i64, "CREATE TABLE divergent (x INTEGER)")], 0_i64))
+    db.resume.send(nil) rescue nil
+
+    staged = wait_until(5000) { File.exists?(File.join(dir, "raft_snapshot.gen1.json")) }
+    assert staged, "snapshot staging never completed"
+    sleep 100.milliseconds
+    refute File.exists?(File.join(dir, "raft_snapshot.pointer.json")), "stale snapshot pointer was published"
+    refute File.exists?(File.join(dir, "raft_snapshot.db")), "stale canonical snapshot was exported"
+    assert_equal 0_i64, node.log_base_index
+  end
+end
+
+# R-10: synchronized public getters and concurrent writes must not deadlock
+# or observe inconsistent state.
+class RaftNodeReviewFixesSynchronizationTest < TPDBTest
+  def test_public_getters_are_safe_while_writes_run
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    errors = Channel(Exception?).new(1)
+    spawn do
+      begin
+        200.times do
+          node.role
+          node.current_term
+          node.leader_id
+          node.commit_index
+          node.last_applied
+          node.last_heartbeat
+          node.members
+          node.client_addr_for("n2")
+          Fiber.yield
+        end
+        errors.send(nil)
+      rescue ex
+        errors.send(ex)
+      end
+    end
+
+    node.propose("CREATE TABLE sync_t (x INTEGER)")
+    20.times { |i| node.propose("INSERT INTO sync_t VALUES (#{i})") }
+    select
+    when err = errors.receive
+      assert_nil err, "getter raised: #{err.try(&.message)}"
+    when timeout(10.seconds)
+      flunk "getters wedged during concurrent writes"
+    end
+  ensure
+    node.try &.stop rescue nil
+  end
+end
+
+# R-15: database pager replacement WAL edge case.
+class DatabaseReviewFixesRecreatePagerTest < TPDBTest
+  def test_recreate_pager_deletes_stale_wal_when_db_file_missing
+    dir = review_tmp_dir("r15db")
+    begin
+      path = File.join(dir, "data.db")
+      db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(path))
+      db.execute("CREATE TABLE stale_wal (x INTEGER)", [] of TrashPandaDB::SQL::Value)
+      db.execute("INSERT INTO stale_wal VALUES (1)", [] of TrashPandaDB::SQL::Value)
+      # Frames stay in the WAL below the auto-checkpoint threshold.
+      db.commit_pager
+      refute db.pager.wal.committed.empty?, "test setup: expected committed WAL frames"
+      # The main file disappears while the stale WAL survives.
+      File.delete(path)
+
+      db.recreate_pager!
+      assert_raises_matching(DB::Error, /no such table/) do
+        db.execute("SELECT COUNT(*) FROM stale_wal", [] of TrashPandaDB::SQL::Value)
+      end
+      db.pager.close rescue nil
+    ensure
+      system("rm -rf #{dir}") rescue nil
+    end
+  end
+
+  def test_replace_pager_from_file_swaps_in_a_complete_file
+    dir = review_tmp_dir("r15replace")
+    begin
+      src = review_make_db_file(File.join(dir, "source.db"), "replaced")
+      dest_path = File.join(dir, "dest.db")
+      db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(dest_path))
+      db.execute("CREATE TABLE old_table (x INTEGER)", [] of TrashPandaDB::SQL::Value)
+      db.commit_pager
+
+      db.replace_pager_from_file(src)
+      result = db.execute("SELECT v FROM snap_t", [] of TrashPandaDB::SQL::Value)
+      assert_equal "replaced", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+      refute File.exists?(dest_path + ".replace-tmp")
+      db.pager.close rescue nil
+    ensure
+      system("rm -rf #{dir}") rescue nil
+    end
   end
 end

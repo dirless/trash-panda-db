@@ -625,3 +625,56 @@ class RaftLogConcurrentRewriteTest < TPDBTest
     log.close
   end
 end
+
+
+class RaftLogReviewFixesCrcTest < TPDBTest
+  def setup
+    system("rm -rf #{tmp_dir}")
+    Dir.mkdir_p(tmp_dir)
+  end
+
+  def teardown
+    system("rm -rf #{tmp_dir}")
+  end
+
+  private def tmp_dir
+    "/tmp/raft_log_review_crc_spec_#{Process.pid}"
+  end
+
+  private def log_path
+    File.join(tmp_dir, "raft_log.jsonl")
+  end
+
+  # R-15: a corrupt multi-byte line whose byte length exceeds 18 but whose
+  # character length does not must be treated as torn, not raise while
+  # slicing the CRC suffix by characters.
+  def test_corrupt_multibyte_line_with_short_char_length_is_dropped
+    log = RaftLog.new(tmp_dir)
+    log.append(1_i64, "op-1")
+    log.close
+
+    lines = File.read_lines(log_path)
+    corrupt = "é" * 10 + "}"
+    assert corrupt.bytesize > 18
+    assert corrupt.size < 18
+    File.write(log_path, (lines + [corrupt]).join("\n") + "\n")
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 1_i64, reopened.last_index
+    reopened.close
+    refute File.read(log_path).includes?(corrupt)
+  end
+
+  # R-15: valid entries whose JSON carries multi-byte UTF-8 still verify.
+  def test_valid_multibyte_entry_survives_reopen
+    log = RaftLog.new(tmp_dir)
+    log.append(1_i64, "INSERT INTO t VALUES ('trash panda 🐼')")
+    log.append(1_i64, "INSERT INTO t VALUES ('é')")
+    log.close
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 2_i64, reopened.last_index
+    assert_equal "INSERT INTO t VALUES ('é')", reopened.entry_at(2).not_nil!.sql
+    reopened.close
+  end
+end

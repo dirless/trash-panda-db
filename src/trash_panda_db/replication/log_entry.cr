@@ -60,5 +60,9 @@ module TrashPandaDB::Replication
     def self.add_node(term : Int64, index : Int64, node_id : String, raft_addr : String, client_addr : String, members : Array(Member)? = nil) : LogEntry
       new(term, index, "", "add", node_id, raft_addr, client_addr, members)
     end
+
+    def self.config(term : Int64, index : Int64, members : Array(Member)) : LogEntry
+      new(term, index, "", "add", members: members)
+    end
   end
 end
