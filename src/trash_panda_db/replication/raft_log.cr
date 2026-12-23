@@ -166,6 +166,10 @@ module TrashPandaDB::Replication
         return false if prev_index < @base_index
         return false if term_at_unlocked(prev_index) != prev_term
 
+        new_entries.each_with_index do |entry, i|
+          return false if entry.index != prev_index + 1 + i.to_i64
+        end
+
         needs_sync = false
         base_slot = (prev_index - @base_index).to_i32
         new_entries.each_with_index do |entry, i|

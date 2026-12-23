@@ -60,6 +60,31 @@ class RaftLogInMemoryTest < TPDBTest
     assert_equal 1, log.last_index
   end
 
+  def test_append_entries_rejects_mismatched_entry_index
+    log = RaftLog.new
+    log.append(1_i64, "X")
+
+    entries = [LogEntry.new(1_i64, 3_i64, "Y")]
+    ok = log.append_entries(1_i64, 1_i64, entries)
+    refute ok
+    assert_equal 1, log.last_index
+    assert_nil log.entry_at(2)
+    assert_nil log.entry_at(3)
+  end
+
+  def test_append_entries_rejects_batch_when_later_entry_index_mismatches
+    log = RaftLog.new
+    log.append(1_i64, "A")
+    log.append(1_i64, "B")
+
+    entries = [LogEntry.new(2_i64, 2_i64, "B2"), LogEntry.new(2_i64, 99_i64, "C")]
+    ok = log.append_entries(1_i64, 1_i64, entries)
+    refute ok
+    assert_equal 2, log.last_index
+    assert_equal 1, log.term_at(2)
+    assert_equal "B", log.entry_at(2).not_nil!.sql
+  end
+
   def test_append_entries_truncates_conflicting_suffix
     log = RaftLog.new
     log.append(1_i64, "A")
