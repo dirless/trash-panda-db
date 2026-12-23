@@ -4,7 +4,7 @@ Name:           trash-panda-db
 Version:        %{version}
 Release:        1
 Summary:        Pure Crystal embedded SQL database with Raft replication
-License:        MIT
+License:        Apache-2.0
 URL:            https://github.com/dirless/trash-panda-db
 
 BuildRequires:  systemd-rpm-macros
@@ -47,6 +47,8 @@ install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/tra
 %systemd_postun_with_restart trashpandadb.service
 
 %files
+%license LICENSE
+%doc README.md
 %{_bindir}/trashpandadb
 %{_unitdir}/trashpandadb.service
 %config(noreplace) %{_sysconfdir}/trashpandadb/env
