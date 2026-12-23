@@ -962,8 +962,7 @@ module TrashPandaDB::SQL
     end
 
     # CHECK constraints: NULL result passes (SQLite semantics); FALSE fails.
-    # cmp_result returns non-nil false for NULL comparisons in this engine,
-    # so a NULL column value skips its own column CHECK entirely.
+    # The row's own column being NULL also skips its column CHECK entirely.
     private def enforce_checks(schema : TableSchema, row : Row, binder : ParamBinder) : Nil
       schema.cols.each_with_index do |col, i|
         next unless csql = col.check_sql
@@ -2775,13 +2774,12 @@ module TrashPandaDB::SQL
           result = exec_select(sq, binder)
           result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
         else
-          expr.values.map { |v| eval_with_group(v, group_rows, schema, binder) }
+          expr.values.map { |e| eval_with_group(e, group_rows, schema, binder) }
         end
-        is_in = members.any? { |m| !val.nil? && !m.nil? && compare_values(val, m) == 0 }
-        if val.nil? || members.any? { |m| m.nil? } && !is_in
-          return nil.as(Value) unless is_in
-        end
-        (expr.negated ? !is_in : is_in).as(Value)
+        found = !val.nil? && members.any? { |m| !m.nil? && compare_values(val, m) == 0 }
+        has_null = val.nil? || members.any? { |m| m.nil? }
+        return nil.as(Value) if !found && has_null
+        (expr.negated ? !found : found).as(Value)
       else
         row = group_rows.first? || [] of Value
         eval_expr(expr, row, schema, binder)
@@ -3374,8 +3372,10 @@ module TrashPandaDB::SQL
         else
           expr.values.map { |e| eval_expr(e, row, schema, binder, excluded_row) }
         end
-        is_in = members.any? { |m| !val.nil? && compare_values(val, m) == 0 }
-        (expr.negated ? !is_in : is_in).as(Value)
+        found = !val.nil? && members.any? { |m| !m.nil? && compare_values(val, m) == 0 }
+        has_null = val.nil? || members.any? { |m| m.nil? }
+        return nil.as(Value) if !found && has_null
+        (expr.negated ? !found : found).as(Value)
       when AST::LikeExpr
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         pat = eval_expr(expr.pattern, row, schema, binder, excluded_row)
@@ -3615,6 +3615,7 @@ module TrashPandaDB::SQL
     end
 
     private def cmp_result(op : AST::BinOp::Op, l : Value, r : Value) : Value
+      return nil.as(Value) if l.nil? || r.nil?
       cmp = compare_values(l, r)
       result = case op
       when AST::BinOp::Op::Eq then cmp == 0
