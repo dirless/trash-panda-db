@@ -102,12 +102,6 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def parse_create_table : AST::CreateTable
-      consume(TokenKind::KwCreate)
-      expect_ident("TABLE")
-      parse_create_table_body
-    end
-
     private def parse_create_table_body : AST::CreateTable
       if_not_exists = false
       if peek.kind == TokenKind::KwIf
@@ -422,14 +416,14 @@ module TrashPandaDB::SQL
         having_expr = parse_expr
       end
 
-      order_by = Array(Tuple(AST::ColRef, Bool)).new
+      order_by = Array(AST::OrderItem).new
       if peek.kind == TokenKind::KwOrder
         advance
         consume_kw(TokenKind::KwBy)
-        order_by << parse_order_col
+        order_by << parse_order_item
         while peek.kind == TokenKind::Comma
           advance
-          order_by << parse_order_col
+          order_by << parse_order_item
         end
       end
 
@@ -452,21 +446,27 @@ module TrashPandaDB::SQL
       AST::Select.new(sel_cols, distinct, from_tbl, from_alias, from_subquery, joins, where_expr, group_by, having_expr, order_by, limit_expr, offset_expr)
     end
 
-    private def parse_order_col : Tuple(AST::ColRef, Bool)
-      name = consume_ident
-      col_ref = if peek.kind == TokenKind::Dot
-        advance
-        AST::ColRef.new(name, consume_ident)
-      else
-        AST::ColRef.new(nil, name)
-      end
+    private def parse_order_item : AST::OrderItem
+      expr = parse_expr
       asc = true
       if peek.kind == TokenKind::KwAsc
         advance
       elsif peek.kind == TokenKind::KwDesc
         advance; asc = false
       end
-      {col_ref, asc}
+      nulls_first : Bool? = nil
+      if peek.kind == TokenKind::Ident && peek.value.upcase == "NULLS"
+        advance
+        case peek.value.upcase
+        when "FIRST"
+          advance; nulls_first = true
+        when "LAST"
+          advance; nulls_first = false
+        else
+          raise DB::Error.new("expected FIRST or LAST after NULLS in ORDER BY, got '#{peek.value}'")
+        end
+      end
+      AST::OrderItem.new(expr, asc, nulls_first)
     end
 
     # Consumes an optional table alias (AS alias or bare identifier).
@@ -696,12 +696,6 @@ module TrashPandaDB::SQL
         consume_kw(TokenKind::KwTable)
         parse_drop_table_body
       end
-    end
-
-    private def parse_drop_table : AST::DropTable
-      consume(TokenKind::KwDrop)
-      consume(TokenKind::KwTable)
-      parse_drop_table_body
     end
 
     private def parse_drop_table_body : AST::DropTable
@@ -1189,14 +1183,14 @@ module TrashPandaDB::SQL
         end
       end
 
-      order_by = [] of Tuple(AST::Expr, Bool)
+      order_by = [] of AST::OrderItem
       if peek.kind == TokenKind::KwOrder
         advance
         consume_kw(TokenKind::KwBy)
-        order_by << parse_window_order_item
+        order_by << parse_order_item
         while peek.kind == TokenKind::Comma
           advance
-          order_by << parse_window_order_item
+          order_by << parse_order_item
         end
       end
 
@@ -1204,17 +1198,6 @@ module TrashPandaDB::SQL
 
       consume(TokenKind::RParen)
       AST::WindowExpr.new(fn, args, partition_by, order_by, frame)
-    end
-
-    private def parse_window_order_item : Tuple(AST::Expr, Bool)
-      expr = parse_expr
-      asc = true
-      if peek.kind == TokenKind::KwDesc
-        advance; asc = false
-      elsif peek.kind == TokenKind::KwAsc
-        advance
-      end
-      {expr, asc}
     end
 
     private def parse_window_frame : AST::WindowFrame?

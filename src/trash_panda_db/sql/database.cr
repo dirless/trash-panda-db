@@ -538,7 +538,7 @@ module TrashPandaDB::SQL
         plan_lines << ["GroupBy: #{sel.group_by.size} expression(s)".as(Value)]
       end
       if sel.order_by.present?
-        plan_lines << ["Sort: #{sel.order_by.map { |cr, asc| "#{cr.col} #{asc ? "ASC" : "DESC"}" }.join(", ")}".as(Value)]
+        plan_lines << ["Sort: #{sel.order_by.map { |oi| "#{expr_to_col_name(oi.expr)} #{oi.asc ? "ASC" : "DESC"}#{oi.nulls_first.nil? ? "" : (oi.nulls_first ? " NULLS FIRST" : " NULLS LAST")}" }.join(", ")}".as(Value)]
       end
       if sel.limit_expr
         plan_lines << ["Limit".as(Value)]
@@ -940,9 +940,6 @@ module TrashPandaDB::SQL
         @indexes.each do |idx_name, meta|
           if meta.table == stmt.tbl
             @indexes[idx_name] = Storage::IndexMeta.new(meta.name, new_tbl_name, meta.cols, meta.root_page, meta.unique)
-            if ibt = @index_btrees.delete(idx_name)
-              @index_btrees[idx_name] = ibt
-            end
           end
         end
 
@@ -1244,19 +1241,10 @@ module TrashPandaDB::SQL
         end
         col_names, result_rows = project_cols(stmt.sel_cols, sub_rows, sub_schema, binder)
         if stmt.distinct
-          result_rows = dedup_rows(result_rows)
-          result_rows = order_projected(stmt, col_names, result_rows, binder)
+          result_rows = order_distinct_projected(stmt, col_names, result_rows, sub_rows, sub_schema, binder)
           result_rows = apply_limit(stmt, result_rows, binder)
         else
-          unless stmt.order_by.empty?
-            stmt.order_by.each do |col_ref, asc|
-              col_idx = col_ref_index(col_ref, sub_schema)
-              sub_rows = sub_rows.sort { |a, b|
-                cmp = compare_values(a[col_idx]?, b[col_idx]?)
-                asc ? cmp : -cmp
-              }
-            end
-          end
+          sub_rows = sort_rows_by_order(stmt, sub_rows, sub_schema, binder) unless stmt.order_by.empty?
           if limit_expr = stmt.limit_expr
             lim = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
             off = stmt.offset_expr ? to_i64(eval_expr(stmt.offset_expr.not_nil!, [] of Value, nil, binder)).to_i : 0
@@ -1362,20 +1350,10 @@ module TrashPandaDB::SQL
 
           col_names, result_rows = project_cols(stmt.sel_cols, joined_rows, joined_schema, binder)
           if stmt.distinct
-            result_rows = dedup_rows(result_rows)
-            result_rows = order_projected(stmt, col_names, result_rows, binder)
+            result_rows = order_distinct_projected(stmt, col_names, result_rows, joined_rows, joined_schema, binder)
             result_rows = apply_limit(stmt, result_rows, binder)
           else
-            # ORDER BY
-            unless stmt.order_by.empty?
-              stmt.order_by.each do |col_ref, asc|
-                col_idx = col_ref_index(col_ref, joined_schema)
-                joined_rows = joined_rows.sort { |a, b|
-                  cmp = compare_values(a[col_idx]?, b[col_idx]?)
-                  asc ? cmp : -cmp
-                }
-              end
-            end
+            joined_rows = sort_rows_by_order(stmt, joined_rows, joined_schema, binder) unless stmt.order_by.empty?
 
             # LIMIT / OFFSET
             if limit_expr = stmt.limit_expr
@@ -1505,9 +1483,7 @@ module TrashPandaDB::SQL
             end
           end
         else
-          scan_count = 0
           bt.scan do |_k, v|
-            scan_count += 1
             row = codec.decode(v)
             if where = stmt.where_expr
               next unless truthy?(eval_expr(where, row, schema, binder))
@@ -1521,23 +1497,14 @@ module TrashPandaDB::SQL
         has_windows = stmt.sel_cols.any? { |sc| sc.expr.is_a?(AST::WindowExpr) }
         col_names, result_rows = project_cols(stmt.sel_cols, rows, schema, binder)
         if stmt.distinct
-          result_rows = dedup_rows(result_rows)
-          result_rows = order_projected(stmt, col_names, result_rows, binder)
+          result_rows = order_distinct_projected(stmt, col_names, result_rows, rows, schema, binder)
           result_rows = apply_limit(stmt, result_rows, binder)
         elsif has_windows
           # Window functions are already computed; sort and limit projected rows
-          result_rows = order_projected(stmt, col_names, result_rows, binder) unless stmt.order_by.empty?
+          result_rows = order_projected(stmt, col_names, result_rows, binder, rows, schema) unless stmt.order_by.empty?
           result_rows = apply_limit(stmt, result_rows, binder)
         else
-          unless stmt.order_by.empty?
-            stmt.order_by.each do |col_ref, asc|
-              col_idx = col_ref_index(col_ref, schema)
-              rows = rows.sort do |a, b|
-                cmp = compare_values(a[col_idx]?, b[col_idx]?)
-                asc ? cmp : -cmp
-              end
-            end
-          end
+          rows = sort_rows_by_order(stmt, rows, schema, binder) unless stmt.order_by.empty?
 
           if limit_expr = stmt.limit_expr
             limit = to_i64(eval_expr(limit_expr, [] of Value, nil, binder))
@@ -2164,6 +2131,7 @@ module TrashPandaDB::SQL
 
       col_names = stmt.sel_cols.map { |sc| sel_col_name(sc) }
       result_rows = [] of Row
+      group_reps = [] of Array(Row)
 
       groups.each do |_, group_rows|
         if having = stmt.having_expr
@@ -2177,6 +2145,7 @@ module TrashPandaDB::SQL
           end
         }
         result_rows << result_row
+        group_reps << group_rows
       end
 
       if stmt.sel_cols.size == 1 && stmt.sel_cols[0].expr.is_a?(AST::Star)
@@ -2186,15 +2155,8 @@ module TrashPandaDB::SQL
       end
 
       unless stmt.order_by.empty?
-        stmt.order_by.each do |col_ref, asc|
-          order_idx = col_names.index(col_ref.col) ||
-                      col_names.index { |n| n.ends_with?(".#{col_ref.col}") } ||
-                      col_ref_index(col_ref, schema)
-          result_rows = result_rows.sort { |a, b|
-            cmp = compare_values(a[order_idx]?, b[order_idx]?)
-            asc ? cmp : -cmp
-          }
-        end
+        indices = sort_group_order(stmt, result_rows, group_reps, col_names, schema, binder)
+        result_rows = indices.map { |i| result_rows[i] }
       end
 
       result_rows = dedup_rows(result_rows) if stmt.distinct
@@ -2300,13 +2262,253 @@ module TrashPandaDB::SQL
       end
     end
 
-    private def order_projected(stmt : AST::Select, col_names : Array(String), rows : Array(Row), binder : ParamBinder) : Array(Row)
-      return rows if stmt.order_by.empty?
-      stmt.order_by.reduce(rows) do |r, (col_ref, asc)|
-        col_idx = col_names.index(col_ref.col) ||
-                  col_names.index { |n| n.ends_with?(".#{col_ref.col}") } || 0
-        r.sort { |a, b| asc ? compare_values(a[col_idx]?, b[col_idx]?) : compare_values(b[col_idx]?, a[col_idx]?) }
+    private def compare_order_values(l : Value, r : Value, item : AST::OrderItem) : Int32
+      if l.nil? || r.nil?
+        return 0 if l.nil? && r.nil?
+        if item.nulls_first?
+          return l.nil? ? -1 : 1
+        else
+          return l.nil? ? 1 : -1
+        end
       end
+      cmp = compare_order_values_non_null(l, r)
+      item.asc ? cmp : -cmp
+    end
+
+    private def compare_order_values_non_null(l : Value, r : Value) : Int32
+      compare_values(l, r)
+    end
+
+    private def order_expr_ordinal(expr : AST::Expr) : Int32?
+      return nil unless expr.is_a?(AST::Lit)
+      v = expr.as(AST::Lit).val
+      v.is_a?(Int64) ? v.to_i32 : nil
+    end
+
+    private def order_output_width(stmt : AST::Select, col_names : Array(String)? = nil, schema : TableSchema? = nil) : Int32
+      return col_names.size if col_names
+      if stmt.sel_cols.size == 1 && stmt.sel_cols[0].expr.is_a?(AST::Star)
+        return schema ? schema.cols.size : 0
+      end
+      if stmt.sel_cols.size == 1 && (qs = stmt.sel_cols[0].expr.as?(AST::QualifiedStar)) && schema
+        prefix = "#{qs.tbl}."
+        return schema.cols.count { |c| c.name.starts_with?(prefix) }
+      end
+      stmt.sel_cols.size
+    end
+
+    private def output_offset(stmt : AST::Select, idx : Int32, schema : TableSchema) : Int32
+      offset = 0
+      stmt.sel_cols.each_with_index do |sc, i|
+        break if i >= idx
+        offset += output_col_count(sc, schema)
+      end
+      offset
+    end
+
+    private def output_col_count(sc : AST::SelCol, schema : TableSchema) : Int32
+      if sc.expr.is_a?(AST::Star)
+        schema.cols.size
+      elsif qs = sc.expr.as?(AST::QualifiedStar)
+        prefix = "#{qs.tbl}."
+        schema.cols.count { |c| c.name.starts_with?(prefix) }
+      else
+        1
+      end
+    end
+
+    private def find_output_col_for_alias(stmt : AST::Select, name : String, schema : TableSchema) : Int32?
+      stmt.sel_cols.each_with_index do |sc, i|
+        if sc.alias_name == name
+          return output_offset(stmt, i, schema)
+        end
+      end
+      nil
+    end
+
+    private def effective_order_value(item : AST::OrderItem, stmt : AST::Select, projected : Row, src_row : Row, schema : TableSchema, binder : ParamBinder, col_names : Array(String)? = nil) : Value
+      width = col_names ? col_names.size : order_output_width(stmt, nil, schema)
+      if ord = order_expr_ordinal(item.expr)
+        if ord < 1 || ord > width
+          raise DB::Error.new("ORDER BY term out of range: #{ord}")
+        end
+        return projected[ord - 1]?
+      end
+      if (expr = item.expr).is_a?(AST::ColRef) && expr.tbl.nil? && (off = find_output_col_for_alias(stmt, expr.col, schema))
+        return projected[off]?
+      end
+      eval_expr(item.expr, src_row, schema, binder)
+    end
+
+    private def sort_rows_by_order(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Array(Row)
+      return rows if stmt.order_by.empty?
+      width = order_output_width(stmt, nil, schema)
+      stmt.order_by.each do |item|
+        if ord = order_expr_ordinal(item.expr)
+          raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > width
+        end
+      end
+      decorated = rows.map { |row| {row, stmt.order_by.map { |item| order_key_for_source(item, stmt, row, schema, binder) }} }
+      decorated.sort { |(ra, ka), (rb, kb)|
+        c = 0
+        stmt.order_by.each_with_index do |item, i|
+          c = compare_order_values(ka[i], kb[i], item)
+          break if c != 0
+        end
+        c
+      }.map { |row, _| row }
+    end
+
+    private def order_key_for_source(item : AST::OrderItem, stmt : AST::Select, row : Row, schema : TableSchema, binder : ParamBinder) : Value
+      if ord = order_expr_ordinal(item.expr)
+        width = order_output_width(stmt, nil, schema)
+        raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > width
+        sc_idx = output_index_to_sel_index(stmt, ord - 1, schema)
+        if sc_idx
+          sc = stmt.sel_cols[sc_idx]
+          unless sc.expr.is_a?(AST::Star) || sc.expr.is_a?(AST::QualifiedStar)
+            return eval_expr(sc.expr, row, schema, binder)
+          end
+        end
+        return eval_expr(item.expr, row, schema, binder)
+      end
+      if (expr = item.expr).is_a?(AST::ColRef) && expr.tbl.nil? && find_output_col_for_alias(stmt, expr.col, schema)
+        if eq = stmt.sel_cols.index { |sc| sc.alias_name == expr.col }
+          sc = stmt.sel_cols[eq]
+          return eval_expr(sc.expr, row, schema, binder)
+        end
+      end
+      eval_expr(item.expr, row, schema, binder)
+    end
+
+    private def output_index_to_sel_index(stmt : AST::Select, out_idx : Int32, schema : TableSchema) : Int32?
+      offset = 0
+      stmt.sel_cols.each_with_index do |sc, i|
+        cnt = output_col_count(sc, schema)
+        return i if out_idx >= offset && out_idx < offset + cnt
+        offset += cnt
+      end
+      nil
+    end
+
+    private def sort_group_order(stmt : AST::Select, result_rows : Array(Row), group_reps : Array(Array(Row)), col_names : Array(String), schema : TableSchema, binder : ParamBinder) : Array(Int32)
+      keys = result_rows.map_with_index do |proj, i|
+        stmt.order_by.map do |item|
+          eff_group_order_value(item, stmt, proj, group_reps[i], schema, binder, col_names)
+        end
+      end
+      (0...result_rows.size).to_a.sort do |a, b|
+        c = 0
+        stmt.order_by.each_with_index do |item, k|
+          c = compare_order_values(keys[a][k], keys[b][k], item)
+          break if c != 0
+        end
+        c
+      end
+    end
+
+    private def eff_group_order_value(item : AST::OrderItem, stmt : AST::Select, projected : Row, group_rows : Array(Row), schema : TableSchema, binder : ParamBinder, col_names : Array(String)) : Value
+      if ord = order_expr_ordinal(item.expr)
+        raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > col_names.size
+        return projected[ord - 1]?
+      end
+      if (expr = item.expr).is_a?(AST::ColRef)
+        if expr.tbl.nil? && (off = find_output_col_for_alias(stmt, expr.col, schema))
+          return projected[off]?
+        end
+        idx = col_names.index(expr.col) || col_names.index { |n| n.ends_with?(".#{expr.col}") }
+        return projected[idx]? if idx
+      end
+      if group_rows.empty?
+        eval_expr(item.expr, [] of Value, schema, binder)
+      else
+        eval_with_group(item.expr, group_rows, schema, binder)
+      end
+    end
+
+    private def order_distinct_projected(stmt : AST::Select, col_names : Array(String), proj_rows : Array(Row), src_rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Array(Row)
+      seen = Set(String).new
+      uniq_proj = [] of Row
+      uniq_src = [] of Row
+      proj_rows.each_with_index do |pr, i|
+        fp = canonical_key(pr)
+        next unless seen.add?(fp)
+        uniq_proj << pr
+        uniq_src << src_rows[i]
+      end
+      return uniq_proj if stmt.order_by.empty?
+      order_projected(stmt, col_names, uniq_proj, binder, uniq_src, schema)
+    end
+
+    private def order_projected(stmt : AST::Select, col_names : Array(String), rows : Array(Row), binder : ParamBinder, src_rows : Array(Row)? = nil, schema : TableSchema? = nil) : Array(Row)
+      return rows if stmt.order_by.empty?
+      if src_rows && schema
+        width = col_names.size
+        stmt.order_by.each do |item|
+          if ord = order_expr_ordinal(item.expr)
+            raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > width
+          end
+        end
+        if src_rows.size == rows.size
+          indices = (0...rows.size).to_a.map { |i| i }
+          keys = indices.map do |i|
+            stmt.order_by.map { |item| effective_order_value(item, stmt, rows[i], src_rows[i], schema, binder, col_names) }
+          end
+          sorted = indices.sort do |a, b|
+            c = 0
+            stmt.order_by.each_with_index do |item, k|
+              c = compare_order_values(keys[a][k], keys[b][k], item)
+              break if c != 0
+            end
+            c
+          end
+          return sorted.map { |i| rows[i] }
+        end
+      end
+      if col_names.empty?
+        return rows
+      end
+      indices = (0...rows.size).to_a
+      keys = indices.map do |i|
+        stmt.order_by.map do |item|
+          projected_order_key(item, stmt, rows[i], col_names)
+        end
+      end
+      sorted = indices.sort do |a, b|
+        c = 0
+        stmt.order_by.each_with_index do |item, k|
+          c = compare_order_values(keys[a][k], keys[b][k], item)
+          break if c != 0
+        end
+        c
+      end
+      sorted.map { |i| rows[i] }
+    end
+
+    private def projected_order_key(item : AST::OrderItem, stmt : AST::Select, row : Row, col_names : Array(String)) : Value
+      if ord = order_expr_ordinal(item.expr)
+        raise DB::Error.new("ORDER BY term out of range: #{ord}") if ord < 1 || ord > col_names.size
+        return row[ord - 1]?
+      end
+      if (expr = item.expr).is_a?(AST::ColRef)
+        if expr.tbl.nil?
+          if idx = stmt.sel_cols.index { |sc| sc.alias_name == expr.col }
+            sc = stmt.sel_cols[idx]
+            col_name = sel_col_name(sc)
+            if ci = col_names.index(col_name)
+              return row[ci]?
+            end
+          end
+        end
+        idx = col_names.index(expr.col) || col_names.index { |n| n.ends_with?(".#{expr.col}") }
+        return row[idx]? if idx
+        if tbl = expr.tbl
+          qidx = col_names.index("#{tbl}.#{expr.col}")
+          return row[qidx]? if qidx
+        end
+        return nil.as(Value)
+      end
+      nil.as(Value)
     end
 
     private def apply_limit(stmt : AST::Select, rows : Array(Row), binder : ParamBinder) : Array(Row)
@@ -2377,11 +2579,10 @@ module TrashPandaDB::SQL
         sorted = if w.order_by.present?
           indices.sort { |a, b|
             cmp = 0
-            w.order_by.each do |ob_expr, asc|
-              va = eval_expr(ob_expr, rows[a], schema, binder)
-              vb = eval_expr(ob_expr, rows[b], schema, binder)
-              cmp = compare_values(va, vb)
-              cmp = -cmp unless asc
+            w.order_by.each do |item|
+              va = eval_expr(item.expr, rows[a], schema, binder)
+              vb = eval_expr(item.expr, rows[b], schema, binder)
+              cmp = compare_order_values(va, vb, item)
               break if cmp != 0
             end
             cmp
@@ -2402,7 +2603,7 @@ module TrashPandaDB::SQL
           last_key = nil
           last_rank = 0
           sorted.each_with_index do |idx, pos|
-            cur_key = w.order_by.map { |ob_expr, _| eval_expr(ob_expr, rows[idx], schema, binder) }
+            cur_key = w.order_by.map { |item| eval_expr(item.expr, rows[idx], schema, binder) }
             if last_key.nil? || !window_keys_equal?(cur_key, last_key.not_nil!)
               last_rank = pos + 1
               last_key = cur_key
@@ -2414,7 +2615,7 @@ module TrashPandaDB::SQL
           last_key = nil
           dense = 0
           sorted.each do |idx|
-            cur_key = w.order_by.map { |ob_expr, _| eval_expr(ob_expr, rows[idx], schema, binder) }
+            cur_key = w.order_by.map { |item| eval_expr(item.expr, rows[idx], schema, binder) }
             if last_key.nil? || !window_keys_equal?(cur_key, last_key.not_nil!)
               dense += 1
               last_key = cur_key

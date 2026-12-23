@@ -108,14 +108,26 @@ module TrashPandaDB::SQL
       def initialize(@mode : Mode, @start_bound : WindowFrameBound, @end_bound : WindowFrameBound); end
     end
 
+    struct OrderItem
+      getter expr : Expr
+      getter asc : Bool
+      getter nulls_first : Bool?
+      def initialize(@expr : Expr, @asc : Bool = true, @nulls_first : Bool? = nil); end
+
+      def nulls_first?
+        return @nulls_first if !@nulls_first.nil?
+        @asc
+      end
+    end
+
     class WindowExpr < Expr
       getter fn : String
       getter fn_args : Array(Expr)
       getter partition_by : Array(Expr)
-      getter order_by : Array(Tuple(Expr, Bool))
+      getter order_by : Array(OrderItem)
       getter frame : WindowFrame?
       def initialize(@fn : String, @fn_args : Array(Expr), @partition_by : Array(Expr),
-                     @order_by : Array(Tuple(Expr, Bool)), @frame : WindowFrame? = nil); end
+                     @order_by : Array(OrderItem), @frame : WindowFrame? = nil); end
     end
 
     # ── Statements ─────────────────────────────────────────────────────────────
@@ -181,7 +193,7 @@ module TrashPandaDB::SQL
       getter where_expr : Expr?
       getter group_by : Array(Expr)
       getter having_expr : Expr?
-      getter order_by : Array(Tuple(ColRef, Bool))  # (col, asc?)
+      getter order_by : Array(OrderItem)
       getter limit_expr : Expr?
       getter offset_expr : Expr?
       def initialize(@sel_cols, @distinct, @from_tbl, @from_alias, @from_subquery, @joins, @where_expr, @group_by, @having_expr, @order_by, @limit_expr, @offset_expr); end
