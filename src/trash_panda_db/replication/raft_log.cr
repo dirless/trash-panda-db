@@ -209,6 +209,22 @@ module TrashPandaDB::Replication
       end
     end
 
+    # Append a full-configuration entry (used to cancel an abandoned add).
+    def append_config(term : Int64, members : Array(LogEntry::Member)) : LogEntry
+      @mu.synchronize do
+        idx = last_index_unlocked + 1
+        entry = LogEntry.config(term, idx, members)
+        begin
+          persist(entry)
+        rescue ex
+          rewrite_file rescue nil
+          raise CorruptError.new("failed to persist Raft log entry #{idx}: #{ex.message}")
+        end
+        @entries << entry
+        entry
+      end
+    end
+
     # Append entries from a leader, truncating any conflicting suffix.
     # One fsync covers the entire batch rather than one per entry.
     # Returns true if any entries were newly appended.
@@ -362,7 +378,8 @@ module TrashPandaDB::Replication
       format = 0
 
       if File.exists?(path)
-        File.read_lines(path).each do |raw|
+        File.open(path, "r") do |file|
+        file.each_line do |raw|
           line = raw.strip
           next if line.empty?
           next if truncated_tail
@@ -430,6 +447,7 @@ module TrashPandaDB::Replication
           end
           @entries << entry
         end
+        end
       end
 
       # format 0 means the file was absent or held no records: write it with a
@@ -486,11 +504,13 @@ module TrashPandaDB::Replication
       return false unless line.ends_with?("}")
       suffix_size = 18
       return false if line.bytesize <= suffix_size
-      body = line[0...-suffix_size]
-      suffix = line[-suffix_size..]
+      # Slice by bytes: suffix_size is an ASCII byte count, and character
+      # indexing on a corrupt multi-byte line could raise IndexError here.
+      body = line.byte_slice(0, line.bytesize - suffix_size)
+      suffix = line.byte_slice(line.bytesize - suffix_size, suffix_size)
       return false unless suffix.starts_with?(",\"crc\":\"") && suffix.ends_with?("\"}")
-      hex = suffix[8, 8]
-      return false unless hex.size == 8
+      hex = suffix.byte_slice(8, 8)
+      return false unless hex.bytesize == 8
       hex == entry_crc32(body + "}")
     rescue
       false
