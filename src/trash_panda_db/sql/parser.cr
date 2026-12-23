@@ -1444,8 +1444,12 @@ module TrashPandaDB::SQL
     end
 
     private def parse_window_frame : AST::WindowFrame?
-      return nil unless peek.kind == TokenKind::Ident && {"ROWS", "RANGE"}.includes?(peek.value.upcase)
-      mode = peek.value.upcase == "ROWS" ? AST::WindowFrame::Mode::Rows : AST::WindowFrame::Mode::Range
+      return nil unless peek.kind == TokenKind::Ident && {"ROWS", "RANGE", "GROUPS"}.includes?(peek.value.upcase)
+      mode = case peek.value.upcase
+             when "ROWS"   then AST::WindowFrame::Mode::Rows
+             when "GROUPS" then AST::WindowFrame::Mode::Groups
+             else               AST::WindowFrame::Mode::Range
+             end
       advance
 
       if peek.kind == TokenKind::KwBetween
@@ -1455,11 +1459,24 @@ module TrashPandaDB::SQL
         end_bound = parse_window_frame_bound
         return AST::WindowFrame.new(mode, start_bound, end_bound)
       end
-      # shorthand: ROWS UNBOUNDED PRECEDING  →  BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      # Shorthand: <mode> <start> implies end is CURRENT ROW (SQL shorthand).
       if peek.kind == TokenKind::Ident && peek.value.upcase == "UNBOUNDED"
         advance
         advance if peek.kind == TokenKind::Ident && peek.value.upcase == "PRECEDING"
         start_bound = AST::WindowFrameBound.new(AST::WindowBoundType::UnboundedPreceding)
+        end_bound   = AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
+        return AST::WindowFrame.new(mode, start_bound, end_bound)
+      end
+      if peek.kind == TokenKind::Ident && peek.value.upcase == "CURRENT"
+        advance
+        advance if peek.kind == TokenKind::Ident && peek.value.upcase == "ROW"
+        start_bound = AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
+        end_bound   = AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
+        return AST::WindowFrame.new(mode, start_bound, end_bound)
+      end
+      if peek.kind == TokenKind::IntLit || peek.kind == TokenKind::FloatLit ||
+         peek.kind == TokenKind::Minus || peek.kind == TokenKind::Plus
+        start_bound = parse_window_frame_bound
         end_bound   = AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
         return AST::WindowFrame.new(mode, start_bound, end_bound)
       end
@@ -1481,14 +1498,18 @@ module TrashPandaDB::SQL
         advance if peek.kind == TokenKind::Ident && peek.value.upcase == "ROW"
         return AST::WindowFrameBound.new(AST::WindowBoundType::CurrentRow)
       end
-      sign = 1
+      sign = 1.0
       if peek.kind == TokenKind::Minus
         advance
-        sign = -1
+        sign = -1.0
       elsif peek.kind == TokenKind::Plus
         advance
       end
-      n = peek.kind == TokenKind::IntLit ? sign * advance.value.to_i32 : 0
+      n = if peek.kind == TokenKind::IntLit || peek.kind == TokenKind::FloatLit
+            advance.value.to_f64 * sign
+          else
+            0.0
+          end
       if peek.kind == TokenKind::Ident && peek.value.upcase == "FOLLOWING"
         advance
         return AST::WindowFrameBound.new(AST::WindowBoundType::Following, n)
