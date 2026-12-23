@@ -144,7 +144,16 @@ DB::DriverSpecs(TrashPandaDB::Any).run do |ctx|
     # PRAGMA is SQLite3-specific
   end
 
-  pending "handles REGEXP operator" do
-    # REGEXP is SQLite3-specific
+  it "handles REGEXP operator" do |db|
+    db.exec "create table person (name text, age integer)"
+    db.exec %(insert into person values ('foo', 10))
+    db.exec %(insert into person values ('bar', 20))
+    db.exec %(insert into person values ('baz123', 30))
+
+    db.query_all(%(select name from person where name regexp '^ba'), as: String).should eq(["bar", "baz123"])
+    db.query_all(%(select name from person where name regexp '^ba[rz]$'), as: String).should eq(["bar"])
+    expect_raises(DB::Error, /invalid REGEXP pattern/) do
+      db.query_all(%(select name from person where name regexp '['), as: String)
+    end
   end
 end

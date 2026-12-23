@@ -574,11 +574,27 @@ module TrashPandaDB::SQL
             return AST::QualifiedStar.new(name)
           end
           col = consume_ident
-          return AST::ColRef.new(name, col, quoted)
+          return parse_sel_continuation(AST::ColRef.new(name, col, quoted))
         end
-        return AST::ColRef.new(nil, name, quoted)
+        return parse_sel_continuation(AST::ColRef.new(nil, name, quoted))
       end
       parse_expr
+    end
+
+    # A bare column in a SELECT list still takes trailing operators
+    # (e.g. s LIKE 'a%' or s REGEXP '^a'); parse_sel_expr stops at the
+    # ColRef, so resume at comparison level and fold AND/OR like parse_and.
+    private def parse_sel_continuation(left : AST::Expr) : AST::Expr
+      result = parse_comparison_from(left)
+      while peek.kind == TokenKind::KwAnd
+        advance
+        result = AST::BinOp.new(AST::BinOp::Op::And, result, parse_comparison)
+      end
+      while peek.kind == TokenKind::KwOr
+        advance
+        result = AST::BinOp.new(AST::BinOp::Op::Or, result, parse_and)
+      end
+      result
     end
 
     # ── UPDATE ────────────────────────────────────────────────────────────────
@@ -956,7 +972,10 @@ module TrashPandaDB::SQL
     end
 
     private def parse_comparison : AST::Expr
-      left = parse_bit_or
+      parse_comparison_from(parse_bit_or)
+    end
+
+    private def parse_comparison_from(left : AST::Expr) : AST::Expr
       case peek.kind
       when TokenKind::Eq
         advance; AST::BinOp.new(AST::BinOp::Op::Eq, left, parse_bit_or)
@@ -1005,6 +1024,9 @@ module TrashPandaDB::SQL
       when TokenKind::KwGlob
         advance
         AST::LikeExpr.new(left, parse_bit_or, negated: false, glob: true)
+      when TokenKind::KwRegexp
+        advance
+        AST::LikeExpr.new(left, parse_bit_or, negated: false, regexp: true)
       when TokenKind::KwNot
         # peek ahead: if next is IN it's a NOT IN predicate
         saved = @pos
@@ -1024,6 +1046,9 @@ module TrashPandaDB::SQL
         elsif peek.kind == TokenKind::KwGlob
           advance  # consume GLOB
           AST::LikeExpr.new(left, parse_bit_or, negated: true, glob: true)
+        elsif peek.kind == TokenKind::KwRegexp
+          advance  # consume REGEXP
+          AST::LikeExpr.new(left, parse_bit_or, negated: true, regexp: true)
         elsif peek.kind == TokenKind::KwBetween
           # NOT BETWEEN lo AND hi
           advance
@@ -1341,7 +1366,7 @@ module TrashPandaDB::SQL
            TokenKind::KwInner, TokenKind::KwOuter, TokenKind::KwCross,
            TokenKind::KwBetween, TokenKind::KwGroup, TokenKind::KwHaving,
            TokenKind::KwIn, TokenKind::KwTrue, TokenKind::KwFalse,
-           TokenKind::KwLike, TokenKind::KwGlob, TokenKind::KwEscape
+           TokenKind::KwLike, TokenKind::KwGlob, TokenKind::KwRegexp, TokenKind::KwEscape
         true
       else
         false

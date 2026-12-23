@@ -206,6 +206,7 @@ module TrashPandaDB::SQL
     @synchronous : String
     @busy_timeout : Int64
     @like_pattern_cache : Hash({String, Char?}, Regex)
+    @regexp_pattern_cache : Hash(String, Regex)
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -232,6 +233,7 @@ module TrashPandaDB::SQL
       @synchronous = "full"
       @busy_timeout = 0_i64
       @like_pattern_cache = Hash({String, Char?}, Regex).new
+      @regexp_pattern_cache = Hash(String, Regex).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
       @user_version = @pager.user_version
@@ -2456,7 +2458,7 @@ module TrashPandaDB::SQL
         val = eval_with_group(expr.expr, group_rows, schema, binder)
         pat = eval_with_group(expr.pattern, group_rows, schema, binder)
         esc = expr.escape ? eval_with_group(expr.escape.not_nil!, group_rows, schema, binder) : nil.as(Value)
-        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated)
+        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated, expr.regexp)
       else
         row = group_rows.first? || [] of Value
         eval_expr(expr, row, schema, binder)
@@ -3076,7 +3078,7 @@ module TrashPandaDB::SQL
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         pat = eval_expr(expr.pattern, row, schema, binder, excluded_row)
         esc = expr.escape ? eval_expr(expr.escape.not_nil!, row, schema, binder, excluded_row) : nil.as(Value)
-        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated)
+        eval_like_result(val, pat, esc, expr.escape.nil? ? nil : true, expr.glob, expr.negated, expr.regexp)
       when AST::Subquery
         result = exec_select(expr.stmt, binder)
         if result.is_a?(QueryResult)
@@ -3341,12 +3343,38 @@ module TrashPandaDB::SQL
       like_regex(pattern, escape).matches?(str)
     end
 
-    # Shared NULL/negation handling for LIKE/GLOB. SQLite returns NULL when
+    # SQLite REGEXP: x REGEXP y is regexp(y, x), i.e. the right operand is
+    # the PCRE pattern and the left is the string. NULL on either side is
+    # NULL. An invalid pattern is an error, mirroring SQLite's regexp()
+    # raising "Error evaluating function regexp:" on a bad pattern.
+    private def regexp_match(str : String, pattern : String) : Bool
+      regexp_regex(pattern).matches?(str)
+    end
+
+    private def regexp_regex(pattern : String) : Regex
+      if cached = @regexp_pattern_cache[pattern]?
+        return cached
+      end
+      @regexp_pattern_cache.clear if @regexp_pattern_cache.size >= LIKE_PATTERN_CACHE_MAX
+      begin
+        re = Regex.new(pattern)
+      rescue ex : Regex::Error
+        raise DB::Error.new("invalid REGEXP pattern #{pattern.inspect}: #{ex.message}")
+      rescue ex : ArgumentError
+        raise DB::Error.new("invalid REGEXP pattern #{pattern.inspect}: #{ex.message}")
+      end
+      @regexp_pattern_cache[pattern] = re
+      re
+    end
+
+    # Shared NULL/negation handling for LIKE/GLOB/REGEXP. SQLite returns NULL when
     # value, pattern, or ESCAPE expression is NULL. ESCAPE is only evaluated
-    # for LIKE; GLOB has no ESCAPE syntax in SQLite.
-    private def eval_like_result(val : Value, pat : Value, esc : Value, has_escape : Bool?, glob : Bool, negated : Bool) : Value
+    # for LIKE; GLOB and REGEXP have no ESCAPE syntax in SQLite.
+    private def eval_like_result(val : Value, pat : Value, esc : Value, has_escape : Bool?, glob : Bool, negated : Bool, regexp : Bool = false) : Value
       return nil.as(Value) if val.nil? || pat.nil? || (has_escape && esc.nil?)
-      matched = if glob
+      matched = if regexp
+                  regexp_match(val.to_s, pat.to_s)
+                elsif glob
                   glob_match(val.to_s, pat.to_s)
                 else
                   escape_char = nil.as(Char?)
@@ -3359,7 +3387,8 @@ module TrashPandaDB::SQL
                   end
                   like_match(val.to_s, pat.to_s, escape_char)
                 end
-      (negated ? !matched : matched).as(Value)
+      result = negated ? !matched : matched
+      (regexp ? (result ? 1_i64 : 0_i64) : result).as(Value)
     end
 
     private def like_regex(pattern : String, escape : Char? = nil) : Regex
@@ -3547,6 +3576,12 @@ module TrashPandaDB::SQL
         a = eval_expr(expr.args[0], row, schema, binder, excluded_row)
         b = eval_expr(expr.args[1], row, schema, binder, excluded_row)
         compare_values(a, b) == 0 ? nil.as(Value) : a
+      when "REGEXP"
+        return nil.as(Value) if expr.args.size < 2
+        pat = eval_expr(expr.args[0], row, schema, binder, excluded_row)
+        str = eval_expr(expr.args[1], row, schema, binder, excluded_row)
+        return nil.as(Value) if pat.nil? || str.nil?
+        (regexp_match(str.to_s, pat.to_s) ? 1_i64 : 0_i64).as(Value)
       when "STRFTIME"
         return nil.as(Value) if expr.args.size < 2
         fmt = eval_expr(expr.args[0], row, schema, binder, excluded_row)
