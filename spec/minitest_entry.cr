@@ -1,3 +1,4 @@
+require "./aggregate_multi_col_spec"
 require "./alter_table_default_spec"
 require "./alter_table_spec"
 require "./arithmetic_spec"
