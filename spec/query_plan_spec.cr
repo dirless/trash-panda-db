@@ -127,6 +127,99 @@ class SecondaryIndexesTest < TPDBTest
       db.exec "CREATE INDEX IF NOT EXISTS idx_v ON t(v)"
     end
   end
+  private def seeded_indexed(db)
+    db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, n INTEGER, v TEXT)"
+    db.exec "CREATE INDEX idx_grp ON t(grp)"
+    db.exec "CREATE INDEX idx_n ON t(n)"
+    10.times { |i| db.exec "INSERT INTO t (id, grp, n, v) VALUES (?, ?, ?, ?)", i + 1, i.even? ? "even" : "odd", i * 10, "v#{i + 1}" }
+  end
+
+  def test_update_by_indexed_equality
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "UPDATE t SET v = 'E' WHERE grp = 'even'"
+      assert_equal 5_i64, db.scalar("SELECT COUNT(*) FROM t WHERE v = 'E'")
+      assert_equal "v2", db.scalar("SELECT v FROM t WHERE id = 2")
+    end
+  end
+
+  def test_delete_by_indexed_equality
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "DELETE FROM t WHERE grp = 'odd'"
+      assert_equal 5_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal 0_i64, db.scalar("SELECT COUNT(*) FROM t WHERE grp = 'odd'")
+    end
+  end
+
+  def test_update_delete_by_indexed_range
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "UPDATE t SET v = 'hi' WHERE n > 60"
+      assert_equal 3_i64, db.scalar("SELECT COUNT(*) FROM t WHERE v = 'hi'")
+      db.exec "DELETE FROM t WHERE n <= 20"
+      assert_equal 7_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal 0_i64, db.scalar("SELECT COUNT(*) FROM t WHERE n <= 20")
+    end
+  end
+
+  def test_update_delete_by_indexed_between
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "UPDATE t SET v = 'mid' WHERE n BETWEEN 20 AND 50"
+      assert_equal 4_i64, db.scalar("SELECT COUNT(*) FROM t WHERE v = 'mid'")
+      db.exec "DELETE FROM t WHERE n BETWEEN 20 AND 50"
+      assert_equal 6_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal 0_i64, db.scalar("SELECT COUNT(*) FROM t WHERE v = 'mid'")
+    end
+  end
+
+  def test_update_delete_indexed_with_param
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "UPDATE t SET v = 'P' WHERE n = ?", 40_i64
+      assert_equal "P", db.scalar("SELECT v FROM t WHERE id = 5")
+      db.exec "DELETE FROM t WHERE n >= ?", 80_i64
+      assert_equal 8_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+
+  def test_update_delete_nonindexed_where_still_works
+    with_mem_db do |db|
+      seeded_indexed(db)
+      db.exec "UPDATE t SET v = 'X' WHERE v = 'v3'"
+      assert_equal "X", db.scalar("SELECT v FROM t WHERE id = 3")
+      db.exec "DELETE FROM t WHERE v = 'v4'"
+      assert_equal 9_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+
+  def test_update_delete_composite_index_first_col_equality
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, v TEXT)"
+      db.exec "CREATE INDEX idx_ab ON t(a, b)"
+      db.exec "INSERT INTO t (id, a, b, v) VALUES (1, 'x', 10, 'a')"
+      db.exec "INSERT INTO t (id, a, b, v) VALUES (2, 'x', 20, 'b')"
+      db.exec "INSERT INTO t (id, a, b, v) VALUES (3, 'y', 30, 'c')"
+      db.exec "UPDATE t SET v = 'U' WHERE a = 'x'"
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM t WHERE v = 'U'")
+      db.exec "DELETE FROM t WHERE a = 'x'"
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+      assert_equal "c", db.scalar("SELECT v FROM t")
+    end
+  end
+
+  def test_update_delete_indexed_returning
+    with_mem_db do |db|
+      seeded_indexed(db)
+      ids = [] of Int64
+      db.query("UPDATE t SET v = 'R' WHERE grp = 'odd' RETURNING id") { |rs| rs.each { ids << rs.read(Int64) } }
+      assert_equal [2_i64, 4, 6, 8, 10], ids
+      ids = [] of Int64
+      db.query("DELETE FROM t WHERE n < 30 RETURNING id") { |rs| rs.each { ids << rs.read(Int64) } }
+      assert_equal [1_i64, 2, 3], ids
+    end
+  end
 end
 
 class NotNullEnforcementTest < TPDBTest

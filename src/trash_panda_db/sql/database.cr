@@ -1716,6 +1716,18 @@ module TrashPandaDB::SQL
             to_update << {codec.decode_key(pk_key), row, new_row}
           end
         end
+      elsif !stmt.from_joins.present? && (candidates = index_candidate_rows(stmt.tbl, schema, stmt.where_expr, binder))
+        candidates.each do |rowid, row|
+          if where = stmt.where_expr
+            next unless truthy?(eval_expr(where, row, schema, binder))
+          end
+          new_row = row.dup
+          stmt.assignments.each do |col_name, val_expr|
+            col_idx = schema.col_index(col_name)
+            new_row[col_idx] = eval_expr(val_expr, row, schema, binder)
+          end
+          to_update << {rowid, row, new_row}
+        end
       else
         bt.scan do |k, v|
           row = codec.decode(v)
@@ -1819,6 +1831,13 @@ module TrashPandaDB::SQL
           else
             to_delete << {pk_key.dup, row}
           end
+        end
+      elsif !stmt.using_joins.present? && (candidates = index_candidate_rows(stmt.tbl, schema, stmt.where_expr, binder))
+        candidates.each do |rowid, row|
+          if where = stmt.where_expr
+            next unless truthy?(eval_expr(where, row, schema, binder))
+          end
+          to_delete << {codec.encode_key(rowid), row}
         end
       else
         bt.scan do |k, v|
@@ -1988,6 +2007,70 @@ module TrashPandaDB::SQL
       lo_prefix = Storage::RowCodec.encode_index_prefix(lo_val.as(SQL::Value))
       hi_prefix = Storage::RowCodec.encode_index_prefix(hi_val.as(SQL::Value))
       {idx_bt, lo_prefix, hi_prefix, lo_b.op, hi_b.op}
+    end
+
+    # Superset of rows matching WHERE via a secondary index (equality,
+    # range, or BETWEEN), mirroring exec_select's fast paths. Returns nil
+    # when no extractor applies so callers fall back to a full scan.
+    # Callers must still apply the full WHERE per row. Rows are sorted by
+    # rowid (the table scan order) so UPDATE/DELETE apply, and RETURNING
+    # emits, in the same order as before.
+    private def index_candidate_rows(tbl : String, schema : TableSchema, where_expr : AST::Expr?, binder : ParamBinder) : Array(Tuple(Int64, Row))?
+      bt = @btrees[tbl]? || return nil
+      codec = Storage::RowCodec
+      rowids = [] of Int64
+      if idx_pair = extract_index_lookup(tbl, schema, where_expr, binder)
+        idx_bt, prefix = idx_pair
+        idx_bt.scan_from(prefix) do |k, _|
+          break unless k.size >= prefix.size && k[0, prefix.size] == prefix
+          rowids << codec.decode_index_rowid(k)
+        end
+      elsif between = extract_index_between(tbl, schema, where_expr, binder)
+        idx_bt, lo_prefix, hi_prefix, lo_op, hi_op = between
+        idx_bt.scan_from(lo_prefix) do |k, _|
+          col_part = k[0, k.size - 8]
+          next if lo_op == AST::BinOp::Op::Gt && col_part == lo_prefix
+          cmp = (col_part <=> hi_prefix)
+          break if cmp > 0 || (cmp == 0 && hi_op == AST::BinOp::Op::Lt)
+          rowids << codec.decode_index_rowid(k)
+        end
+      elsif range = extract_index_range(tbl, schema, where_expr, binder)
+        idx_bt, prefix, range_op = range
+        case range_op
+        when AST::BinOp::Op::Ge
+          idx_bt.scan_from(prefix) do |k, _|
+            rowids << codec.decode_index_rowid(k)
+          end
+        when AST::BinOp::Op::Gt
+          idx_bt.scan_from(prefix) do |k, _|
+            col_part = k[0, k.size - 8]
+            next if col_part == prefix
+            rowids << codec.decode_index_rowid(k)
+          end
+        when AST::BinOp::Op::Le
+          idx_bt.scan do |k, _|
+            col_part = k[0, k.size - 8]
+            break if (col_part <=> prefix) > 0
+            rowids << codec.decode_index_rowid(k)
+          end
+        when AST::BinOp::Op::Lt
+          idx_bt.scan do |k, _|
+            col_part = k[0, k.size - 8]
+            break if (col_part <=> prefix) >= 0
+            rowids << codec.decode_index_rowid(k)
+          end
+        else
+          return nil
+        end
+      else
+        return nil
+      end
+      result = [] of Tuple(Int64, Row)
+      rowids.sort.each do |rowid|
+        next unless raw = bt.search(codec.encode_key(rowid))
+        result << {rowid, codec.decode(raw)}
+      end
+      result
     end
 
     # Insert index entries for a newly inserted row.
