@@ -536,4 +536,4 @@ crystal build src/hammer.cr -o bin/hammer
 bin/hammer --build --nodes 3 --writers 20 --duration 30
 ```
 
-See [Testing.md](Testing.md) for the full flag reference and results. Quick summary: 3-node cluster, 20 concurrent writers, 30 seconds — **25,330 writes, 0 failures, 844 writes/s, all nodes consistent**.
+See [Testing.md](Testing.md) for the full flag reference and results. Quick summary: 3-node cluster, 20 concurrent writers, 30 seconds — **128,880 writes, 0 failures, 4,289 writes/s, all nodes consistent**.
