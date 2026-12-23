@@ -32,6 +32,18 @@ private def find_free_port : Int32
   p
 end
 
+# Host ports published by podman are reserved lazily on first cluster
+# start (a skipped run never binds) and the probe sockets are kept
+# open until podman has bound every port, so no other process can
+# claim a port in between. Checking then closing (find_free_port
+# above) leaves that window wide open. If a container still fails
+# to start, e.g. the port was taken another way, it is retried on a
+# fresh reserved port.
+private def reserve_free_port : {Int32, TCPServer}
+  server = TCPServer.new("127.0.0.1", 0)
+  {server.local_address.port, server}
+end
+
 # Send one JSON request to the client port; return parsed response.
 private def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSON::Any
   sock = TCPSocket.new(host, port, connect_timeout: 2.seconds)
@@ -87,8 +99,9 @@ class Podman3NodeRaftClusterTest < TPDBTest
   NET_NAME  = "raft-net-#{SUFFIX}"
   IMAGE_TAG = "#{RAFT_IMAGE}-#{SUFFIX}"
   CNAMES    = (1..3).map { |i| "raft-n#{i}-#{SUFFIX}" }
-  HPORTS    = Array(Int32).new(3) { find_free_port }
 
+  @@hports = Array(Int32).new
+  @@reserved_sockets = Array(TCPServer).new
   @@cluster_up = false
 
   def setup
@@ -101,9 +114,37 @@ class Podman3NodeRaftClusterTest < TPDBTest
 
   Minitest.after_run do
     if PODMAN_AVAILABLE
+      @@reserved_sockets.each(&.close)
       CNAMES.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
       system("podman rmi -f #{IMAGE_TAG} > /dev/null 2>&1")
       system("podman network rm -f #{NET_NAME} > /dev/null 2>&1")
+    end
+  end
+
+  private def host_ports : Array(Int32)
+    if @@hports.empty?
+      3.times do
+        port, server = reserve_free_port
+        @@reserved_sockets << server
+        @@hports << port
+      end
+    end
+    @@hports
+  end
+
+  private def release_reserved_ports : Nil
+    @@reserved_sockets.each(&.close)
+    @@reserved_sockets.clear
+  end
+
+  private def replace_host_port(i : Int32) : Nil
+    if @@reserved_sockets.size > i
+      @@reserved_sockets[i].close
+      port, server = reserve_free_port
+      @@reserved_sockets[i] = server
+      @@hports[i] = port
+    else
+      @@hports[i] = find_free_port
     end
   end
 
@@ -118,7 +159,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
     system("podman build -t #{IMAGE_TAG} -f Containerfile . > /dev/null 2>&1")
   end
 
-  private def start_container(cname : String, i : Int32, peer_specs : Array(String)) : Bool
+  private def start_container_once(cname : String, i : Int32, peer_specs : Array(String)) : Bool
     node_id   = "n#{i + 1}"
     my_peers  = peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
     peer_args = my_peers.map { |s| "--peer #{s}" }.join(" ")
@@ -128,7 +169,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
       "--name #{cname}",
       "--hostname #{cname}",
       "--network #{NET_NAME}",
-      "-p #{HPORTS[i]}:#{CLIENT_PORT}",
+      "-p #{host_ports[i]}:#{CLIENT_PORT}",
       IMAGE_TAG,
       "--node-id #{node_id}",
       "--raft 0.0.0.0:#{RAFT_PORT}",
@@ -139,9 +180,18 @@ class Podman3NodeRaftClusterTest < TPDBTest
     system("#{cmd} > /dev/null 2>&1")
   end
 
+  private def start_container(cname : String, i : Int32, peer_specs : Array(String)) : Bool
+    3.times do |attempt|
+      return true if start_container_once(cname, i, peer_specs)
+      system("podman rm -f #{cname} > /dev/null 2>&1") if attempt < 2
+      replace_host_port(i)
+    end
+    false
+  end
+
   private def cluster_healthy? : Bool
     return false unless CNAMES.all? { |n| container_running?(n) }
-    !find_leader_port(HPORTS, 500).nil?
+    !find_leader_port(host_ports, 500).nil?
   end
 
   # Minitest shuffles examples, so each one establishes the state it needs:
@@ -156,12 +206,19 @@ class Podman3NodeRaftClusterTest < TPDBTest
     return false unless build_image
     return false unless system("podman network create #{NET_NAME} > /dev/null 2>&1")
 
+    release_reserved_ports
+    @@hports.clear
+    host_ports
     peer_specs = (1..3).map { |i| "n#{i}=raft-n#{i}-#{SUFFIX}:#{RAFT_PORT}" }
     CNAMES.each_with_index do |cname, i|
-      return false unless start_container(cname, i, peer_specs)
+      unless start_container(cname, i, peer_specs)
+        release_reserved_ports
+        return false
+      end
     end
+    release_reserved_ports
 
-    @@cluster_up = !find_leader_port(HPORTS, 8000).nil?
+    @@cluster_up = !find_leader_port(host_ports, 8000).nil?
   end
 
   def test_builds_the_container_image
@@ -171,12 +228,12 @@ class Podman3NodeRaftClusterTest < TPDBTest
   def test_starts_a_3_node_cluster_and_elects_a_leader
     assert ensure_cluster
     assert_equal 3, CNAMES.count { |n| container_running?(n) }
-    refute_nil find_leader_port(HPORTS, 8000)
+    refute_nil find_leader_port(host_ports, 8000)
   end
 
   def test_replicates_writes_to_all_nodes
     assert ensure_cluster
-    leader_port = find_leader_port(HPORTS, 8000).not_nil!
+    leader_port = find_leader_port(host_ports, 8000).not_nil!
 
     r = rpc("127.0.0.1", leader_port, "propose",
       "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
@@ -190,7 +247,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
     sleep 400.milliseconds
 
     # All nodes should have the row (local_query bypasses leader check)
-    HPORTS.each do |port|
+    host_ports.each do |port|
       result = rpc("127.0.0.1", port, "local_query",
         "SELECT v FROM kv WHERE k = 'ping'")
       assert result["ok"].as_bool
@@ -200,7 +257,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
 
   def test_re_elects_after_the_leader_is_killed
     assert ensure_cluster
-    leader_port = find_leader_port(HPORTS, 8000)
+    leader_port = find_leader_port(host_ports, 8000)
     refute_nil leader_port
 
     # Find the container name for the current leader
@@ -212,7 +269,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
     # Kill the leader container immediately (no graceful shutdown wait)
     system("podman kill #{leader_cname} > /dev/null 2>&1")
 
-    remaining_ports = HPORTS.each_with_index.reject { |_, i| i == leader_idx }.map(&.first).to_a
+    remaining_ports = host_ports.each_with_index.reject { |_, i| i == leader_idx }.map(&.first).to_a
 
     # A new leader should emerge among the survivors (allow 12s for re-election)
     new_leader_port = find_leader_port(remaining_ports, 12000)
@@ -227,7 +284,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
     assert ensure_cluster
 
     # Find the surviving (responsive) ports by polling status
-    remaining_ports = HPORTS.select do |p|
+    remaining_ports = host_ports.select do |p|
       begin
         rpc("127.0.0.1", p, "status")["ok"]?.try(&.as_bool) == true
       rescue
