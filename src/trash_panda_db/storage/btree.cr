@@ -74,9 +74,32 @@ module TrashPandaDB::Storage
       delete_from_leaf(@root_page, key)
     end
 
+    # Replace the value stored under key as a single leaf-cell replacement.
+    #
+    # The old delete+insert implementation removed the cell (and eagerly
+    # freed its overflow chain) before inserting the new value, so any
+    # failure in the insert half -- disk full allocating overflow pages, a
+    # leaf split error, etc. -- left the row deleted with its overflow pages
+    # returned to the free list, and autocommit then persisted the loss.
+    #
+    # Here the replacement is prepared before the leaf is mutated:
+    #   * If the new value needs overflow pages, the new chain is fully
+    #     written before the old cell is touched (or its chain freed).  A
+    #     failure allocating/writing those pages leaves the original cell
+    #     and overflow chain completely intact.
+    #   * The leaf page is rebuilt in memory with the new cell in place of
+    #     the old (compacting all cells, which frees the old cell's space),
+    #     and only then written to the pager in a single write_page call.
+    #     A failure building the in-memory page therefore cannot leave a
+    #     half-deleted leaf behind.
+    #   * The old overflow chain is freed only after the new cell is in
+    #     place on the leaf, so a failure before that point never frees
+    #     pages the live cell still points at.
+    # If the key is absent the leaf is left alone and this falls back to a
+    # plain insert (preserving the historical upsert behaviour relied on
+    # by existing callers).
     def update(key : Bytes, value : Bytes) : Nil
-      delete(key)
-      insert(key, value)
+      insert(key, value) unless update_recursive(@root_page, key, value)
     end
 
     # Scan from the first entry with key >= start_key, yielding each (key, value).
@@ -238,6 +261,77 @@ module TrashPandaDB::Storage
         child_no = find_child(page, key)
         delete_from_leaf(child_no, key)
       end
+    end
+
+    # ── Private: Update (single leaf-cell replacement) ─────────────────────
+
+    # Find the target leaf and replace its cell in place. Returns true when
+    # the key existed (and was replaced); false when absent, in which case
+    # nothing was written and the caller may fall back to insert.
+    private def update_recursive(page_no : UInt32, key : Bytes, value : Bytes) : Bool
+      page = read_page(page_no)
+      case page[0]
+      when BTREE_PAGE_LEAF
+        update_in_leaf(page_no, page, key, value)
+      when BTREE_PAGE_INTERNAL
+        update_recursive(find_child(page, key), key, value)
+      else
+        false
+      end
+    end
+
+    private def update_in_leaf(page_no : UInt32, page : Bytes, key : Bytes, value : Bytes) : Bool
+      slot = leaf_find_slot(page, key)
+      return false unless slot
+
+      old_offset      = PageLayout.cell_ptr(page, slot).to_i
+      old_is_overflow = PageLayout.leaf_cell_is_overflow?(page, old_offset)
+      old_first_page  = old_is_overflow ? PageLayout.leaf_cell_overflow_page_no(page, old_offset) : 0_u32
+
+      # Write any new overflow chain BEFORE removing the old cell or freeing
+      # the old chain. If allocation/write fails here the original row is
+      # untouched. write_overflow_chain allocates via the pager free list /
+      # page_count; the SQL layer's statement rollback discards the dirty
+      # pages recorded so far on failure, so the stranded chain pages are
+      # not handed out by a later allocation in the same fatal statement.
+      new_is_overflow = PageLayout.needs_overflow?(key, value)
+      new_first_page  = new_is_overflow ? write_overflow_chain(value) : 0_u32
+
+      # Rebuild the leaf in memory with the new cell substituted, compacting
+      # all cells to the end of the page. Building first (and only then a
+      # single write_page) means a layout failure cannot leave the on-disk
+      # leaf with the old cell removed but the new one absent.
+      cc = PageLayout.leaf_cell_count(page).to_i
+      cells = Array(CellTuple).new(cc)
+      new_ptr : Bytes? = nil
+      new_ptr = begin
+        ptr = Bytes.new(4)
+        IO::ByteFormat::LittleEndian.encode(new_first_page, ptr)
+        ptr
+      end
+      cc.times do |i|
+        offset = PageLayout.cell_ptr(page, i).to_i
+        if i == slot
+          cells << {key.clone, new_is_overflow ? new_ptr.not_nil! : value, new_is_overflow, new_is_overflow ? value.size : 0}
+        else
+          k, v = PageLayout.read_leaf_cell(page, offset)
+          is_ov = PageLayout.leaf_cell_is_overflow?(page, offset)
+          actual_sz = is_ov ? PageLayout.leaf_cell_overflow_actual_size(page, offset) : 0
+          cells << {k.clone, v.clone, is_ov, actual_sz}
+        end
+      end
+
+      new_page = Bytes.new(PAGE_SIZE.to_i)
+      PageLayout.init_leaf(new_page, PageLayout.leaf_prev(page), PageLayout.leaf_next(page))
+      # write_cells_to_leaf raises on page overflow before any pager write;
+      # reaching here means the in-memory image is complete and valid.
+      write_cells_to_leaf(new_page, cells)
+
+      # Single mutation point: publish the rebuilt leaf, and only then free
+      # the old overflow chain (which no live cell references any more).
+      @pager.write_page(page_no, new_page)
+      free_overflow_chain(old_first_page) if old_is_overflow
+      true
     end
 
     # ── Private: Insert with splits ─────────────────────────────────

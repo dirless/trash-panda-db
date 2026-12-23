@@ -4,6 +4,31 @@ def make_pager
   TrashPandaDB::Storage::Pager.new(nil)  # in-memory
 end
 
+# Pager that can be armed to fail page writes / allocations, used to inject
+# failures into the middle of BTree#update (issue #20). When armed, the
+# Nth write_page / allocate_page after arming raises, simulating e.g. a
+# disk-full error while the new overflow chain is being written.
+class FailingPager < TrashPandaDB::Storage::Pager
+  property fail_on_write : Int32?   # countdown to failing write; nil = disarmed
+  property fail_on_allocate : Int32?
+
+  def write_page(page_no : UInt32, data : Bytes) : Nil
+    if (n = @fail_on_write) && n <= 1
+      raise IO::Error.new("injected write failure")
+    end
+    @fail_on_write = n - 1 if n
+    super
+  end
+
+  def allocate_page : UInt32
+    if (n = @fail_on_allocate) && n <= 1
+      raise IO::Error.new("injected allocate failure")
+    end
+    @fail_on_allocate = n - 1 if n
+    super
+  end
+end
+
 class TrashPandaDBStorageBTreeTest < TPDBTest
   def test_inserts_and_searches_single_entry
     pager = make_pager
@@ -149,6 +174,112 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     tree.update(key, val2)
     result = tree.search(key).not_nil!
     assert_equal val2, result
+  end
+
+  # Issue #20: update must be a single leaf-cell replacement. If writing the
+  # new overflow chain fails, the old row (and its overflow chain) must be
+  # intact -- the historical delete+insert left the row deleted and freed.
+  def test_failed_update_preserves_row_when_new_overflow_allocation_fails
+    pager = FailingPager.new(nil)
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "upd_fail_alloc".to_slice
+    val1 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x44_u8)
+    tree.insert(key, val1)
+    pager.commit
+
+    pager.fail_on_allocate = 1
+    val2 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x55_u8)
+    assert_raises(IO::Error) { tree.update(key, val2) }
+    pager.fail_on_allocate = nil
+    pager.rollback
+
+    assert_equal val1, tree.search(key).not_nil!
+  end
+
+  def test_failed_update_preserves_row_when_new_overflow_write_fails
+    pager = FailingPager.new(nil)
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "upd_fail_write".to_slice
+    val1 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x66_u8)
+    tree.insert(key, val1)
+    pager.commit
+
+    pager.fail_on_write = 2
+    val2 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x77_u8)
+    assert_raises(IO::Error) { tree.update(key, val2) }
+    pager.fail_on_write = nil
+    pager.rollback
+
+    assert_equal val1, tree.search(key).not_nil!
+  end
+
+  def test_failed_inline_update_preserves_row_when_leaf_write_fails
+    pager = FailingPager.new(nil)
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    key = codec.encode_key(7_i64)
+    tree.insert(key, Bytes[1, 2, 3])
+    pager.commit
+
+    pager.fail_on_write = 1
+    assert_raises(IO::Error) { tree.update(key, Bytes[9, 9, 9]) }
+    pager.fail_on_write = nil
+    pager.rollback
+
+    assert_equal Bytes[1, 2, 3], tree.search(key).not_nil!
+  end
+
+  def test_update_absent_key_inserts
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "absent".to_slice
+    tree.update(key, Bytes[5])
+    assert_equal Bytes[5], tree.search(key).not_nil!
+  end
+
+  def test_update_shrinks_overflow_value_to_inline_and_grows_inline_to_overflow
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "shrink_grow".to_slice
+    big = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x88_u8)
+    small = Bytes[1, 2, 3]
+    tree.insert(key, big)
+    tree.update(key, small)
+    assert_equal small, tree.search(key).not_nil!
+    tree.update(key, big)
+    assert_equal big, tree.search(key).not_nil!
+    tree.update(key, small)
+    assert_equal small, tree.search(key).not_nil!
+  end
+
+  # A failed update must not free the old overflow chain: its pages must not
+  # be reused by a later allocation in the same (rolled-back) statement.
+  def test_failed_update_does_not_free_old_overflow_chain
+    pager = FailingPager.new(nil)
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    codec = TrashPandaDB::Storage::RowCodec
+    key = codec.encode_key(1_i64)
+    val1 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x99_u8)
+    tree.insert(key, val1)
+    pager.commit
+    pc = pager.page_count
+
+    pager.fail_on_write = 3
+    val2 = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 3, 0xAA_u8)
+    assert_raises(IO::Error) { tree.update(key, val2) }
+    pager.fail_on_write = nil
+    pager.rollback
+
+    assert_equal val1, tree.search(key).not_nil!
+    # Old chain still reachable and file did not grow from the failed update
+    # once rolled back.
+    assert_equal pc, pager.page_count
   end
 
   def test_handles_a_leaf_split_where_the_new_cell_is_an_overflow_cell

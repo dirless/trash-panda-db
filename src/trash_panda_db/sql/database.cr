@@ -213,6 +213,7 @@ module TrashPandaDB::SQL
     @busy_timeout : Int64
     @like_pattern_cache : Hash({String, Char?}, Regex)
     @regexp_pattern_cache : Hash(String, Regex)
+    @stmt_savepoint_seq : Int64
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -242,6 +243,7 @@ module TrashPandaDB::SQL
       @busy_timeout = 0_i64
       @like_pattern_cache = Hash({String, Char?}, Regex).new
       @regexp_pattern_cache = Hash(String, Regex).new
+      @stmt_savepoint_seq = 0_i64
       @mutex = Mutex.new(:reentrant)
       load_catalog
     end
@@ -291,6 +293,37 @@ module TrashPandaDB::SQL
       @tx_stack.size
     end
 
+    # After a rolled-back statement inside an explicit transaction, the
+    # per-table BTree objects may carry root pages allocated by the failed
+    # statement (e.g. a CREATE TABLE whose root split promoted a new root).
+    # Their root_page is not persisted anywhere except the catalog, so
+    # rebuild them from the snapshot tables + catalog state... except the
+    # catalog pages themselves were just rolled back, so re-reading them is
+    # the correct source. Inside a transaction load_catalog would also
+    # work, but the snapshot @tables/@indexes are the in-tx view, so rebuild
+    # btrees to match them by re-loading roots from the pager catalog for
+    # tables present in the snapshot and keeping existing btrees for others.
+    private def rebuild_btrees_from_snapshot : Nil
+      # @btrees entries hold root_page state mutated by inserts/splits.
+      # The catalog on the (rolled-back) pager is authoritative for roots
+      # as of the last save_catalog; roots promoted after that but before
+      # the failed statement are... see load_catalog path used when not in
+      # a transaction. Inside a transaction save_catalog is only called at
+      # statement end, so catalog roots match the snapshot-time layout
+      # except for root promotions already persisted by earlier successful
+      # statements in this transaction, which also saved the catalog.
+      # Therefore a full load_catalog is safe here too IF it does not drop
+      # transaction-visible schema: @tables was already restored from the
+      # snapshot above, and load_catalog reloads exactly the schema the
+      # rolled-back catalog pages describe, which is that same snapshot
+      # state (earlier successful statements in the tx saved catalogs).
+      load_catalog
+      # load_catalog replaced @tables/@indexes with the catalog view; in a
+      # transaction that view already includes this tx's earlier successful
+      # statements (each saved the catalog), so it matches the snapshot.
+      # @user_version is pager-persisted state, restored by the caller.
+    end
+
     def in_transaction? : Bool
       tx_depth > 0
     end
@@ -310,7 +343,77 @@ module TrashPandaDB::SQL
         # tx flag (in_txn) or by being the same fiber that issued a raw SQL BEGIN.
         owns_tx = in_txn || Fiber.current == @raw_tx_fiber
         committed_only = !owns_tx && !@tx_stack.empty?
-        res = exec_stmt(stmt, binder, committed_only)
+        res = begin
+          # Statement-level atomicity: every statement that writes runs inside
+          # an implicit savepoint, so any exception (constraint, storage
+          # failure, ...) rolls back all dirty pages it produced -- including
+          # pages freed eagerly along the way -- instead of letting
+          # autocommit persist a half-applied statement (the #20 data-loss
+          # bug).  Restoring the in-memory catalog state too matters because
+          # a failed CREATE/ALTER/DROP would otherwise leave @tables
+          # describing schema the rolled-back pages never recorded.
+          #
+          # Transaction-control statements are exempt: BEGIN/COMMIT/ROLLBACK
+          # and savepoint operations manage @tx_stack/@pager savepoints
+          # themselves, and wrapping them would corrupt that bookkeeping
+          # (e.g. a failed COMMIT must not be "rolled back" to before it).
+          statement_savepoint = nil
+          unless stmt.is_a?(AST::Begin) || stmt.is_a?(AST::Commit) || stmt.is_a?(AST::Rollback) ||
+                 stmt.is_a?(AST::Savepoint) || stmt.is_a?(AST::ReleaseSavepoint) || stmt.is_a?(AST::RollbackTo)
+            @stmt_savepoint_seq += 1
+            sp_name = "__tpdb_stmt_#{@stmt_savepoint_seq}"
+            snap = Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup,
+                                @col_indexes.transform_values(&.dup))
+            saved_user_version = @user_version
+            saved_application_id = @application_id
+            saved_schema_version = @schema_version
+            saved_foreign_keys = @foreign_keys
+            saved_journal_mode = @journal_mode
+            saved_synchronous = @synchronous
+            saved_busy_timeout = @busy_timeout
+            @pager.push_savepoint(sp_name)
+            statement_savepoint = {sp_name, snap, saved_user_version, saved_application_id, saved_schema_version, saved_foreign_keys,
+                                   saved_journal_mode, saved_synchronous, saved_busy_timeout}
+          end
+          begin
+            result = exec_stmt(stmt, binder, committed_only)
+            if sp = statement_savepoint
+              @pager.release_savepoint(sp[0])
+              # A statement that itself opened a transaction via nested
+              # exec_stmt calls (never for the exempt kinds above) would
+              # leave no entry here; @tx_stack is untouched by design.
+            end
+            result
+          rescue ex
+            if sp = statement_savepoint
+              begin
+                @pager.pop_savepoint(sp[0])
+                @tables = sp[1].tables
+                @last_insert_rowid = sp[1].last_insert_rowid
+                @indexes = sp[1].indexes
+                @col_indexes = sp[1].col_indexes
+                @user_version = sp[2]
+                @application_id = sp[3]
+                @schema_version = sp[4]
+                @foreign_keys = sp[5]
+                @journal_mode = sp[6]
+                @synchronous = sp[7]
+                @busy_timeout = sp[8]
+                if @tx_stack.empty?
+                  load_catalog
+                else
+                  rebuild_btrees_from_snapshot
+                end
+              rescue rollback_ex
+                # Never mask the original statement error; a failed rollback
+                # (e.g. corrupt catalog after a partial write) must still
+                # surface the error the caller caused.
+                STDERR.puts "statement rollback failed: #{rollback_ex}"
+              end
+            end
+            raise ex
+          end
+        end
         # Track raw SQL transaction ownership by fiber (managed txns use perform_begin_transaction).
         case stmt
         when AST::Begin
