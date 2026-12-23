@@ -55,7 +55,20 @@ class SqlCteTest < TPDBTest
 
   def test_recursive_cte_limit
     with_mem_db do |db|
+      # M-27: a plain outer LIMIT bounds recursive materialization, so an
+      # otherwise unbounded recursion returns just the requested prefix.
       assert_equal [1_i64, 2_i64, 3_i64], db.query_all("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT x FROM cnt LIMIT 3", as: Int64)
+      # LIMIT 0 / OFFSET consume nothing beyond the requested window.
+      assert_equal [] of Int64, db.query_all("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT x FROM cnt LIMIT 0", as: Int64)
+      assert_equal [3_i64, 4_i64], db.query_all("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT x FROM cnt LIMIT 2 OFFSET 2", as: Int64)
+      # Without a bounding outer LIMIT the recursion cap still errors.
+      assert_raises_matching(DB::Error, /recursive CTE/) do
+        db.query_all("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT COUNT(*) FROM cnt", as: Int64)
+      end
+      # DISTINCT/ORDER BY/WHERE cannot be capped as a pure prefix.
+      assert_raises_matching(DB::Error, /recursive CTE/) do
+        db.query_all("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT DISTINCT x FROM cnt LIMIT 3", as: Int64)
+      end
     end
   end
 

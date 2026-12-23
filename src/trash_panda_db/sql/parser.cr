@@ -1195,7 +1195,7 @@ module TrashPandaDB::SQL
       case peek.kind
       when TokenKind::KwNot
         advance
-        AST::BinOp.new(AST::BinOp::Op::Eq, parse_unary, AST::Lit.new(0_i64.as(Value)))
+        AST::UnaryNot.new(parse_unary)
       when TokenKind::Minus
         advance
         if peek.kind == TokenKind::IntLit && peek.value == "9223372036854775808"

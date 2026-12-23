@@ -372,13 +372,16 @@ class RaftNodeServerValueToJsonEdgeTest < TPDBTest
   def test_bool_and_empty_blob_and_unicode
     assert_equal true, RaftNodeServer.value_to_json(true.as(TrashPandaDB::SQL::Value)).as_bool
     assert_equal false, RaftNodeServer.value_to_json(false.as(TrashPandaDB::SQL::Value)).as_bool
-    assert_equal "", RaftNodeServer.value_to_json(Bytes.empty.as(TrashPandaDB::SQL::Value)).as_s
+    assert_equal "blob", RaftNodeServer.value_to_json(Bytes.empty.as(TrashPandaDB::SQL::Value))["type"].as_s
+    assert_equal "", RaftNodeServer.value_to_json(Bytes.empty.as(TrashPandaDB::SQL::Value))["hex"].as_s
     assert_equal "héllo", RaftNodeServer.value_to_json("héllo".as(TrashPandaDB::SQL::Value)).as_s
   end
 
   def test_blob_hex_is_lowercase_and_round_trips
     blob = Bytes[0x00_u8, 0xFF_u8, 0x10_u8]
-    hex = RaftNodeServer.value_to_json(blob.as(TrashPandaDB::SQL::Value)).as_s
+    encoded = RaftNodeServer.value_to_json(blob.as(TrashPandaDB::SQL::Value))
+    assert_equal "blob", encoded["type"].as_s
+    hex = encoded["hex"].as_s
     assert_equal "00ff10", hex
     assert_equal blob, hex.hexbytes
   end

@@ -163,8 +163,8 @@ class ClientApiQueryHandlersTest < TPDBTest
         {"sql" => "SELECT b, f, v FROM vals ORDER BY id"})
       assert_equal true, reply["ok"].as_bool
       rows = reply["rows"].as_a
-      # BLOBs travel as hex strings in the client API (value_to_json).
-      assert_equal "deadbeef", rows[0].as_a[0].as_s.downcase
+      assert_equal "blob", rows[0].as_a[0]["type"].as_s
+      assert_equal "deadbeef", rows[0].as_a[0]["hex"].as_s.downcase
       assert_in_delta 1.5, rows[0].as_a[1].as_f, 0.0001
       assert_equal "x", rows[0].as_a[2].as_s
       assert rows[1].as_a.all? { |v| v.raw.nil? }
@@ -184,11 +184,13 @@ class ClientApiQueryHandlersTest < TPDBTest
       assert_equal true, reply["ok"].as_bool
       assert_equal "local", reply["rows"].as_a.first.as_a.first.as_s
 
-      # local_query casts to QueryResult, so a write is an error reply.
       reply = client_api_handlers_request2(port, "local_query",
         {"sql" => "INSERT INTO t VALUES (2, 'nope')"})
       assert_equal false, reply["ok"].as_bool
       refute_empty reply["error"].as_s
+      count = client_api_handlers_request2(port, "local_query",
+        {"sql" => "SELECT COUNT(*) FROM t"})
+      assert_equal 1_i64, count["rows"].as_a.first.as_a.first.as_i64
     end
   end
 
@@ -611,7 +613,8 @@ class ClientApiValueToJsonTest < TPDBTest
     assert_equal "hi", RaftNodeServer.value_to_json("hi".as(TrashPandaDB::SQL::Value)).as_s
     assert RaftNodeServer.value_to_json(nil.as(TrashPandaDB::SQL::Value)).raw.nil?
     blob = RaftNodeServer.value_to_json(Bytes[0xDE_u8, 0xAD_u8].as(TrashPandaDB::SQL::Value))
-    assert_equal "dead", blob.as_s
+    assert_equal "blob", blob["type"].as_s
+    assert_equal "dead", blob["hex"].as_s
   end
 end
 

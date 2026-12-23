@@ -48,6 +48,24 @@ module TrashPandaDB::Storage
   WAL_COMMIT_STATE_FREELIST_OFFSET    = 4
   WAL_COMMIT_STATE_MAGIC_OFFSET       = 8
   WAL_COMMIT_STATE_MAGIC              = "TPDBST01"
+  # v2 sentinel extension (H-14/H-12): bytes 16..23 user_version (Int64 LE),
+  # 24..27 application_id (Int32 LE), 28..31 schema_version (Int32 LE),
+  # 32..39 magic, 40..43 effective format version (UInt32 LE), 44..47 flags
+  # (bit 0 = header state present, bit 1 = effective version present).  Old
+  # readers ignore bytes past the v1 magic; new readers fall back to the
+  # main-file header when the v2 magic is absent (legacy WALs).
+  WAL_COMMIT_STATE2_USER_VERSION_OFFSET   = 16
+  WAL_COMMIT_STATE2_APPLICATION_ID_OFFSET = 24
+  WAL_COMMIT_STATE2_SCHEMA_VERSION_OFFSET = 28
+  WAL_COMMIT_STATE2_MAGIC_OFFSET          = 32
+  WAL_COMMIT_STATE2_MAGIC                 = "TPDBHD02"
+  WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET = 40
+  WAL_COMMIT_STATE2_FLAGS_OFFSET          = 44
+  WAL_COMMIT_STATE2_FLAG_HEADER   = 1_u32
+  WAL_COMMIT_STATE2_FLAG_EFFECTIVE = 2_u32
+  # Resource bounds for corrupt-size defence (M-12/M-14/M-15).
+  MAX_KEY_SIZE          = PAGE_SIZE - 64
+  MAX_OVERFLOW_VALUE_SIZE = 256 * 1024 * 1024
 
   # WAL file header layout (32 bytes total):
   #   0..7   magic (8 bytes)

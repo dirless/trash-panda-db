@@ -42,7 +42,7 @@ module RaftNodeServer
     when Int64   then JSON::Any.new(v)
     when Float64 then JSON::Any.new(v)
     when String  then JSON::Any.new(v)
-    when Bytes   then JSON::Any.new(v.hexstring)
+    when Bytes   then JSON.parse({"type" => "blob", "hex" => v.hexstring}.to_json)
     else              JSON::Any.new(nil)
     end
   end
@@ -111,7 +111,9 @@ module RaftNodeServer
   # keeps making progress.
   CLIENT_READ_TIMEOUT = 5.seconds
   CLIENT_REPLY_WRITE_TIMEOUT = 10.seconds
-  FORWARD_TIMEOUT = 30.seconds
+  FORWARD_TIMEOUT = 20.seconds
+  CLIENT_LINE_DEADLINE = 5.seconds
+  MAX_CLIENT_HANDLERS = 512
 
   # A client request is one JSON line carrying SQL plus params; legitimate
   # statements and result rows fit comfortably in 1 MiB, and anything larger
@@ -132,7 +134,14 @@ module RaftNodeServer
   # bytes: gets(limit+2) returns limit+1 bytes without a newline, or
   # limit+2 bytes ending in a newline, only when the line is over the cap.
   # A shorter return without a newline is EOF, matching plain gets.
-  def self.read_bounded_line(io : IO, limit : Int32) : String?
+  def self.read_bounded_line(io : IO, limit : Int32, deadline : Time::Instant? = nil) : String?
+    if deadline
+      remaining = deadline - Time.instant
+      raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
+      if io.is_a?(TCPSocket)
+        io.read_timeout = remaining
+      end
+    end
     raw = io.gets(limit + 2, chomp: false)
     return nil if raw.nil?
     if raw.ends_with?("\n")
@@ -269,7 +278,7 @@ module RaftNodeServer
     err = reply["error"]?.try(&.as_s?) || ""
     if err.includes?("receiving this join")
       :fatal
-    elsif err.includes?("retry in a moment") || err.includes?("not the leader")
+    elsif err.includes?("retry in a moment") || err.includes?("not the leader") || err.includes?("forward failed")
       :retry
     elsif err.starts_with?("'#{node_id}' is already a member with")
       (err.includes?("raft=#{raft_addr}") && err.includes?("client=#{client_addr}")) ? :finish : :fatal
@@ -282,7 +291,7 @@ module RaftNodeServer
 
   private def self.source_host_towards(addr : String) : String?
     host, port = split_host_port(addr) || return nil
-    sock = TCPSocket.new(host, port, connect_timeout: 2.seconds)
+    sock = TCPSocket.new(host, port, connect_timeout: 2.seconds, dns_timeout: 2.seconds)
     begin
       local = sock.local_address
       local.is_a?(Socket::IPAddress) ? local.address : nil
@@ -420,19 +429,36 @@ module RaftNodeServer
 
   # Proxy a raw wire line to another node's client port; return the raw reply.
   private def self.forward_to(addr : String, wire : String) : String
-    host, port = addr.split(":", 2)
-    fwd = TCPSocket.new(host, port.to_i, connect_timeout: 2.seconds)
-    fwd.read_timeout  = FORWARD_TIMEOUT
-    fwd.write_timeout = 2.seconds
-    fwd.puts(wire)
-    reply = read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE) || %({"ok":false,"error":"no reply from leader"})
-    fwd.close
-    reply
-  rescue ex
-    JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed: #{ex.message}" } }
+    parsed = split_host_port(addr) || return %({"ok":false,"error":"forward failed: invalid address"})
+    host, port = parsed
+    fwd : TCPSocket? = nil
+    begin
+      fwd = TCPSocket.new(host, port, connect_timeout: 2.seconds, dns_timeout: 2.seconds)
+      fwd.read_timeout  = FORWARD_TIMEOUT
+      fwd.write_timeout = 2.seconds
+      fwd.puts(wire)
+      read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE) || %({"ok":false,"error":"no reply from leader"})
+    rescue ex
+      JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed: #{ex.message}" } }
+    ensure
+      fwd.try &.close rescue nil
+    end
   end
 
   private def self.json_to_value(v : JSON::Any) : TrashPandaDB::SQL::Value
+    if obj = v.as_h?
+      if obj["type"]?.try(&.as_s?) == "blob"
+        hex = obj["hex"]?.try(&.as_s?)
+        raise DB::Error.new("invalid blob parameter") if hex.nil?
+        begin
+          return hex.hexbytes
+        rescue
+          raise DB::Error.new("invalid blob parameter")
+        end
+      end
+      raise DB::Error.new("unsupported JSON parameter object")
+    end
+    raise DB::Error.new("unsupported JSON parameter array") if v.raw.is_a?(Array)
     case v.raw
     when Nil     then nil.as(TrashPandaDB::SQL::Value)
     when Bool    then (v.as_bool ? 1_i64 : 0_i64).as(TrashPandaDB::SQL::Value)
@@ -444,8 +470,32 @@ module RaftNodeServer
   end
 
   private def self.parse_params(req : JSON::Any) : Array(TrashPandaDB::SQL::Value)
-    req["params"]?.try(&.as_a?).try { |arr| arr.map { |v| json_to_value(v) } } ||
-      [] of TrashPandaDB::SQL::Value
+    raw = req["params"]?
+    return [] of TrashPandaDB::SQL::Value if raw.nil?
+    raise DB::Error.new("params must be an array") unless arr = raw.as_a?
+    arr.map { |v| json_to_value(v) }
+  end
+
+  def self.read_only_statement?(sql : String) : Bool
+    stmt = TrashPandaDB::SQL::Parser.new(TrashPandaDB::SQL::Lexer.new(sql).tokenize).parse
+    case stmt
+    when TrashPandaDB::SQL::AST::Select, TrashPandaDB::SQL::AST::CompoundSelect,
+         TrashPandaDB::SQL::AST::WithSelect, TrashPandaDB::SQL::AST::Explain
+      true
+    when TrashPandaDB::SQL::AST::With
+      stmt.stmt.is_a?(TrashPandaDB::SQL::AST::Select) ||
+        stmt.stmt.is_a?(TrashPandaDB::SQL::AST::CompoundSelect) ||
+        stmt.stmt.is_a?(TrashPandaDB::SQL::AST::WithSelect)
+    when TrashPandaDB::SQL::AST::Pragma
+      arg = stmt.arg
+      arg.nil? || arg.empty? || stmt.name == "table_info" || stmt.name == "table_xinfo" ||
+        stmt.name == "index_list" || stmt.name == "index_info" || stmt.name == "foreign_key_list" ||
+        stmt.name == "database_list"
+    else
+      false
+    end
+  rescue
+    false
   end
 
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
@@ -456,8 +506,8 @@ module RaftNodeServer
     sock.read_timeout = CLIENT_READ_TIMEOUT
     sock.write_timeout = write_timeout
     line = begin
-      read_bounded_line(sock, MAX_CLIENT_LINE_SIZE)
-    rescue ex : LineTooLong
+      read_bounded_line(sock, MAX_CLIENT_LINE_SIZE, Time.instant + CLIENT_LINE_DEADLINE)
+    rescue ex : LineTooLong | IO::TimeoutError
       log_connection_error(sock.remote_address, nil, ex)
       return
     end
@@ -542,6 +592,15 @@ module RaftNodeServer
                 j.field "last_id",       result.last_insert_id
               end
             end
+          when TrashPandaDB::SQL::QueryResult
+            rows_json = result.rows.map { |row| row.map { |v| value_to_json(v) } }
+            JSON.build do |j|
+              j.object do
+                j.field "ok",   true
+                j.field "cols", result.col_names
+                j.field "rows", rows_json
+              end
+            end
           else
             JSON.build { |j| j.object { j.field "ok", true; j.field "rows_affected", 0; j.field "last_id", 0 } }
           end
@@ -591,6 +650,7 @@ module RaftNodeServer
 
       when "local_query"
         sql = req["sql"].as_s
+        raise DB::Error.new("local_query requires a read-only statement") unless read_only_statement?(sql)
         raw = db.execute(sql, parse_params(req))
         qr  = raw.as(TrashPandaDB::SQL::QueryResult)
         rows_json = qr.rows.map { |row| row.map { |v| value_to_json(v) } }
@@ -640,6 +700,26 @@ module RaftNodeServer
     ensure
       sock.close rescue nil
     end
+  end
+
+  def self.start_node_or_exit(node : TrashPandaDB::Replication::RaftNode, raft_addr : String) : Nil
+    node.start
+  rescue ex : Socket::BindError
+    STDERR.puts "Error: could not bind Raft address #{raft_addr}: #{ex.message}"
+    exit 1
+  end
+
+  def self.bind_client_server(addr : String) : TCPServer
+    parsed = split_host_port(addr)
+    unless parsed
+      STDERR.puts "Error: invalid client address #{addr}"
+      exit 1
+    end
+    host, port = parsed
+    TCPServer.new(host, port)
+  rescue ex : Socket::BindError
+    STDERR.puts "Error: could not bind client address #{addr}: #{ex.message}"
+    exit 1
   end
 
   def self.env_or(name : String, fallback : String) : String
@@ -808,94 +888,102 @@ module RaftNodeServer
       data_dir:    data_dir,
       joining:     joining
     )
-    begin
-      node.start
-    rescue ex : Socket::BindError
-      STDERR.puts "Error: could not bind Raft address #{raft_addr}: #{ex.message}"
-      STDERR.puts "Is another trashpandadb instance already running on this node?"
-      exit 1
-    end
+    start_node_or_exit(node, raft_addr)
 
     # Client API server
-    chost, cport = client_addr.split(":", 2)
-    client_server = begin
-      TCPServer.new(chost, cport.to_i)
-    rescue ex : Socket::BindError
-      STDERR.puts "Error: could not bind client address #{client_addr}: #{ex.message}"
-      STDERR.puts "Is another trashpandadb instance already running on this node?"
-      exit 1
-    end
+    client_server = bind_client_server(client_addr)
 
+    active_handlers = 0
+    handlers_mu = Mutex.new
     spawn do
+      begin
       loop do
-        sock = client_server.accept? || break
-        spawn handle_client(sock, node, db)
+        sock = client_server.accept?
+        unless sock
+          break if client_server.closed?
+          sleep 50.milliseconds
+          next
+        end
+        should_spawn = handlers_mu.synchronize do
+          if active_handlers < MAX_CLIENT_HANDLERS
+            active_handlers += 1
+            true
+          else
+            false
+          end
+        end
+        unless should_spawn
+          sock.close rescue nil
+          next
+        end
+        spawn do
+          handle_client(sock, node, db)
+        ensure
+          handlers_mu.synchronize { active_handlers -= 1 if active_handlers > 0 }
+        end
+      rescue ex
+        break if client_server.closed?
+        log_connection_error(client_server.local_address, "accept", ex)
+        sleep 50.milliseconds
+      end
       end
     end
 
     # If --join was given, send a join request to the existing cluster and wait
     # for it to be committed before enabling elections on this node.
     if addr = join_addr
-      # The cluster dials whatever we announce, so a wildcard --raft/--client
-      # bind address is replaced with the local address we reach --join on.
-      reachable_host   = source_host_towards(addr)
-      announced_raft   = announce_addr(raft_addr, reachable_host)
-      announced_client = announce_addr(client_addr, reachable_host)
-      if announced_raft != raft_addr || announced_client != client_addr
-        STDERR.puts "[#{node_id}] announcing raft=#{announced_raft} client=#{announced_client}"
-      end
-
-      # The source-host probe can come up empty (e.g. --join names the cluster
-      # by hostname). A wildcard announcement is then rejected leader-side, so
-      # refuse to enter the retry loop with one: there is nothing to retry.
-      begin
-        validate_join_params(node_id, announced_raft, announced_client)
-      rescue ex : ArgumentError
-        STDERR.puts "[#{node_id}] join failed: #{ex.message}; pass a routable " \
-                    "--raft/--client address when joining"
-        exit 1
-      end
-
       spawn do
-        join_payload = JSON.build do |j|
-          j.object do
-            j.field "action",      "join"
-            j.field "node_id",     node_id
-            j.field "raft_addr",   announced_raft
-            j.field "client_addr", announced_client
-            if tok = client_token
-              j.field "token", tok
+        loop do
+          reachable_host = source_host_towards(addr)
+          announced_raft = announce_addr(raft_addr, reachable_host)
+          announced_client = announce_addr(client_addr, reachable_host)
+          begin
+            validate_join_params(node_id, announced_raft, announced_client)
+          rescue ex : ArgumentError
+            STDERR.puts "[#{node_id}] join pending (#{ex.message}), retrying…"
+            sleep 2.seconds
+            next
+          end
+          payload = JSON.build do |j|
+            j.object do
+              j.field "action",      "join"
+              j.field "node_id",     node_id
+              j.field "raft_addr",   announced_raft
+              j.field "client_addr", announced_client
+              if tok = client_token
+                j.field "token", tok
+              end
             end
           end
-        end
-
-        loop do
-          reply_raw = forward_to(addr, join_payload)
-          reply     = JSON.parse(reply_raw)
-          case join_reply_action(reply, node_id, announced_raft, announced_client)
-          when :finish
-            STDERR.puts "[#{node_id}] joined cluster successfully"
-            node.finish_joining
-            break
-          when :retry
-            err = reply["error"]?.try(&.as_s) || "unknown error"
-            STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
-            sleep 1.second
-          else
-            # Permanent refusal (conflicting addresses for a taken node_id,
-            # wildcard announcement, ...): retrying can never succeed, and
-            # staying in joining mode suppresses elections forever. Stop the
-            # node instead of leaving it silently non-electing.
-            err = reply["error"]?.try(&.as_s) || "unknown error"
-            STDERR.puts "[#{node_id}] join failed permanently: #{err}; shutting down"
-            node.stop rescue nil
-            exit 1
-          end
+          begin
+            reply_raw = forward_to(addr, payload)
+            reply = JSON.parse(reply_raw)
+            case join_reply_action(reply, node_id, announced_raft, announced_client)
+            when :finish
+              STDERR.puts "[#{node_id}] joined cluster successfully"
+              node.finish_joining
+              break
+            when :retry
+              err = reply["error"]?.try(&.as_s) || "unknown error"
+              STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
+              sleep 1.second
+            else
+              err = reply["error"]?.try(&.as_s) || "unknown error"
+              if err.includes?("forward failed")
+                STDERR.puts "[#{node_id}] join pending (#{err}), retrying…"
+                sleep 2.seconds
+                next
+              end
+              STDERR.puts "[#{node_id}] join failed permanently: #{err}; shutting down"
+              node.stop rescue nil
+              exit 1
+            end
         rescue exception
           STDERR.puts "[#{node_id}] join error: #{exception.message}, retrying…"
           sleep 2.seconds
         end
       end
+    end
     end
 
     STDERR.puts "[#{node_id}] ready"

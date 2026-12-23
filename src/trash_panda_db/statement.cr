@@ -29,6 +29,7 @@ class TrashPandaDB::Statement < DB::Statement
   end
 
   protected def do_close
+    super
   end
 
   # Convert DB::Any arguments to SQL::Value, widening small int/float types.

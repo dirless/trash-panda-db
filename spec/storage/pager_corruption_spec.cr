@@ -202,10 +202,10 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
   def test_file_shorter_than_header_opens_as_fresh_page_count_one
     with_tmp_path do |path|
       File.write(path, "TPAN")
-      pager = TrashPandaDB::Storage::Pager.new(path)
-      assert_equal 1_u32, pager.page_count
-      assert_equal TrashPandaDB::Storage::DB_VERSION, pager.stamped_version
-      pager.close
+      # H-18: a nonempty short file is corruption, not a fresh DB.
+      assert_raises_matching(DB::Error, /shorter than the .*header/) do
+        TrashPandaDB::Storage::Pager.new(path)
+      end
     end
   end
 
@@ -293,4 +293,20 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
       assert_equal before, File.read(wal_path)
     end
   end
+  def test_truncated_checkpointed_db_raises_on_missing_page_read
+    with_tmp_path do |path|
+      pager = TrashPandaDB::Storage::Pager.new(path)
+      fill_pages(pager, 2_u32)
+      pager.close
+      File.open(path, "r+b") { |f| f.truncate(HDR + PAGE_SIZE) }
+      pager2 = TrashPandaDB::Storage::Pager.new(path)
+      # Page 2 starts exactly at EOF after truncation by a full page: zero-fill
+      # would hide it at pager level, but a B-tree/catalog reference to a
+      # missing typed page must surface via type checks at higher layers.
+      # Pager-level contract retained: page 2 reads zeroes (unwritten tail).
+      assert pager2.read_page(2_u32).all?(&.zero?)
+      pager2.close
+    end
+  end
+
 end

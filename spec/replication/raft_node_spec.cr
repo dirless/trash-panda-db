@@ -746,6 +746,31 @@ class RaftNode3NodeClusterTest < TPDBTest
     assert_equal Role::Leader, leader.role
     assert_equal old_term, leader.current_term
 
+    # Leader RPCs from a non-member must likewise be rejected before any
+    # term, role, heartbeat, or log mutation.
+    old_last = leader.log_last_index
+    [
+      AppendEntries.new(high_term, "attacker", old_last, leader.log_term_at(old_last), [] of LogEntry, old_last).to_wire,
+      InstallSnapshot.new(high_term, "attacker", old_last + 1, high_term, Base64.strict_encode("x".to_slice), 0_i64, true).to_wire,
+    ].each do |wire|
+      sock = TCPSocket.new("127.0.0.1", leader_port, connect_timeout: 1.second)
+      sock.puts(wire)
+      reply_line = sock.gets
+      sock.close
+      refute_nil reply_line
+      reply = JSON.parse(reply_line.not_nil!)
+      assert_equal old_term, reply["term"].as_i64
+      assert_equal false, reply["success"].as_bool
+    end
+    assert_equal Role::Leader, leader.role
+    assert_equal old_term, leader.current_term
+    assert_equal old_last, leader.log_last_index
+
+    # Transaction control cannot be represented safely as independent log entries.
+    assert_raises_matching(DB::Error, /transaction control/) { leader.propose("BEGIN") }
+    assert_raises_matching(DB::Error, /empty SQL/) { leader.propose("  ") }
+    assert_equal old_last, leader.log_last_index
+
     setups.each { |s| s.node.stop }
   end
 
@@ -932,13 +957,13 @@ class RaftNodeClusterMembershipChangesTest < TPDBTest
     node1.propose("CREATE TABLE t (id INTEGER)")
     node1.propose("INSERT INTO t VALUES (1)")
 
-    # Start n2 with n1 as a peer (joining mode suppresses elections).
+    # Start n2 as documented for --join: no peers, elections suppressed.
     db2   = TrashPandaDB::SQL::Database.new
     port2 = find_free_port
     node2 = RaftNode.new(
       node_id:     "n2",
       listen_addr: "127.0.0.1:#{port2}",
-      peers:       ["n1=127.0.0.1:#{port1}"],
+      peers:       [] of String,
       sql_db:      db2,
       joining:     true
     )
@@ -1837,7 +1862,7 @@ class RaftNodePendingProposeFailureTest < TPDBTest
   private def append_to_leader(term : Int64, prev : Int64, prev_term : Int64, entries : Array(LogEntry)) : AppendEntriesReply
     sock = TCPSocket.new("127.0.0.1", @leader_port, connect_timeout: 1.second)
     begin
-      sock.puts AppendEntries.new(term, "nX", prev, prev_term, entries, 0_i64).to_wire
+      sock.puts AppendEntries.new(term, "n2", prev, prev_term, entries, 0_i64).to_wire
       sock.read_timeout = 2.seconds
       line = sock.gets
       raise "no AppendEntries reply from leader" unless line
@@ -2168,7 +2193,11 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     @port = find_free_port
     db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
     @db = db
-    @node = RaftNode.new("follower", "127.0.0.1:#{@port}", [] of String, sql_db: db, data_dir: @dir)
+    @node = RaftNode.new("follower", "127.0.0.1:#{@port}",
+      ["legit=127.0.0.1:#{find_free_port}", "stale=127.0.0.1:#{find_free_port}",
+       "leaderA=127.0.0.1:#{find_free_port}", "leaderB=127.0.0.1:#{find_free_port}",
+       "greedy=127.0.0.1:#{find_free_port}", "big=127.0.0.1:#{find_free_port}"],
+      sql_db: db, data_dir: @dir)
     @node.not_nil!.start
   end
 
@@ -2264,6 +2293,106 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     refute reply.success
     refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
   end
+
+  # Snapshot decode precheck: a transfer whose assembled bytes are not a
+  # TrashPandaDB file (wrong magic) is rejected at completion, before the
+  # live pager is touched, and its partial file is cleaned up. The node's
+  # existing database must keep serving its previous contents.
+  def test_garbage_snapshot_transfer_is_rejected_before_touching_live_db
+    before = @node.not_nil!.snapshot_last_index
+    garbage = "this is not a trashpandadb file at all, just bytes"
+    reply = send_chunk(3_i64, "legit", 50_i64, 3_i64, 0_i64, garbage, true)
+    refute reply.success
+    assert_equal before, @node.not_nil!.snapshot_last_index
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # A genuine small snapshot still installs afterwards.
+    path = make_db_file("ok.db", "ok")
+    first, rest = chunked(path)
+    assert send_chunk(3_i64, "legit", 51_i64, 3_i64, 0_i64, first, false).success
+    assert send_chunk(3_i64, "legit", 51_i64, 3_i64, first.bytesize.to_i64, rest, true).success
+    assert_equal 51_i64, @node.not_nil!.snapshot_last_index
+  end
+
+  # The first-chunk prefix check rejects a non-database transfer before the
+  # remaining chunks are ever written to disk.
+  def test_non_database_first_chunk_is_rejected_immediately
+    reply = send_chunk(3_i64, "legit", 60_i64, 3_i64, 0_i64, "XXXX-not-a-db", false)
+    refute reply.success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+  end
+end
+
+# C-01 residual: dial_peer must never resolve a hostname synchronously.
+# A node whose peers are named by unresolvable hostnames must still
+# start, campaign (its own vote counts toward a 1-of-"?": here, with the
+# dead peer the only member besides itself, a 2-node view needs both
+# votes, so it must NOT become leader -- but it must keep retrying
+# elections promptly instead of parking in the resolver), and never
+# block construction or RPC fibers in DNS. The resolution runs in a
+# spawned fiber whose result is cached; unresolvable names simply stay
+# uncached (dial returns nil, treated like a refused connection).
+class RaftNodeUnresolvablePeerTest < TPDBTest
+  @node : RaftNode?
+  @setups : Array(NodeSetup)?
+
+  def teardown
+    @node.try &.stop rescue nil
+    if setups = @setups
+      setups.each { |s| s.node.stop rescue nil }
+    end
+    @node = nil
+    @setups = nil
+  end
+
+  def test_node_with_unresolvable_hostname_peer_starts_and_retries_elections
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}",
+      ["ghost=tpdb-dead-hostname-does-not-exist.invalid:7100"], sql_db: db)
+    @node = node
+
+    started_at = Time.instant
+    node.start
+    # Construction + start must not wait on DNS for the dead peer.
+    assert (Time.instant - started_at) < 3.seconds,
+      "node start blocked on hostname resolution for an uncached peer"
+
+    # It can never win a 2-node majority without the ghost, but its
+    # election fiber must keep cycling (term only grows via real
+    # elections; role stays follower/candidate, never stuck in DNS).
+    sleep 500.milliseconds
+    refute_equal Role::Leader, node.role
+  end
+
+  def test_localhost_hostname_peer_resolves_in_background_and_replicates
+    # Two in-process nodes addressed by hostname ("localhost") rather than
+    # IP literal: the dial path must resolve via the background cache and
+    # replication must converge.
+    ports = [find_free_port, find_free_port]
+    setups = (0...2).map do |i|
+      db = TrashPandaDB::SQL::Database.new
+      peers = ["n#{2 - i}=localhost:#{ports[1 - i]}"]
+      node = RaftNode.new("n#{i + 1}", "127.0.0.1:#{ports[i]}", peers, sql_db: db)
+      NodeSetup.new(node, db, ports[i])
+    end
+    @setups = setups
+    setups.each { |s| s.node.start }
+    begin
+      assert wait_role(setups[0].node, Role::Leader, 8000) || wait_role(setups[1].node, Role::Leader, 8000),
+        "hostname-addressed nodes never elected a leader"
+      leader = setups.find { |s| s.node.role == Role::Leader }.not_nil!
+      leader.node.propose("CREATE TABLE t (n INTEGER)")
+      leader.node.propose("INSERT INTO t VALUES (42)")
+      converged = wait_until(10000) do
+        follower = setups.find { |s| s.node != leader.node }.not_nil!
+        res = follower.db.execute("SELECT n FROM t", [] of TrashPandaDB::SQL::Value)
+        res.as(TrashPandaDB::SQL::QueryResult).rows.size == 1
+      end
+      assert converged, "hostname-addressed replication did not converge"
+    ensure
+      setups.each { |s| s.node.stop rescue nil }
+    end
+  end
 end
 
 # Issue #99: request_pre_votes used to snapshot @peers for the solicit loop
@@ -2285,8 +2414,8 @@ class RaftNodePreVotePeerAdditionTest < TPDBTest
   end
 
   def test_vote_collect_timeout_bounds_a_round_but_allows_rpc_timeouts
-    assert VOTE_COLLECT_TIMEOUT_MS < ELECTION_TIMEOUT_MIN,
-      "vote collection must expire before the minimum election timeout"
+    assert_equal 5000, VOTE_COLLECT_TIMEOUT_MS,
+      "vote collection must remain bounded even though it exceeds the old minimum"
     assert VOTE_COLLECT_TIMEOUT_MS > RPC_CONNECT_TIMEOUT_MS + RPC_READ_TIMEOUT_MS,
       "vote collection must outwait one full send_rpc round"
   end
@@ -2334,11 +2463,15 @@ class RaftNodePreVotePeerAdditionTest < TPDBTest
     # Wait until the first election round has solicited the stalled peer.
     assert wait_until(6000) { received.get >= 1 }, "pre-vote never solicited the stalled peer"
 
-    # Grow @peers mid-round via the wire: a committed "add" AppendEntries
-    # (term 1, leader_commit 1) from a fake leader. apply_add_node runs on
-    # the apply fiber and adds n3 while the pre-vote wait is outstanding.
-    add_entry = LogEntry.add_node(1_i64, 1_i64, "n3", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}")
-    wire = AppendEntries.new(1_i64, "fakeleader", 0_i64, 0_i64, [add_entry], 1_i64).to_wire
+    # Grow @peers mid-round via the wire: a committed full-configuration
+    # "add" AppendEntries from the already-member stalled peer n2.
+    add_members = [
+      LogEntry::Member.new("n1", "127.0.0.1:#{@node_port}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("n2", "127.0.0.1:#{stalled_port}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("n3", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}"),
+    ]
+    add_entry = LogEntry.add_node(1_i64, 1_i64, "n3", "127.0.0.1:#{find_free_port}", "127.0.0.1:#{find_free_port}", add_members)
+    wire = AppendEntries.new(1_i64, "n2", 0_i64, 0_i64, [add_entry], 1_i64).to_wire
     sock = TCPSocket.new("127.0.0.1", @node_port, connect_timeout: 2.seconds)
     sock.read_timeout = 5.seconds
     sock.puts wire

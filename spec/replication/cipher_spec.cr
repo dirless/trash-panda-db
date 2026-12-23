@@ -79,18 +79,74 @@ class CipherTest < TPDBTest
 
   def test_wire_format_is_version_salt_seq_ciphertext_tag
     key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
-    salt = Bytes[0xde, 0xad, 0xbe, 0xef]
+    # Version-3 salt is 64 bits (C-05 residual: the v2 32-bit salt had only
+    # a 2^-32 restart-collision space).
+    salt = Bytes[0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe]
     sender = Cipher.new(key, salt)
     plain = "wire".to_slice
     enc = sender.encrypt(plain)
-    assert_equal Cipher::VERSION_V2, enc[0]
+    assert_equal Cipher::VERSION_V3, enc[0]
     assert_equal salt, enc[1, Cipher::SALT_SIZE]
-    seq = enc[5, 8]
-    assert_equal Bytes[0, 0, 0, 0, 0, 0, 0, 1], seq
+    seq = enc[9, 4] # 1 (version) + 8 (salt): 32-bit big-endian sequence
+    assert_equal Bytes[0, 0, 0, 1], seq
     assert_equal Cipher::HEADER_SIZE + plain.size + Cipher::TAG_SIZE, enc.size
     # Second message in the same direction advances the counter.
     enc2 = sender.encrypt(plain)
-    assert_equal Bytes[0, 0, 0, 0, 0, 0, 0, 2], enc2[5, 8]
+    assert_equal Bytes[0, 0, 0, 2], enc2[9, 4]
+  end
+
+  def test_request_and_reply_sequences_share_one_nonce_namespace
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    salt = Bytes[0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8]
+    sender = Cipher.new(key, salt)
+    req = sender.encrypt("req".to_slice, Cipher::DIRECTION_REQUEST)
+    rep = sender.encrypt("rep".to_slice, Cipher::DIRECTION_REPLY)
+    assert_equal Bytes[0, 0, 0, 1], req[9, 4]
+    assert_equal Bytes[0, 0, 0, 2], rep[9, 4]
+  end
+
+  def test_default_salt_is_64_bit
+    c = Cipher.new(Random::Secure.random_bytes(Cipher::KEY_SIZE))
+    assert_equal 8, Cipher::SALT_SIZE
+    assert_equal Cipher::SALT_SIZE, c.salt.size
+  end
+
+  # A version-2 frame (32-bit salt, 64-bit seq, nonce = SALT||SEQ, AAD with
+  # version 2) from a not-yet-upgraded peer still decrypts and is replay-
+  # protected, keyed by its 4-byte salt.
+  def test_decrypts_a_version2_frame_for_rolling_upgrade
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    salt = Bytes[0x0a_u8, 0x0b_u8, 0x0c_u8, 0x0d_u8]
+    frame = v2_encrypt(key, salt, 7_u64, "v2-hello".to_slice, Cipher::DIRECTION_REQUEST)
+    receiver = Cipher.new(key)
+    assert_equal "v2-hello", String.new(receiver.decrypt(frame).not_nil!)
+    assert_nil receiver.decrypt(frame.dup) # replay-protected like v3
+    assert_nil receiver.decrypt(v2_encrypt(key, salt, 9_u64, "x".to_slice, Cipher::DIRECTION_REPLY))
+  end
+
+  def test_tampered_version3_salt_header_fails
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    sender = Cipher.new(key)
+    receiver = Cipher.new(key)
+    enc = sender.encrypt("secret".to_slice)
+    enc[3] ^= 0x01 # inside the 8-byte salt: breaks nonce and AAD
+    assert_nil receiver.decrypt(enc)
+  end
+
+  # The replay-window table is bounded: a flood of distinct valid salts
+  # evicts the least-recently-active windows instead of growing without
+  # limit, while the most recent sender stays replay-protected.
+  def test_replay_windows_are_bounded_and_evict_oldest
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    receiver = Cipher.new(key)
+    frames = [] of Bytes
+    (Cipher::MAX_WINDOWS + 50).times do
+      frames << Cipher.new(key).encrypt("flood".to_slice)
+    end
+    frames.each { |f| assert receiver.decrypt(f) }
+    assert_equal Cipher::MAX_WINDOWS, receiver.window_count
+    # The newest sender's window survived eviction: its replay is rejected.
+    assert_nil receiver.decrypt(frames.last.dup)
   end
 
   def test_rejects_an_exact_replay
@@ -163,16 +219,7 @@ class CipherTest < TPDBTest
     sender = Cipher.new(key)
     receiver = Cipher.new(key)
     enc = sender.encrypt("secret".to_slice)
-    enc[12] ^= 0x01 # last seq byte: breaks both nonce and AAD
-    assert_nil receiver.decrypt(enc)
-  end
-
-  def test_tampered_salt_header_fails
-    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
-    sender = Cipher.new(key)
-    receiver = Cipher.new(key)
-    enc = sender.encrypt("secret".to_slice)
-    enc[2] ^= 0x01
+    enc[12] ^= 0x01 # last seq byte (header is 13 bytes in v3): breaks nonce and AAD
     assert_nil receiver.decrypt(enc)
   end
 
@@ -189,7 +236,7 @@ class CipherTest < TPDBTest
     receiver = Cipher.new(key)
     enc = sender.encrypt("secret".to_slice)
     zeroed = enc.dup
-    (1 + Cipher::SALT_SIZE).upto(1 + Cipher::SALT_SIZE + 7) { |i| zeroed[i] = 0 }
+    (1 + Cipher::SALT_SIZE).upto(1 + Cipher::SALT_SIZE + Cipher::SEQ_SIZE - 1) { |i| zeroed[i] = 0 }
     assert_nil receiver.decrypt(zeroed)
     assert_nil receiver.decrypt(Bytes[0x7f] + enc[1..])
   end
@@ -199,6 +246,54 @@ class CipherTest < TPDBTest
     c = Cipher.new(key)
     assert_raises(ArgumentError) { c.encrypt("x".to_slice, 0x09_u8) }
     assert_raises(ArgumentError) { c.decrypt(Bytes.new(40), 0x09_u8) }
+  end
+
+  # Version-2 frame construction (32-bit salt, 64-bit seq), to pin the
+  # rolling-upgrade tolerance in Cipher#decrypt.
+  private def v2_encrypt(key : Bytes, salt : Bytes, seq : UInt64, plaintext : Bytes, direction : UInt8) : Bytes
+    nonce = Bytes.new(Cipher::NONCE_SIZE)
+    salt.copy_to(nonce[0, Cipher::SALT_SIZE_V2])
+    Cipher::SEQ_SIZE_V2.times do |i|
+      nonce[Cipher::SALT_SIZE_V2 + i] = ((seq >> ((Cipher::SEQ_SIZE_V2 - 1 - i) * 8)) & 0xff).to_u8
+    end
+    aad = Bytes.new(1 + 1 + Cipher::SALT_SIZE_V2 + Cipher::SEQ_SIZE_V2)
+    aad[0] = Cipher::VERSION_V2
+    aad[1] = direction
+    salt.copy_to(aad[2, Cipher::SALT_SIZE_V2])
+    Cipher::SEQ_SIZE_V2.times do |i|
+      aad[2 + Cipher::SALT_SIZE_V2 + i] = ((seq >> ((Cipher::SEQ_SIZE_V2 - 1 - i) * 8)) & 0xff).to_u8
+    end
+    ctx = LibCrypto.evp_cipher_ctx_new
+    begin
+      ct = LibCrypto.evp_get_cipherbyname("chacha20-poly1305")
+      LibCrypto.evp_cipherinit_ex(ctx, ct, nil, nil, nil, 1)
+      LibCrypto.evp_cipher_ctx_ctrl(ctx, LibCrypto::EVP_CTRL_AEAD_SET_IVLEN, Cipher::NONCE_SIZE, nil)
+      LibCrypto.evp_cipherinit_ex(ctx, nil, nil, key.to_unsafe, nonce.to_unsafe, 1)
+      LibCrypto.evp_cipher_ctx_set_padding(ctx, 0)
+      out_len = 0
+      LibCrypto.evp_cipherupdate(ctx, nil, pointerof(out_len), aad.to_unsafe, aad.size)
+      outbuf = Bytes.new(plaintext.size)
+      outlen = 0
+      if plaintext.size > 0
+        LibCrypto.evp_cipherupdate(ctx, outbuf.to_unsafe, pointerof(outlen), plaintext.to_unsafe, plaintext.size)
+      end
+      scratch = Bytes.new(1)
+      scratch_len = 0
+      LibCrypto.evp_cipherfinal_ex(ctx, scratch.to_unsafe, pointerof(scratch_len))
+      tag = Bytes.new(Cipher::TAG_SIZE)
+      LibCrypto.evp_cipher_ctx_ctrl(ctx, LibCrypto::EVP_CTRL_AEAD_GET_TAG, Cipher::TAG_SIZE, tag.to_unsafe.as(Void*))
+      result = Bytes.new(Cipher::HEADER_SIZE_V2 + outlen + Cipher::TAG_SIZE)
+      result[0] = Cipher::VERSION_V2
+      salt.copy_to(result[1, Cipher::SALT_SIZE_V2])
+      Cipher::SEQ_SIZE_V2.times do |i|
+        result[1 + Cipher::SALT_SIZE_V2 + i] = ((seq >> ((Cipher::SEQ_SIZE_V2 - 1 - i) * 8)) & 0xff).to_u8
+      end
+      outbuf[0, outlen].copy_to(result[Cipher::HEADER_SIZE_V2, outlen]) if outlen > 0
+      tag.copy_to(result[Cipher::HEADER_SIZE_V2 + outlen, Cipher::TAG_SIZE])
+      result
+    ensure
+      LibCrypto.evp_cipher_ctx_free(ctx)
+    end
   end
 
   # Pre-#97 frame construction (random nonce prefix, no AAD), to pin the

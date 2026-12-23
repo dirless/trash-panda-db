@@ -166,6 +166,8 @@ module TrashPandaDB::SQL
     getter name : String
     getter cols : Array(ColSchema)
     getter pk_idx : Int32?
+    getter pk_col_names : Array(String)
+    getter pk_idxs : Array(Int32)
     getter auto_pk : Bool
     # True only when the pk column was declared AUTOINCREMENT: ids come from
     # the monotonic next_rowid counter and are never reused (SQLite semantics).
@@ -173,9 +175,11 @@ module TrashPandaDB::SQL
     # happen through auto-assignment; the flag is kept explicit for schema fidelity.
     getter autoincrement : Bool
     def initialize(@name : String, @cols : Array(ColSchema), pk_col_names : Array(String))
+      @pk_col_names = pk_col_names.dup
+      @pk_idxs = pk_col_names.map { |pn| found = @cols.index { |c| c.name == pn }; found.nil? ? -1 : found.not_nil! }.reject { |i| i < 0 }
       pk_name = pk_col_names.first?
       @pk_idx = @cols.index { |c| c.name == pk_name } if pk_name
-      @auto_pk = if i = @pk_idx
+      @auto_pk = if pk_col_names.size == 1 && (i = @pk_idx)
         @cols[i].type_str.includes?("INT")
       else
         false
@@ -232,8 +236,13 @@ module TrashPandaDB::SQL
     getter user_version : Int64
     getter application_id : Int32
     getter schema_version : Int32
+    getter foreign_keys : Bool
+    getter journal_mode : String
+    getter synchronous : String
+    getter busy_timeout : Int64
     def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil,
-                   @user_version : Int64 = 0_i64, @application_id : Int32 = 0_i32, @schema_version : Int32 = 0_i32); end
+                   @user_version : Int64 = 0_i64, @application_id : Int32 = 0_i32, @schema_version : Int32 = 0_i32,
+                   @foreign_keys : Bool = false, @journal_mode : String = "delete", @synchronous : String = "full", @busy_timeout : Int64 = 0_i64); end
   end
 
   class ParamBinder
@@ -263,6 +272,7 @@ module TrashPandaDB::SQL
     @mutex : Mutex
     @pager : Storage::Pager
     @raw_tx_fiber : Fiber?
+    @tx_owner_fiber : Fiber?
     @user_version : Int64
     @application_id : Int32
     @schema_version : Int32
@@ -302,6 +312,7 @@ module TrashPandaDB::SQL
       @last_insert_rowid = 0_i64
       @tx_stack = Array(Snapshot).new
       @raw_tx_fiber = nil
+      @tx_owner_fiber = nil
       @user_version = 0_i64 # replaced from pager after load_catalog below
       @application_id = 0_i32
       @schema_version = 0_i32
@@ -316,7 +327,7 @@ module TrashPandaDB::SQL
       @cte_bindings = Hash(String, Tuple(TableSchema, Array(Row))).new
       @mutex = Mutex.new(:reentrant)
       load_catalog
-      rebuild_legacy_indexes if @pager.stamped_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
+      rebuild_legacy_indexes if @pager.effective_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
     end
 
     # Pre-v6 files hold untagged index keys (raw big-endian Int64, raw text);
@@ -349,10 +360,8 @@ module TrashPandaDB::SQL
         meta.root_page = new_root
       end
       save_catalog(count_schema_change: false)
+      @pager.advance_effective_version!(Storage::DB_VERSION)
       @pager.commit
-      # Checkpoint so the header restamps DB_VERSION now, not only at the
-      # next unrelated checkpoint; otherwise a reopen would rebuild again
-      # (idempotent but wasteful) and stamped_version would stay legacy.
       @pager.checkpoint
     end
 
@@ -381,7 +390,7 @@ module TrashPandaDB::SQL
       @user_version = @pager.user_version
       @application_id = @pager.application_id
       @schema_version = @pager.schema_version.zero? && !@tables.empty? ? @tables.size.to_i32 : @pager.schema_version
-      migrate_legacy_keys if @pager.stamped_version < Storage::DB_VERSION_KEY_ORDER && @pager.path
+      migrate_legacy_keys if @pager.effective_version < Storage::DB_VERSION_KEY_ORDER && @pager.path
     end
 
     # Pre-v5 files store raw two's-complement keys (negatives sort last).
@@ -422,6 +431,7 @@ module TrashPandaDB::SQL
         @index_btrees[idx_name] = bt_new
       end
       save_catalog(count_schema_change: false)
+      @pager.advance_effective_version!(Storage::DB_VERSION_KEY_ORDER)
       @pager.commit
       # Checkpoint restamps the header to DB_VERSION.  When this build also
       # owes a tagged-index-key rebuild (stamped < INDEXKEY), defer the
@@ -430,7 +440,7 @@ module TrashPandaDB::SQL
       # this commit are replayable, and @stamped_version still records the
       # pre-migration stamp, so a crash before the v6 rebuild simply
       # re-runs both migrations on the next open.
-      @pager.checkpoint if @pager.stamped_version >= Storage::DB_VERSION_INDEXKEY
+      @pager.checkpoint if @pager.effective_version >= Storage::DB_VERSION_INDEXKEY
     end
 
 
@@ -512,6 +522,19 @@ module TrashPandaDB::SQL
         @subquery_cache.clear
         stmt = Parser.new(Lexer.new(sql).tokenize).parse
         binder = ParamBinder.new(args)
+        # C-06 interim ownership: a different fiber may not write, BEGIN,
+        # COMMIT or ROLLBACK while a transaction owned by another fiber is
+        # active. Reads fall through to the committed-only snapshot below.
+        unless @tx_stack.empty?
+          owner_f = @tx_owner_fiber || @raw_tx_fiber
+          if owner_f && Fiber.current != owner_f
+            if stmt.is_a?(AST::Begin) || stmt.is_a?(AST::Commit) || stmt.is_a?(AST::Rollback) ||
+               stmt.is_a?(AST::Savepoint) || stmt.is_a?(AST::ReleaseSavepoint) || stmt.is_a?(AST::RollbackTo) ||
+               is_write_stmt?(stmt)
+              raise DB::Error.new("cannot execute statement - transaction owned by another connection")
+            end
+          end
+        end
         # committed_only: true only for concurrent readers while a transaction is
         # active. The transaction owner is identified either by crystal-db's managed
         # tx flag (in_txn) or by being the same fiber that issued a raw SQL BEGIN.
@@ -573,6 +596,9 @@ module TrashPandaDB::SQL
                 @journal_mode = sp[6]
                 @synchronous = sp[7]
                 @busy_timeout = sp[8]
+                @pager.user_version = @user_version
+                @pager.application_id = @application_id
+                @pager.schema_version = @schema_version
                 if @tx_stack.empty?
                   load_catalog
                 else
@@ -591,9 +617,15 @@ module TrashPandaDB::SQL
         # Track raw SQL transaction ownership by fiber (managed txns use perform_begin_transaction).
         case stmt
         when AST::Begin
-          @raw_tx_fiber = Fiber.current if @tx_stack.size == 1
+          if @tx_stack.size == 1
+            @raw_tx_fiber = Fiber.current
+            @tx_owner_fiber = Fiber.current
+          end
         when AST::Commit, AST::Rollback
-          @raw_tx_fiber = nil if @tx_stack.empty?
+          if @tx_stack.empty?
+            @raw_tx_fiber = nil
+            @tx_owner_fiber = nil
+          end
         when AST::Insert, AST::Update, AST::Delete,
              AST::CreateTable, AST::DropTable, AST::AlterTable,
              AST::CreateIndex, AST::DropIndex
@@ -609,31 +641,91 @@ module TrashPandaDB::SQL
       exec_out
     end
 
+    private def make_snapshot(savepoint_name : String? = nil) : Snapshot
+      Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup,
+                   @col_indexes.transform_values(&.dup), savepoint_name,
+                   @user_version, @application_id, @schema_version,
+                   @foreign_keys, @journal_mode, @synchronous, @busy_timeout)
+    end
+
+    private def restore_snapshot_pragmas(snap : Snapshot) : Nil
+      @user_version = snap.user_version
+      @application_id = snap.application_id
+      @schema_version = snap.schema_version
+      @foreign_keys = snap.foreign_keys
+      @journal_mode = snap.journal_mode
+      @synchronous = snap.synchronous
+      @busy_timeout = snap.busy_timeout
+      @pager.user_version = @user_version
+      @pager.application_id = @application_id
+      @pager.schema_version = @schema_version
+    end
+
+    # C-06 interim: only the fiber that began the active transaction (or a
+    # raw BEGIN owner) may write / COMMIT / ROLLBACK it. Reads from other
+    # fibers are allowed (committed_only snapshot). Managed pool txns go
+    # through begin_transaction which records the owner fiber; raw SQL
+    # BEGIN records @raw_tx_fiber in execute().
+    private def check_tx_owner!(allow_write : Bool = true) : Nil
+      return if @tx_stack.empty?
+      owner = @tx_owner_fiber || @raw_tx_fiber
+      return if owner.nil?
+      return if Fiber.current == owner
+      if allow_write
+        raise DB::Error.new("cannot execute write statement - transaction owned by another connection")
+      end
+    end
+
+    private def is_write_stmt?(stmt : AST::Stmt) : Bool
+      case stmt
+      when AST::Insert, AST::Update, AST::Delete, AST::CreateTable, AST::DropTable,
+           AST::AlterTable, AST::CreateIndex, AST::DropIndex, AST::Vacuum
+        true
+      when AST::With
+        is_write_stmt?(stmt.stmt)
+      else
+        false
+      end
+    end
+
     protected def set_table(name : String, table : Table) : Nil
       @mutex.synchronize { @tables[name] = table }
     end
 
     def begin_transaction : Nil
       @mutex.synchronize do
-        @committed_tables = deep_copy_tables if @tx_stack.empty?
-        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), nil, @user_version, @application_id, @schema_version)
+        if @tx_stack.empty?
+          @committed_tables = deep_copy_tables
+          @tx_owner_fiber = Fiber.current
+        elsif @tx_owner_fiber && Fiber.current != @tx_owner_fiber
+          raise DB::Error.new("cannot begin transaction - transaction owned by another connection")
+        end
+        @tx_stack << make_snapshot
       end
     end
 
     def commit_transaction : Nil
       @mutex.synchronize do
         raise DB::Error.new("cannot commit - no transaction is active") if @tx_stack.empty?
+        check_tx_owner!
         @tx_stack.clear
         @committed_tables = nil
         @raw_tx_fiber = nil
+        @tx_owner_fiber = nil
+        @pager.user_version = @user_version
+        @pager.application_id = @application_id
+        @pager.schema_version = @schema_version
         save_catalog(count_schema_change: false)
-        @pager.commit unless in_transaction?
+        begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
       end
     end
 
     # Flush dirty pager pages to disk (WAL). Safe to call outside transactions.
     def commit_pager : Nil
       @mutex.synchronize do
+        @pager.user_version = @user_version
+        @pager.application_id = @application_id
+        @pager.schema_version = @schema_version
         @pager.commit
       end
     end
@@ -642,6 +734,9 @@ module TrashPandaDB::SQL
     # After this the main DB file is self-contained for snapshotting.
     def flush_and_checkpoint : Nil
       @mutex.synchronize do
+        @pager.user_version = @user_version
+        @pager.application_id = @application_id
+        @pager.schema_version = @schema_version
         @pager.commit
         @pager.checkpoint
       end
@@ -692,27 +787,35 @@ module TrashPandaDB::SQL
     def rollback_transaction : Nil
       @mutex.synchronize do
         raise DB::Error.new("cannot rollback - no transaction is active") if @tx_stack.empty?
+        check_tx_owner!
         if snap = @tx_stack.first?
           @tables = snap.tables
           @last_insert_rowid = snap.last_insert_rowid
           @indexes = snap.indexes
           @col_indexes = snap.col_indexes
-          @user_version = snap.user_version
-          @application_id = snap.application_id
-          @schema_version = snap.schema_version
+          restore_snapshot_pragmas(snap)
         end
         @tx_stack.clear
         @committed_tables = nil
         @raw_tx_fiber = nil
+        @tx_owner_fiber = nil
+        keep_uv, keep_aid, keep_sv = @user_version, @application_id, @schema_version
         @pager.rollback
         load_catalog
+        @user_version = keep_uv
+        @application_id = keep_aid
+        @schema_version = keep_sv.zero? && !@tables.empty? && keep_sv == @pager.schema_version ? @schema_version : keep_sv
+        @pager.user_version = @user_version
+        @pager.application_id = @application_id
+        @pager.schema_version = @schema_version
       end
     end
 
     def create_savepoint(name : String) : Nil
       @mutex.synchronize do
+        check_tx_owner! unless @tx_stack.empty?
         @committed_tables = deep_copy_tables if @tx_stack.empty?
-        @tx_stack << Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup, @col_indexes.transform_values(&.dup), name, @user_version, @application_id, @schema_version)
+        @tx_stack << make_snapshot(name)
         @pager.push_savepoint(name)
       end
     end
@@ -725,6 +828,7 @@ module TrashPandaDB::SQL
         if @tx_stack.empty?
           @committed_tables = nil
           @raw_tx_fiber = nil
+          @tx_owner_fiber = nil
         end
         @pager.release_savepoint(name)
       end
@@ -740,54 +844,225 @@ module TrashPandaDB::SQL
         @last_insert_rowid = snap.last_insert_rowid
         @indexes = snap.indexes.dup
         @col_indexes = snap.col_indexes.transform_values(&.dup)
+        restore_snapshot_pragmas(snap)
+        @pager.pop_savepoint(name)
+        @pager.user_version = snap.user_version
+        @pager.application_id = snap.application_id
+        @pager.schema_version = snap.schema_version
+        load_catalog if tx_depth == 0
         @user_version = snap.user_version
         @application_id = snap.application_id
-        @schema_version = snap.schema_version
-        @pager.pop_savepoint(name)
-        load_catalog if tx_depth == 0
+        @pager.user_version = snap.user_version
+        @pager.application_id = snap.application_id
+        @pager.schema_version = snap.schema_version
       end
     end
 
-    private def exec_with_ctes(ctes : Array(AST::CteDef), recursive : Bool, binder : ParamBinder, committed_only : Bool = false, & : -> ExecuteResult) : ExecuteResult
+    # M-27 helpers. `ctest_materialization_cap` returns LIMIT+OFFSET only
+    # for a plain prefix scan of the CTE: bare SELECT/compound-SELECT of
+    # (optionally aliased) CTE rows in yield order, with a literal or
+    # parameterized limit and no DISTINCT/GROUP BY/HAVING/aggregate/window.
+    # Anything that could reorder, drop or synthesize rows gets no cap and
+    # keeps the full recursive materialization (and its 10000 cap error).
+    private def cte_materialization_cap(name : String, stmt : AST::Stmt, binder : ParamBinder, defined : Set(String)) : Int64?
+      cte_stmt_cap(name, stmt, binder, defined)
+    end
+
+    private def cte_stmt_cap(name : String, stmt : AST::Stmt, binder : ParamBinder, defined : Set(String)) : Int64?
+      case stmt
+      when AST::Select
+        return nil if stmt.distinct || stmt.group_by.present? || stmt.having_expr
+        return nil if stmt.order_by.present? || stmt.joins.present? || stmt.from_subquery
+        return nil if stmt.from_tbl != name
+        return nil if stmt.sel_cols.any? { |sc| contains_window?(sc.expr) || contains_aggregate?(sc.expr) || expr_has_subquery?(sc.expr) }
+        return nil if (w = stmt.where_expr) && expr_has_subquery?(w)
+        # A WHERE that rejects early rows would need rows past the cap to
+        # fill LIMIT+OFFSET outputs, so only an absent WHERE is a pure
+        # prefix.  (Scalar projection is unchanged either way.)
+        return nil if stmt.where_expr
+        unless stmt.limit_expr
+          return nil
+        end
+        lim_off_cap(stmt.limit_expr, stmt.offset_expr, binder)
+      when AST::CompoundSelect
+        return nil if stmt.order_by.present?
+        return nil unless stmt.op.union_all?
+        outer = lim_off_cap(stmt.limit_expr, stmt.offset_expr, binder)
+        return nil if outer.nil?
+        # Each arm must be a plain scan of this CTE (no own LIMIT needed:
+        # prefix of the concatenation is covered by bounding each arm to
+        # the outer cap).
+        return outer if cte_plain_scan?(name, stmt.left, defined) && cte_plain_scan?(name, stmt.right, defined)
+        nil
+      else
+        nil
+      end
+    end
+
+    private def cte_plain_scan?(name : String, stmt : AST::SelectStmt, defined : Set(String)) : Bool
+      case stmt
+      when AST::Select
+        !stmt.distinct && stmt.group_by.empty? && !stmt.having_expr && stmt.order_by.empty? &&
+          stmt.joins.empty? && stmt.from_subquery.nil? && stmt.from_tbl == name && stmt.where_expr.nil? &&
+          stmt.sel_cols.none? { |sc| contains_window?(sc.expr) || contains_aggregate?(sc.expr) || expr_has_subquery?(sc.expr) }
+      when AST::CompoundSelect
+        stmt.op.union_all? && stmt.order_by.empty? && stmt.limit_expr.nil? &&
+          cte_plain_scan?(name, stmt.left, defined) && cte_plain_scan?(name, stmt.right, defined)
+      when AST::WithSelect
+        stmt.ctes.all? { |c| !c.name.downcase.in?(defined.map(&.downcase)) } &&
+          cte_plain_scan?(name, stmt.stmt, defined)
+      else
+        false
+      end
+    end
+
+    private def lim_off_cap(limit_e : AST::Expr?, offset_e : AST::Expr?, binder : ParamBinder) : Int64?
+      lim = limit_e ? limit_value(eval_expr(limit_e, [] of Value, nil, binder)) : Int64::MAX
+      return nil if lim < 0
+      off = offset_e ? limit_value(eval_expr(offset_e, [] of Value, nil, binder)) : 0_i64
+      off = 0_i64 if off < 0
+      return nil if lim >= Int64::MAX - off
+      lim + off
+    end
+
+    private def expr_has_subquery?(expr : AST::Expr) : Bool
+      case expr
+      when AST::Subquery then true
+      when AST::InExpr then !expr.subquery.nil? || expr_has_subquery?(expr.expr) || expr.values.any? { |v| expr_has_subquery?(v) }
+      when AST::FnCall then expr.args.any? { |a| expr_has_subquery?(a) }
+      when AST::BinOp then expr_has_subquery?(expr.left) || expr_has_subquery?(expr.right)
+      when AST::BitNot then expr_has_subquery?(expr.expr)
+      when AST::UnaryNot then expr_has_subquery?(expr.expr)
+      when AST::CaseExpr
+        (expr.operand ? expr_has_subquery?(expr.operand.not_nil!) : false) ||
+          expr.whens.any? { |c, r| expr_has_subquery?(c) || expr_has_subquery?(r) } ||
+          (expr.else_expr ? expr_has_subquery?(expr.else_expr.not_nil!) : false)
+      when AST::IsNull then expr_has_subquery?(expr.expr)
+      when AST::LikeExpr
+        expr_has_subquery?(expr.expr) || expr_has_subquery?(expr.pattern) || (!expr.escape.nil? && expr_has_subquery?(expr.escape.not_nil!))
+      when AST::WindowExpr
+        expr.fn_args.any? { |a| expr_has_subquery?(a) } || expr.partition_by.any? { |a| expr_has_subquery?(a) } ||
+          expr.order_by.any? { |oi| expr_has_subquery?(oi.expr) }
+      else false
+      end
+    end
+
+    # Re-run the outer statement with the capped CTE bound, matching slugs
+    # (later CTE definitions that simply pass rows through) against the
+    # bounded row set.  Fallback: run the plain outer statement as-is.
+    private def finish_bounded_ctes(saved : Hash(String, Tuple(TableSchema, Array(Row))), ctes : Array(AST::CteDef), stmt : AST::Stmt?, done_cte : AST::CteDef, cols : Array(ColSchema), rows : Array(Row), committed_only : Bool, current_binder : ParamBinder, &blk : -> ExecuteResult) : ExecuteResult
+      begin
+        schema = TableSchema.new(done_cte.name, cols, [] of String)
+        @cte_bindings[done_cte.name] = {schema, rows}
+        # Remaining CTEs: evaluate non-recursive definitions normally.
+        idx = ctes.index { |c| c.name == done_cte.name } || -1
+        if idx >= 0 && idx + 1 < ctes.size
+          exec_with_ctes(ctes[(idx + 1)..], false, current_binder, committed_only, nil) { blk.call }
+        else
+          blk.call
+        end
+      ensure
+        @cte_bindings = saved
+      end
+    end
+
+    private def exec_with_ctes(ctes : Array(AST::CteDef), recursive : Bool, binder : ParamBinder, committed_only : Bool = false, stmt : AST::Stmt? = nil, &blk2 : -> ExecuteResult) : ExecuteResult
       saved = @cte_bindings.dup
       begin
         ctes.each do |cte|
-          if recursive && (csq = cte.query.as?(AST::CompoundSelect)) && csq.op.union_all?
+          if recursive && (csq = cte.query.as?(AST::CompoundSelect)) && (csq.op.union_all? || csq.op.union?)
+            # M-27: when the outer statement is a plain prefix scan of this
+            # CTE, materialize no more rows than LIMIT+OFFSET can consume.
+            cap = stmt ? cte_materialization_cap(cte.name, stmt, binder, ctes.map(&.name).to_set) : nil
+            union_all = csq.op.union_all?
             base_q = query_result_of(csq.left, binder, committed_only)
+            unless cte.cols.empty?
+              if cte.cols.size != base_q.col_names.size
+                raise DB::Error.new("table #{cte.name} has #{base_q.col_names.size} columns but #{cte.cols.size} column names were specified")
+              end
+            end
             col_names = cte.cols.empty? ? base_q.col_names : cte.cols
-            result_rows = base_q.rows.map { |r| r.map { |v| v } }
+            base_rows = base_q.rows.map { |r| r.map { |v| v } }
+            base_rows = base_rows[0, cap.to_i] if cap && cap < base_rows.size.to_i64
+            result_rows = base_rows
             seen = Set(String).new
-            result_rows.each { |r| seen.add(canonical_key(r)) }
+            unless union_all
+              uniq = [] of Row
+              result_rows.each do |r|
+                k = canonical_key(r)
+                next if seen.includes?(k)
+                seen.add(k); uniq << r
+              end
+              result_rows = uniq
+            end
             cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
             working = result_rows
             iter = 0
+            hit_limit = false
             while iter < 10000
               iter += 1
               schema_tmp = TableSchema.new(cte.name, cols, [] of String)
               @cte_bindings[cte.name] = {schema_tmp, working.dup}
               rec2 = query_result_of(csq.right, binder, committed_only)
+              if rec2.col_names.size != col_names.size
+                raise DB::Error.new("all SELECTs to the left and right of UNION do not have the same number of result columns")
+              end
               new_rows = [] of Row
               rec2.rows.each do |r|
-                k = canonical_key(r)
-                next if seen.includes?(k)
-                seen.add(k)
-                new_rows << r
+                if union_all
+                  new_rows << r
+                else
+                  k = canonical_key(r)
+                  next if seen.includes?(k)
+                  seen.add(k)
+                  new_rows << r
+                end
               end
               break if new_rows.empty?
+              if cap
+                room = cap - result_rows.size.to_i64
+                new_rows = new_rows[0, room.to_i] if room < new_rows.size.to_i64
+                if room <= 0
+                  result_rows = result_rows[0, cap.to_i]
+                  return finish_bounded_ctes(saved, ctes, stmt, cte, cols, result_rows, committed_only, binder) { blk2.call }
+                end
+              end
               result_rows.concat(new_rows)
               working = new_rows
+              hit_limit = true if iter >= 10000
+              if cap && result_rows.size.to_i64 >= cap
+                result_rows = result_rows[0, cap.to_i]
+                return finish_bounded_ctes(saved, ctes, stmt, cte, cols, result_rows, committed_only, binder) { blk2.call }
+              end
+            end
+            if hit_limit && !working.empty? && !cap
+              # One more probe would be needed to know if finite; check if recursion would continue is expensive.
+              # Per report: raise rather than silently truncate when cap reached with work remaining in last iteration.
+              # working non-empty after 10000 iterations means at least 10000 recursive steps produced rows; probe once more cheaply:
+              schema_tmp = TableSchema.new(cte.name, cols, [] of String)
+              @cte_bindings[cte.name] = {schema_tmp, working.dup}
+              probe = query_result_of(csq.right, binder, committed_only)
+              has_more = union_all ? !probe.rows.empty? : probe.rows.any? { |r| !seen.includes?(canonical_key(r)) }
+              if has_more
+                raise DB::Error.new("recursive CTE iteration limit exceeded (10000)")
+              end
             end
             schema = TableSchema.new(cte.name, cols, [] of String)
             @cte_bindings[cte.name] = {schema, result_rows}
           else
             qr = query_result_of(cte.query, binder, committed_only)
+            unless cte.cols.empty?
+              if cte.cols.size != qr.col_names.size
+                raise DB::Error.new("table #{cte.name} has #{qr.col_names.size} columns but #{cte.cols.size} column names were specified")
+              end
+            end
             col_names = cte.cols.empty? ? qr.col_names : cte.cols
             cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
             schema = TableSchema.new(cte.name, cols, [] of String)
             @cte_bindings[cte.name] = {schema, qr.rows}
           end
         end
-        yield
+        blk2.call
       ensure
         @cte_bindings = saved
       end
@@ -805,7 +1080,24 @@ module TrashPandaDB::SQL
       {schema, rows}
     end
 
-    private def run_generic_joins(left_alias : String, left_schema : TableSchema, left_rows : Array(Row), joins : Array(AST::JoinClause), binder : ParamBinder) : Tuple(Array(Row), TableSchema)
+    # M-29: LIMIT+OFFSET for a plain left-major join scan.  The cap is
+    # applied only at the final join step (intermediate steps are exact),
+    # only when that step is not RIGHT/FULL (its unmatched-right tail is
+    # appended last), and only with no WHERE (a pre-filter cap could
+    # under-fill results after WHERE rejects early rows).  nil means
+    # "materialize fully", preserving prior behavior exactly.
+    private def join_output_cap(stmt : AST::Select, binder : ParamBinder) : Int64?
+      return nil if stmt.distinct || stmt.group_by.present? || stmt.having_expr || stmt.order_by.present?
+      return nil if stmt.where_expr
+      return nil if stmt.sel_cols.any? { |sc| contains_window?(sc.expr) || contains_aggregate?(sc.expr) }
+      last = stmt.joins.last?
+      return nil if last.nil?
+      return nil if last.join_type == AST::JoinClause::Type::Right || last.join_type == AST::JoinClause::Type::Full
+      return nil unless stmt.limit_expr
+      lim_off_cap(stmt.limit_expr, stmt.offset_expr, binder)
+    end
+
+    private def run_generic_joins(left_alias : String, left_schema : TableSchema, left_rows : Array(Row), joins : Array(AST::JoinClause), binder : ParamBinder, row_cap : Int64? = nil) : Tuple(Array(Row), TableSchema)
       parts = Array(Tuple(String, TableSchema)).new
       parts << {left_alias, left_schema}
       right_entries = Array(Array({key: Bytes, row: Row})).new
@@ -833,7 +1125,11 @@ module TrashPandaDB::SQL
         right_preserved = join.join_type == AST::JoinClause::Type::Right || join.join_type == AST::JoinClause::Type::Full
         left_preserved = join.join_type == AST::JoinClause::Type::Left || join.join_type == AST::JoinClause::Type::Full
         entries = right_entries[i].map { |e| JoinEntry.new(e[:key], e[:row]) }
-        current_rows = join_step(join, current_rows, entries, j_cols, partials[i + 1], binder, left_preserved, right_preserved)
+        if row_cap && i == joins.size - 1 && !right_preserved
+          current_rows = join_step(join, current_rows, entries, j_cols, partials[i + 1], binder, left_preserved, right_preserved, row_cap)
+        else
+          current_rows = join_step(join, current_rows, entries, j_cols, partials[i + 1], binder, left_preserved, right_preserved, nil)
+        end
       end
       {current_rows, joined_schema}
     end
@@ -842,7 +1138,7 @@ module TrashPandaDB::SQL
       case q
       when AST::Select         then exec_select(q, binder, committed_only)
       when AST::CompoundSelect then exec_compound(q, binder, committed_only)
-      when AST::WithSelect     then exec_with_ctes(q.ctes, q.recursive, binder, committed_only) { exec_select_stmt(q.stmt, binder, committed_only) }
+      when AST::WithSelect     then exec_with_ctes(q.ctes, q.recursive, binder, committed_only, q.stmt) { exec_select_stmt(q.stmt, binder, committed_only) }
       else raise DB::Error.new("unsupported select #{q.class}")
       end
     end
@@ -916,7 +1212,7 @@ module TrashPandaDB::SQL
 
     private def exec_stmt(stmt : AST::Stmt, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
       case stmt
-      when AST::With            then exec_with_ctes(stmt.ctes, stmt.recursive, binder, committed_only) { exec_stmt(stmt.stmt, binder, committed_only) }
+      when AST::With            then exec_with_ctes(stmt.ctes, stmt.recursive, binder, committed_only, stmt.stmt) { exec_stmt(stmt.stmt, binder, committed_only) }
       when AST::CreateTable   then exec_create_table(stmt, binder)
       when AST::CreateIndex   then exec_create_index(stmt)
       when AST::AlterTable    then exec_alter_table(stmt, binder)
@@ -978,16 +1274,39 @@ module TrashPandaDB::SQL
       }
       pk_names = stmt.table_pk.dup
       stmt.col_defs.each { |c| pk_names << c.name if c.pk }
+      # Reject declaring PK twice for same col via both forms? uniq silently was old; keep dedup but validate existence
       pk_names.uniq!
+      col_names_set = stmt.col_defs.map(&.name).to_set
+      pk_names.each do |pn|
+        raise DB::Error.new("no such column: #{pn}") unless col_names_set.includes?(pn)
+      end
       schema = TableSchema.new(name, col_schemas, pk_names)
       @tables[name] = Table.new(schema)
 
       root_page = Storage::BTree.create(@pager)
       @btrees[name] = Storage::BTree.new(@pager, root_page)
 
+      # H-20: non-rowid PKs (TEXT, composite, or non-single-INT) need a real
+      # unique index to enforce the whole key; single INTEGER PK is the rowid.
+      unless pk_names.empty?
+        rowid_pk = pk_names.size == 1 && (pi = schema.pk_idx) && schema.cols[pi].type_str.includes?("INT")
+        unless rowid_pk
+          idx_name = "_pk_#{name}"
+          validate_name_length!(idx_name, "index name")
+          idx_root = Storage::BTree.create(@pager)
+          meta = Storage::IndexMeta.new(idx_name, name, pk_names.dup, idx_root, true)
+          @indexes[idx_name] = meta
+          @index_btrees[idx_name] = Storage::BTree.new(@pager, idx_root)
+          col_key = "#{name}.#{pk_names[0]}"
+          (@col_indexes[col_key] ||= [] of String) << idx_name
+        end
+      end
+      # NOT NULL for PK columns (SQLite: PK columns are implicitly NOT NULL except legacy rowid quirk; enforce for non-rowid)
+      # (Handled at insert via pk null check for _pk_ tables.)
+
       # Auto-create implicit unique indexes for columns declared UNIQUE
       stmt.col_defs.each do |c|
-        next if c.pk || !c.unique  # PK is already unique via the btree key
+        next if c.pk || !c.unique  # PK is already unique via the btree key or _pk_ index
         idx_name = "_uq_#{name}_#{c.name}"
         idx_root = Storage::BTree.create(@pager)
         meta = Storage::IndexMeta.new(idx_name, name, [c.name], idx_root, true)
@@ -998,7 +1317,7 @@ module TrashPandaDB::SQL
       end
 
       save_catalog
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
 
       ExecResult.new(0_i64, 0_i64)
     end
@@ -1204,7 +1523,7 @@ module TrashPandaDB::SQL
       @pager.application_id = @application_id
       @pager.schema_version = @schema_version
       save_catalog(count_schema_change: false)
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
     end
 
     # CHECK constraints: NULL result passes (SQLite semantics); FALSE fails.
@@ -1212,7 +1531,6 @@ module TrashPandaDB::SQL
     private def enforce_checks(schema : TableSchema, row : Row, binder : ParamBinder) : Nil
       schema.cols.each_with_index do |col, i|
         next unless csql = col.check_sql
-        next if row[i].nil?
         expr = SQL::Parser.new(SQL::Lexer.new(csql).tokenize).parse_expr_public
         result = eval_expr(expr, row, schema, binder)
         next if result.nil?
@@ -1353,7 +1671,7 @@ module TrashPandaDB::SQL
       end
 
       save_catalog
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
       ExecResult.new(0_i64, 0_i64)
     end
 
@@ -1371,7 +1689,7 @@ module TrashPandaDB::SQL
       @col_indexes.delete(col_key) if @col_indexes[col_key]?.try(&.empty?)
 
       save_catalog
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
       ExecResult.new(0_i64, 0_i64)
     end
 
@@ -1407,7 +1725,7 @@ module TrashPandaDB::SQL
         end
 
         new_cols = schema.cols + [new_col]
-        pk_names = schema.pk_idx ? [schema.cols[schema.pk_idx.not_nil!].name] : [] of String
+        pk_names = schema.pk_col_names
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
 
         # Rewrite every row to include the new column value
@@ -1429,8 +1747,8 @@ module TrashPandaDB::SQL
         col_name = cmd.col
         col_idx = schema.cols.index { |c| c.name == col_name } ||
                   raise DB::Error.new("no such column: #{col_name}")
-        if pk_idx = schema.pk_idx
-          raise DB::Error.new("cannot drop PRIMARY KEY column #{col_name}") if pk_idx == col_idx
+        if schema.pk_idxs.includes?(col_idx)
+          raise DB::Error.new("cannot drop PRIMARY KEY column #{col_name}")
         end
 
         # Drop any indexes that cover this column
@@ -1448,7 +1766,7 @@ module TrashPandaDB::SQL
         end
 
         new_cols = schema.cols.each_with_index.reject { |_, i| i == col_idx }.map(&.first).to_a
-        pk_names = schema.pk_idx ? [schema.cols[schema.pk_idx.not_nil!].name] : [] of String
+        pk_names = schema.pk_col_names
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
 
         bt = @btrees[stmt.tbl].not_nil!
@@ -1471,21 +1789,23 @@ module TrashPandaDB::SQL
         new_cols = schema.cols.each_with_index.map { |c, i|
           i == col_idx ? ColSchema.new(new_name, c.type_str, c.not_null, c.default_sql, c.check_sql, c.ref_table, c.ref_column, c.autoincrement) : c
         }.to_a
-        pk_names = schema.pk_idx ? [new_cols[schema.pk_idx.not_nil!].name] : [] of String
+        pk_names = schema.pk_col_names.map { |pn| pn == old_name ? new_name : pn }
         new_schema = TableSchema.new(stmt.tbl, new_cols, pk_names)
         @tables[stmt.tbl] = Table.new(new_schema, table.next_rowid, table.est_rows)
 
-        # Update index metadata and @col_indexes for this column
-        old_col_key = "#{stmt.tbl}.#{old_name}"
-        new_col_key = "#{stmt.tbl}.#{new_name}"
-        if idx_names = @col_indexes.delete(old_col_key)
-          @col_indexes[new_col_key] = idx_names
-          idx_names.each do |idx_name|
-            if meta = @indexes[idx_name]?
-              updated_cols = meta.cols.map { |c| c == old_name ? new_name : c }
-              @indexes[idx_name] = Storage::IndexMeta.new(meta.name, meta.table, updated_cols, meta.root_page, meta.unique)
-            end
-          end
+        # H-26: every index containing the renamed column (incl. non-leading), rebuild @col_indexes
+        @indexes.each do |idx_name, meta|
+          next unless meta.table == stmt.tbl && meta.cols.includes?(old_name)
+          updated_cols = meta.cols.map { |c| c == old_name ? new_name : c }
+          @indexes[idx_name] = Storage::IndexMeta.new(meta.name, meta.table, updated_cols, meta.root_page, meta.unique)
+        end
+        @col_indexes.each_value { |names| names.reject! { |n| @indexes[n]?.try(&.table) == stmt.tbl } }
+        @col_indexes.reject! { |_, names| names.empty? }
+        @indexes.each do |idx_name, meta|
+          next unless meta.table == stmt.tbl
+          col_key = "#{meta.table}.#{meta.cols[0]}"
+          existing = @col_indexes[col_key]? || [] of String
+          (@col_indexes[col_key] ||= [] of String) << idx_name unless existing.includes?(idx_name)
         end
 
       when AST::AlterRenameTo
@@ -1501,8 +1821,7 @@ module TrashPandaDB::SQL
         raise DB::Error.new("table #{new_tbl_name} already exists") if @tables.has_key?(new_tbl_name)
 
         old_tbl = @tables.delete(stmt.tbl).not_nil!
-        new_schema = TableSchema.new(new_tbl_name, old_tbl.schema.cols,
-                                     old_tbl.schema.pk_idx ? [old_tbl.schema.cols[old_tbl.schema.pk_idx.not_nil!].name] : [] of String)
+        new_schema = TableSchema.new(new_tbl_name, old_tbl.schema.cols, old_tbl.schema.pk_col_names)
         @tables[new_tbl_name] = Table.new(new_schema, old_tbl.next_rowid, old_tbl.est_rows)
 
         if bt = @btrees.delete(stmt.tbl)
@@ -1527,7 +1846,7 @@ module TrashPandaDB::SQL
       end
 
       save_catalog
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
       ExecResult.new(0_i64, 0_i64)
     end
 
@@ -1712,30 +2031,40 @@ module TrashPandaDB::SQL
           schema.cols.each_with_index do |col, i|
             raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && row[i].nil?
           end
+          enforce_pk_not_null(schema, row)
           enforce_checks(schema, row, binder)
           enforce_fk_on_write(schema, row)
           bt = @btrees[stmt.tbl]? || raise DB::Error.new("no btree for table: #{stmt.tbl}")
-          rowid = if pk_idx = schema.pk_idx
+          rowid = if rowid_pk?(schema) && (pk_idx = schema.pk_idx)
             v = row[pk_idx]
             v.is_a?(Int64) ? v : table.next_rowid
           else
             table.next_rowid
           end
-          if pk_idx = schema.pk_idx
-            if schema.auto_pk
+          unless rowid_pk?(schema)
+            table.next_rowid += 1
+          else
+            if pk_idx = schema.pk_idx
               pk_val = row[pk_idx]
               if pk_val.is_a?(Int64) && pk_val >= table.next_rowid
                 table.next_rowid = pk_val + 1
               end
             end
-          else
-            table.next_rowid += 1
+          end
+          # H-20/H-21: enforce all unique indexes (incl _pk_), REPLACE/IGNORE delete conflicts
+          if enforce_unique_conflicts_replace(stmt.tbl, schema, row, rowid, stmt.conflict) == "ignore"
+            next
           end
           key = codec.encode_key(rowid)
           if bt.search(key)
             case stmt.conflict
             when AST::Insert::Conflict::Ignore then next
-            when AST::Insert::Conflict::Replace then bt.delete(key)
+            when AST::Insert::Conflict::Replace
+              if old_raw = bt.search(key)
+                old_r = codec.decode(old_raw)
+                delete_index_entries(stmt.tbl, schema, old_r, rowid)
+              end
+              bt.delete(key)
             else raise DB::Error.new("UNIQUE constraint failed: #{schema.name}")
             end
           end
@@ -1747,7 +2076,7 @@ module TrashPandaDB::SQL
           returning_rows.try(&.<< row)
         end
         save_catalog
-        @pager.commit unless in_transaction?
+        begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
         if (ret_cols = stmt.returning) && (rrows = returning_rows)
           col_names, out_rows = project_cols(ret_cols, rrows, schema, binder)
           return QueryResult.new(col_names, out_rows)
@@ -1763,7 +2092,7 @@ module TrashPandaDB::SQL
             raise DB::Error.new("#{val_exprs.size} values for #{schema.cols.size} columns")
           end
           val_exprs.each_with_index do |val_expr, i|
-            row[i] = eval_expr(val_expr, row, schema, binder)
+            row[i] = eval_insert_value(val_expr, row, schema, binder)
           end
         else
           if val_exprs.size != stmt.col_names.size
@@ -1771,7 +2100,7 @@ module TrashPandaDB::SQL
           end
           stmt.col_names.each_with_index do |col_name, i|
             col_idx = schema.col_index(col_name)
-            row[col_idx] = eval_expr(val_exprs[i], row, schema, binder)
+            row[col_idx] = eval_insert_value(val_exprs[i], row, schema, binder)
           end
         end
 
@@ -1789,7 +2118,7 @@ module TrashPandaDB::SQL
           end
         end
 
-        rowid = if pk_idx = schema.pk_idx
+        rowid = if rowid_pk?(schema) && (pk_idx = schema.pk_idx)
           v = row[pk_idx]
           v.is_a?(Int64) ? v : table.next_rowid
         else
@@ -1806,6 +2135,7 @@ module TrashPandaDB::SQL
         schema.cols.each_with_index do |col, i|
           raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && row[i].nil?
         end
+        enforce_pk_not_null(schema, row)
         enforce_checks(schema, row, binder)
         enforce_fk_on_write(schema, row)
 
@@ -1827,16 +2157,21 @@ module TrashPandaDB::SQL
             if stmt.on_conflict_updates.empty?
               next
             end
-            # ON CONFLICT DO UPDATE ... WHERE: skip update when condition is false
+            # ON CONFLICT DO UPDATE ... WHERE: skip update when condition is false (M-19)
             if cond = stmt.on_conflict_where
-              next unless eval_expr(cond, old_row, schema, binder, excluded_row)
+              next unless truthy?(eval_expr(cond, old_row, schema, binder, excluded_row))
             end
             new_row = old_row.dup
             stmt.on_conflict_updates.each do |cn, upd_expr|
               new_row[schema.col_index(cn)] = eval_expr(upd_expr, old_row, schema, binder, excluded_row)
             end
+            schema.cols.each_with_index do |col, i|
+              raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && new_row[i].nil?
+            end
+            enforce_pk_not_null(schema, new_row)
             enforce_checks(schema, new_row, binder)
             enforce_fk_on_write(schema, new_row)
+            # H-19: if INT PK changes, check target free and move row below
             # A DO UPDATE that rewrites the arbiter key must update the
             # statement hash so later rows in this statement see the new key.
             if ch = conflict_hash
@@ -1847,39 +2182,73 @@ module TrashPandaDB::SQL
                 ch[new_key_vals.map { |cv| conflict_canonical(cv).as(Value) }] = erid
               end
             end
-            bt.update(ekey, codec.encode(new_row))
-            update_index_entries(stmt.tbl, schema, old_row, new_row, erid)
-            @last_insert_rowid = erid
+            new_rowid = erid
+            if rowid_pk?(schema) && (pki = schema.pk_idx)
+              nv = new_row[pki]
+              if nv.is_a?(Int64) && nv != erid
+                nkey = codec.encode_key(nv.as(Int64))
+                raise DB::Error.new("UNIQUE constraint failed: #{schema.name}.#{schema.cols[pki].name}") if bt.search(nkey)
+                # delete old index entries + old row, insert under new key
+                delete_index_entries(stmt.tbl, schema, old_row, erid)
+                bt.delete(ekey)
+                bt.insert(nkey, codec.encode(new_row))
+                insert_index_entries(stmt.tbl, schema, new_row, nv.as(Int64))
+                new_rowid = nv.as(Int64)
+                table.next_rowid = nv.as(Int64) + 1 if nv.as(Int64) >= table.next_rowid
+              else
+                bt.update(ekey, codec.encode(new_row))
+                update_index_entries(stmt.tbl, schema, old_row, new_row, erid)
+              end
+            else
+              bt.update(ekey, codec.encode(new_row))
+              update_index_entries(stmt.tbl, schema, old_row, new_row, erid)
+            end
+            @last_insert_rowid = new_rowid
             rows_affected += 1
             returning_rows.try(&.<< new_row)
             next
           end
         end
 
+        # H-21/H-20: secondary/_pk_ conflicts (skip when ON CONFLICT arbiter handled above and produced no row)
+        unless stmt.on_conflict_cols.present?
+          if enforce_unique_conflicts_replace(stmt.tbl, schema, row, rowid, stmt.conflict) == "ignore"
+            next
+          end
+        end
         key = codec.encode_key(rowid)
         val = codec.encode(row)
+        replaced_existing = false
+        if bt.search(key)
+          replaced_existing = true
+        end
         case stmt.conflict
         when AST::Insert::Conflict::Replace
-          if bt.search(key)
-            bt.update(key, val)
+          if replaced_existing
+            if old_raw = bt.search(key)
+              old_r = codec.decode(old_raw)
+              delete_index_entries(stmt.tbl, schema, old_r, rowid)
+              table.bump_est_rows(-1_i64)
+            end
+            bt.delete(key)
+            bt.insert(key, val)
+            table.next_rowid = rowid + 1 if rowid >= table.next_rowid
+            table.bump_est_rows(1_i64)
           else
             bt.insert(key, val)
             table.next_rowid = rowid + 1 if rowid >= table.next_rowid
             table.bump_est_rows(1_i64)
           end
         when AST::Insert::Conflict::Ignore
-          unless bt.search(key)
-            bt.insert(key, val)
-            table.next_rowid = rowid + 1 if rowid >= table.next_rowid
-            table.bump_est_rows(1_i64)
+          if replaced_existing
+            next
           end
+          bt.insert(key, val)
+          table.next_rowid = rowid + 1 if rowid >= table.next_rowid
+          table.bump_est_rows(1_i64)
         else
-          if bt.search(key)
-            pk_col_name = if pk_idx = schema.pk_idx
-              schema.cols[pk_idx].name
-            else
-              "?"
-            end
+          if replaced_existing
+            pk_col_name = schema.pk_col_names.empty? ? schema.name : schema.pk_col_names.join(",")
             raise DB::Error.new("UNIQUE constraint failed: #{schema.name}.#{pk_col_name}")
           end
           bt.insert(key, val)
@@ -1911,7 +2280,12 @@ module TrashPandaDB::SQL
       case v
       when Bool then v ? 1_i64 : 0_i64
       when Float64
-        v == v.trunc && v >= Int64::MIN.to_f64 && v <= Int64::MAX.to_f64 ? v.to_i64 : v
+        if v.finite? && v == v.trunc && v >= -9223372036854775808.0 && v < 9223372036854775808.0
+          iv = v.to_i64
+          iv.to_f64 == v ? iv.as(Value) : v
+        else
+          v
+        end
       when Bytes then String.new(v)
       else v
       end
@@ -2042,7 +2416,7 @@ module TrashPandaDB::SQL
         sub_schema = TableSchema.new("_sub_", sub_cols, [] of String)
         sub_rows = inner_qr.rows
         if stmt.joins.present?
-          joined_rows, joined_schema = run_generic_joins(alias_name, sub_schema, sub_rows, stmt.joins, binder)
+          joined_rows, joined_schema = run_generic_joins(alias_name, sub_schema, sub_rows, stmt.joins, binder, join_output_cap(stmt, binder))
           if where = stmt.where_expr
             joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
           end
@@ -2070,7 +2444,7 @@ module TrashPandaDB::SQL
         material_schema = TableSchema.new(cte_schema.name, cols, [] of String)
         rows2 = cte_rows
         if stmt.joins.present?
-          joined_rows, joined_schema = run_generic_joins(alias_name, material_schema, rows2, stmt.joins, binder)
+          joined_rows, joined_schema = run_generic_joins(alias_name, material_schema, rows2, stmt.joins, binder, join_output_cap(stmt, binder))
           if where = stmt.where_expr
             joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
           end
@@ -2098,9 +2472,18 @@ module TrashPandaDB::SQL
       end
 
       if from_tbl.nil?
-        col_names = stmt.sel_cols.map { |sc| sel_col_name(sc) }
-        result_row = stmt.sel_cols.map { |sc| eval_expr(sc.expr, [] of Value, nil, binder) }
-        return QueryResult.new(col_names, [result_row])
+        empty_schema = TableSchema.new("_empty_", [] of ColSchema, [] of String)
+        empty_row = [] of Value
+        if where = stmt.where_expr
+          return QueryResult.new(stmt.sel_cols.flat_map { |sc| sc.expr.is_a?(AST::Star) ? [] of String : [sel_col_name(sc)] }, [] of Row) unless truthy?(eval_expr(where, empty_row, empty_schema, binder))
+        end
+        rows_nf = [empty_row]
+        return exec_group_by(stmt, rows_nf, empty_schema, binder) if stmt.group_by.present?
+        if aggregate_query?(stmt)
+          return exec_implicit_aggregate(stmt, rows_nf, empty_schema, binder)
+        end
+        has_windows_nf = stmt.sel_cols.any? { |sc| contains_window?(sc.expr) }
+        return finish_select(stmt, rows_nf, empty_schema, binder, windows: has_windows_nf)
       end
 
       # Concurrent readers use the committed-tables snapshot for schema isolation
@@ -2120,7 +2503,7 @@ module TrashPandaDB::SQL
           if stmt.joins.any? { |j| cte_source(j.tbl) }
             current0 = [] of Row
             bt.scan { |_, v| current0 << Storage::RowCodec.decode(v) }
-            joined_rows, joined_schema = run_generic_joins(left_alias, schema, current0, stmt.joins, binder)
+            joined_rows, joined_schema = run_generic_joins(left_alias, schema, current0, stmt.joins, binder, join_output_cap(stmt, binder))
             if where = stmt.where_expr
               joined_rows = joined_rows.select { |row| truthy?(eval_expr(where, row, joined_schema, binder)) }
             end
@@ -2165,7 +2548,8 @@ module TrashPandaDB::SQL
 
             right_preserved = join.join_type == AST::JoinClause::Type::Right || join.join_type == AST::JoinClause::Type::Full
             left_preserved = join.join_type == AST::JoinClause::Type::Left || join.join_type == AST::JoinClause::Type::Full
-            current_rows = join_step(join, current_rows, right_entries[i], j_cols, partial_schema, binder, left_preserved, right_preserved)
+            step_cap = (i == stmt.joins.size - 1 && !right_preserved) ? join_output_cap(stmt, binder) : nil
+            current_rows = join_step(join, current_rows, right_entries[i], j_cols, partial_schema, binder, left_preserved, right_preserved, step_cap)
           end
 
           # Apply WHERE
@@ -2224,9 +2608,8 @@ module TrashPandaDB::SQL
           idx_bt, lo_prefix, hi_prefix, lo_op, hi_op = between
           idx_bt.scan_from(lo_prefix) do |k, _|
             col_part = k[0, k.size - 8]
-            next if lo_op == AST::BinOp::Op::Gt && col_part == lo_prefix
             cmp = (col_part <=> hi_prefix)
-            break if cmp > 0 || (cmp == 0 && hi_op == AST::BinOp::Op::Lt)
+            break if cmp > 0
             rowid = Storage::RowCodec.decode_index_rowid(k)
             next unless raw = bt.search(Storage::RowCodec.encode_key(rowid))
             row = codec.decode(raw)
@@ -2252,8 +2635,6 @@ module TrashPandaDB::SQL
             end
           when AST::BinOp::Op::Gt
             idx_bt.scan_from(prefix) do |k, _|
-              col_part = k[0, k.size - 8]
-              next if col_part == prefix
               rowid = Storage::RowCodec.decode_index_rowid(k)
               next unless raw = bt.search(Storage::RowCodec.encode_key(rowid))
               row = codec.decode(raw)
@@ -2279,7 +2660,7 @@ module TrashPandaDB::SQL
           when AST::BinOp::Op::Lt
             idx_bt.scan do |k, _|
               col_part = k[0, k.size - 8]
-              break if (col_part <=> prefix) >= 0
+              break if (col_part <=> prefix) > 0
               rowid = Storage::RowCodec.decode_index_rowid(k)
               next unless raw = bt.search(Storage::RowCodec.encode_key(rowid))
               row = codec.decode(raw)
@@ -2302,7 +2683,7 @@ module TrashPandaDB::SQL
 
         return exec_group_by(stmt, rows, schema, binder) if stmt.group_by.present?
 
-        has_windows = stmt.sel_cols.any? { |sc| sc.expr.is_a?(AST::WindowExpr) }
+        has_windows = stmt.sel_cols.any? { |sc| contains_window?(sc.expr) }
         return finish_select(stmt, rows, schema, binder, windows: has_windows)
       end
 
@@ -2426,11 +2807,33 @@ module TrashPandaDB::SQL
         schema.cols.each_with_index do |col, i|
           raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{col.name}") if col.not_null && updated_row[i].nil?
         end
+        enforce_pk_not_null(schema, updated_row)
         enforce_checks(schema, updated_row, binder)
         enforce_fk_on_update(schema, old_row, updated_row)
-        key = codec.encode_key(rowid)
-        bt.update(key, codec.encode(updated_row))
-        update_index_entries(stmt.tbl, schema, old_row, updated_row, rowid)
+        # Unique-index conflicts for the new row (excluding itself)
+        find_unique_conflicts(stmt.tbl, schema, updated_row, rowid).each do |cid|
+          raise DB::Error.new("UNIQUE constraint failed: #{schema.name}.#{schema.pk_col_names.join(",")}")
+        end
+        if rowid_pk?(schema) && (pki = schema.pk_idx)
+          nv = updated_row[pki]
+          if nv.is_a?(Int64) && nv != rowid
+            nkey = codec.encode_key(nv.as(Int64))
+            raise DB::Error.new("UNIQUE constraint failed: #{schema.name}.#{schema.cols[pki].name}") if bt.search(nkey)
+            delete_index_entries(stmt.tbl, schema, old_row, rowid)
+            bt.delete(codec.encode_key(rowid))
+            bt.insert(nkey, codec.encode(updated_row))
+            insert_index_entries(stmt.tbl, schema, updated_row, nv.as(Int64))
+            table.next_rowid = nv.as(Int64) + 1 if nv.as(Int64) >= table.next_rowid
+          else
+            key = codec.encode_key(rowid)
+            bt.update(key, codec.encode(updated_row))
+            update_index_entries(stmt.tbl, schema, old_row, updated_row, rowid)
+          end
+        else
+          key = codec.encode_key(rowid)
+          bt.update(key, codec.encode(updated_row))
+          update_index_entries(stmt.tbl, schema, old_row, updated_row, rowid)
+        end
         rows_affected += 1
         returning_rows.try(&.<< updated_row)
       end
@@ -2564,7 +2967,7 @@ module TrashPandaDB::SQL
       end
       @col_indexes.reject! { |k, _| k.starts_with?("#{stmt.tbl}.") }
       save_catalog
-      @pager.commit unless in_transaction?
+      begin; @pager.user_version = @user_version; @pager.application_id = @application_id; @pager.schema_version = @schema_version; end; @pager.commit unless in_transaction?
       ExecResult.new(0_i64, 0_i64)
     end
 
@@ -2694,29 +3097,13 @@ module TrashPandaDB::SQL
     # rank above TEXT, and NULL never matches (nil keys are not inserted).
     private def join_hash_key(vals : Array(Value)) : String?
       return nil if vals.any?(&.nil?)
-      String.build do |io|
-        vals.each_with_index do |v, i|
-          io << '#' << i << ':'
-          case v
-          when Bool
-            io << 'n' << (v ? "1" : "0")
-          when Int64
-            io << 'n' << v.to_s
-          when Float64
-            if v.finite? && v == v.trunc && v.abs < 9.223372036854776e18
-              io << 'n' << v.to_i64.to_s
-            else
-              io << 'n' << v.to_s
-            end
-          when String
-            io << 't' << v.size << ':' << v
-          else
-            b = v.as(Bytes)
-            io << 'b' << b.size << ':'
-            io.write(b)
-          end
-        end
-      end
+      # canonical_key is exact for Int64 and unifies integral REAL with Int64
+      # (Bool stays distinct storage class there, matching GROUP BY; equi-join
+      # ON equality via compare_values treats Bool=1, but hash buckets using
+      # canonical_key could miss Bool-vs-Int matches - normalize Bool to Int64
+      # first to preserve join semantics).
+      norm = vals.map { |v| v.is_a?(Bool) ? (v ? 1_i64 : 0_i64).as(Value) : v }
+      canonical_key(norm)
     end
 
     # Build the probe for one join step: a hash index over the right
@@ -2770,11 +3157,11 @@ module TrashPandaDB::SQL
     # matched rows follow accumulated-row order (and right-table order
     # within a bucket), NULL-extended left rows stay in place, and
     # unmatched right rows are appended in table order.
-    private def join_step(join : AST::JoinClause, current_rows : Array(Row), right : Array(JoinEntry), j_cols : Int32, partial_schema : TableSchema, binder : ParamBinder, left_preserved : Bool, right_preserved : Bool) : Array(Row)
+    private def join_step(join : AST::JoinClause, current_rows : Array(Row), right : Array(JoinEntry), j_cols : Int32, partial_schema : TableSchema, binder : ParamBinder, left_preserved : Bool, right_preserved : Bool, row_cap : Int64? = nil) : Array(Row)
       left_width = partial_schema.cols.size - j_cols
       keys = equi_join_keys(join.on_expr, partial_schema, left_width)
 
-      if keys && current_rows.size > right.size && right.size > 0
+      if keys && current_rows.size > right.size && right.size > 0 && row_cap.nil?
         # Accumulated side is larger: hash it (the smaller side) and probe
         # with each right entry. Output order must still follow the
         # accumulated side, so matches are collected per right entry and
@@ -2841,12 +3228,14 @@ module TrashPandaDB::SQL
       next_rows = Array(Row).new
       matched_right = Array(Bool).new(right.size, false) if right_preserved
       current_rows.each do |cur_row|
+        break if row_cap && next_rows.size.to_i64 >= row_cap
         matched = false
         if buckets
           vals = left_idxs.map { |li| cur_row[li]? || nil.as(Value) }
           k = join_hash_key(vals)
           bucket = k ? buckets.not_nil![k]? : nil
           bucket.try &.each do |ridx, entry|
+            break if row_cap && next_rows.size.to_i64 >= row_cap
             combined = cur_row + entry.row
             next unless on_ok?(join, combined, partial_schema, binder)
             matched = true
@@ -2855,6 +3244,7 @@ module TrashPandaDB::SQL
           end
         else
           right.each_with_index do |entry, ridx|
+            break if row_cap && next_rows.size.to_i64 >= row_cap
             combined = cur_row + entry.row
             next unless on_ok?(join, combined, partial_schema, binder)
             matched = true
@@ -2862,7 +3252,7 @@ module TrashPandaDB::SQL
             next_rows << combined
           end
         end
-        if !matched && left_preserved
+        if !matched && left_preserved && !(row_cap && next_rows.size.to_i64 >= row_cap)
           next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
         end
       end
@@ -2896,6 +3286,17 @@ module TrashPandaDB::SQL
       val = eval_expr(val_expr, [] of Value, schema, binder)
       return nil unless val.is_a?(Int64)
       Storage::RowCodec.encode_key(val)
+    end
+
+    private def index_is_single_col?(idx_name : String, col : String) : Bool
+      meta = @indexes[idx_name]?
+      return false unless meta
+      meta.cols.size == 1 && meta.cols[0] == col
+    end
+
+    private def first_single_col_index(tbl : String, col : String) : String?
+      names = @col_indexes["#{tbl}.#{col}"]? || return nil
+      names.find { |n| index_is_single_col?(n, col) }
     end
 
     # Returns {index_btree, prefix} if WHERE col = val matches a secondary index.
@@ -2950,7 +3351,10 @@ module TrashPandaDB::SQL
       col_key = "#{tbl}.#{col_ref.col}"
       idx_names = @col_indexes[col_key]?
       return nil if idx_names.nil? || idx_names.empty?
-      idx_bt = @index_btrees[idx_names.first]? || return nil
+      # H-22: range termination compares full key to first-column prefix; only
+      # safe for single-column indexes. Composite falls back to full scan.
+      single = idx_names.find { |n| index_is_single_col?(n, col_ref.col) } || return nil
+      idx_bt = @index_btrees[single]? || return nil
 
       val = eval_expr(val_expr, [] of Value, schema, binder)
       return nil if val.nil?
@@ -2978,7 +3382,8 @@ module TrashPandaDB::SQL
 
       col_key = "#{tbl}.#{lo_col.col}"
       idx_names = @col_indexes[col_key]? || return nil
-      idx_bt = @index_btrees[idx_names.first]? || return nil
+      single = idx_names.find { |n| index_is_single_col?(n, lo_col.col) } || return nil
+      idx_bt = @index_btrees[single]? || return nil
 
       lo_val = eval_expr(lo_b.right, [] of Value, schema, binder)
       hi_val = eval_expr(hi_b.right, [] of Value, schema, binder)
@@ -3009,9 +3414,8 @@ module TrashPandaDB::SQL
         idx_bt, lo_prefix, hi_prefix, lo_op, hi_op = between
         idx_bt.scan_from(lo_prefix) do |k, _|
           col_part = k[0, k.size - 8]
-          next if lo_op == AST::BinOp::Op::Gt && col_part == lo_prefix
           cmp = (col_part <=> hi_prefix)
-          break if cmp > 0 || (cmp == 0 && hi_op == AST::BinOp::Op::Lt)
+          break if cmp > 0
           rowids << codec.decode_index_rowid(k)
         end
       elsif range = extract_index_range(tbl, schema, where_expr, binder)
@@ -3023,8 +3427,6 @@ module TrashPandaDB::SQL
           end
         when AST::BinOp::Op::Gt
           idx_bt.scan_from(prefix) do |k, _|
-            col_part = k[0, k.size - 8]
-            next if col_part == prefix
             rowids << codec.decode_index_rowid(k)
           end
         when AST::BinOp::Op::Le
@@ -3036,7 +3438,7 @@ module TrashPandaDB::SQL
         when AST::BinOp::Op::Lt
           idx_bt.scan do |k, _|
             col_part = k[0, k.size - 8]
-            break if (col_part <=> prefix) >= 0
+            break if (col_part <=> prefix) > 0
             rowids << codec.decode_index_rowid(k)
           end
         else
@@ -3051,6 +3453,99 @@ module TrashPandaDB::SQL
         result << {rowid, codec.decode(raw)}
       end
       result
+    end
+
+    # H-20 helpers
+    private def rowid_pk?(schema : TableSchema) : Bool
+      !schema.pk_idxs.empty? && schema.pk_idxs.size == 1 && schema.auto_pk
+    end
+
+    private def pk_vals(schema : TableSchema, row : Row) : Array(Value)
+      schema.pk_idxs.map { |i| row[i]? || nil.as(Value) }
+    end
+
+    private def pk_index_name(schema : TableSchema) : String?
+      return nil if rowid_pk?(schema) || schema.pk_idxs.empty?
+      "_pk_#{schema.name}"
+    end
+
+    private def enforce_pk_not_null(schema : TableSchema, row : Row) : Nil
+      return if rowid_pk?(schema) || schema.pk_idxs.empty?
+      schema.pk_idxs.each do |i|
+        if row[i].nil?
+          raise DB::Error.new("NOT NULL constraint failed: #{schema.name}.#{schema.cols[i].name}")
+        end
+      end
+    end
+
+    # Find rowids whose unique-index tuple equals row's tuple for meta (exact compare via canonical_key of decoded? uses index prefix scan + exact verify done by caller filtering rows)
+    private def find_unique_conflicts(tbl : String, schema : TableSchema, row : Row, exclude_rowid : Int64? = nil) : Array(Int64)
+      result = [] of Int64
+      bt = @btrees[tbl]? || return result
+      codec = Storage::RowCodec
+      @indexes.each do |idx_name, meta|
+        next unless meta.table == tbl && meta.unique
+        col_is = meta.cols.map { |cn| schema.cols.index { |c| c.name == cn } }
+        next if col_is.any?(Nil)
+        vals = col_is.map { |i| row[i.not_nil!] }
+        next if vals.any?(Nil)
+        if meta.cols.size == 1 && rowid_pk?(schema) && schema.pk_idxs.size == 1 && col_is[0] == schema.pk_idxs[0] && vals[0].is_a?(Int64)
+          rid = vals[0].as(Int64)
+          result << rid if rid != exclude_rowid && bt.search(codec.encode_key(rid))
+          next
+        end
+        idx_bt = @index_btrees[idx_name]? || next
+        prefix = Storage::RowCodec.encode_index_prefix(vals)
+        idx_bt.scan_from(prefix) do |ik, _|
+          break unless ik.size >= prefix.size && ik[0, prefix.size] == prefix
+          rid = codec.decode_index_rowid(ik)
+          next if rid == exclude_rowid
+          # exact verify (float-rounded prefixes can over-match)
+          raw = bt.search(codec.encode_key(rid)) || next
+          existing = codec.decode(raw)
+          ex_vals = col_is.map { |i| existing[i.not_nil!] }
+          if ex_vals.size == vals.size && (0...vals.size).all? { |k| !vals[k].nil? && !ex_vals[k].nil? && compare_values(vals[k], ex_vals[k]) == 0 }
+            result << rid unless result.includes?(rid)
+          end
+        end
+      end
+      result
+    end
+
+    private def delete_row_by_rowid(tbl : String, schema : TableSchema, rowid : Int64) : Bool
+      bt = @btrees[tbl]? || return false
+      codec = Storage::RowCodec
+      raw = bt.search(codec.encode_key(rowid)) || return false
+      old = codec.decode(raw)
+      enforce_fk_on_delete(tbl, old)
+      bt.delete(codec.encode_key(rowid))
+      delete_index_entries(tbl, schema, old, rowid)
+      @tables[tbl]?.try(&.bump_est_rows(-1_i64))
+      true
+    end
+
+    private def enforce_unique_conflicts_replace(tbl : String, schema : TableSchema, row : Row, rowid : Int64, conflict : AST::Insert::Conflict) : String
+      # returns "ignore" if caller should skip, else "proceed" (after deleting conflicts for Replace)
+      conflicts = find_unique_conflicts(tbl, schema, row, rowid)
+      # rowid key conflict handled elsewhere for INT pk; add it
+      bt = @btrees[tbl]?
+      if bt && rowid_pk?(schema)
+        codec = Storage::RowCodec
+        if bt.search(codec.encode_key(rowid)) && !conflicts.includes?(rowid)
+          conflicts << rowid
+        end
+      end
+      return "proceed" if conflicts.empty?
+      case conflict
+      when AST::Insert::Conflict::Ignore
+        return "ignore"
+      when AST::Insert::Conflict::Replace
+        conflicts.each { |rid| delete_row_by_rowid(tbl, schema, rid) }
+        return "proceed"
+      else
+        # Build a nice message naming first conflicting index column
+        raise DB::Error.new("UNIQUE constraint failed: #{schema.name}.#{schema.pk_col_names.empty? ? "?" : schema.pk_col_names.join(",")}")
+      end
     end
 
     # Insert index entries for a newly inserted row.
@@ -3183,15 +3678,15 @@ module TrashPandaDB::SQL
     end
 
     private def exec_implicit_aggregate(stmt : AST::Select, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : QueryResult
+      col_names = implicit_agg_col_names(stmt, schema)
       if having = stmt.having_expr
         unless truthy?(eval_with_group(having, rows, schema, binder))
-          names = implicit_agg_col_names(stmt, schema)
-          return QueryResult.new(names, [] of Row)
+          return QueryResult.new(col_names, [] of Row)
         end
       end
-      result_row = stmt.sel_cols.flat_map { |sc| eval_group_sel_col(sc, rows, schema, binder) }
-      col_names = implicit_agg_col_names(stmt, schema)
-      QueryResult.new(col_names, [result_row])
+      result_rows = [stmt.sel_cols.flat_map { |sc| eval_group_sel_col(sc, rows, schema, binder) }]
+      result_rows = apply_limit_values(result_rows, stmt.limit_expr, stmt.offset_expr, binder) if stmt.limit_expr || stmt.offset_expr
+      QueryResult.new(col_names, result_rows)
     end
 
     private def implicit_agg_col_names(stmt : AST::Select, schema : TableSchema) : Array(String)
@@ -3240,6 +3735,25 @@ module TrashPandaDB::SQL
       end
     end
 
+    private def contains_window?(expr : AST::Expr) : Bool
+      case expr
+      when AST::WindowExpr then true
+      when AST::FnCall then expr.args.any? { |a| contains_window?(a) }
+      when AST::BinOp then contains_window?(expr.left) || contains_window?(expr.right)
+      when AST::BitNot then contains_window?(expr.expr)
+      when AST::UnaryNot then contains_window?(expr.expr)
+      when AST::CaseExpr
+        (expr.operand ? contains_window?(expr.operand.not_nil!) : false) ||
+          expr.whens.any? { |c, r| contains_window?(c) || contains_window?(r) } ||
+          (expr.else_expr ? contains_window?(expr.else_expr.not_nil!) : false)
+      when AST::IsNull then contains_window?(expr.expr)
+      when AST::LikeExpr
+        contains_window?(expr.expr) || contains_window?(expr.pattern) || (!expr.escape.nil? && contains_window?(expr.escape.not_nil!))
+      when AST::InExpr then contains_window?(expr.expr) || expr.values.any? { |v| contains_window?(v) }
+      else false
+      end
+    end
+
     private def contains_aggregate?(expr : AST::Expr) : Bool
       case expr
       when AST::FnCall
@@ -3252,6 +3766,8 @@ module TrashPandaDB::SQL
           expr.whens.any? { |c, r| contains_aggregate?(c) || contains_aggregate?(r) } ||
           (expr.else_expr ? contains_aggregate?(expr.else_expr.not_nil!) : false)
       when AST::BitNot
+        contains_aggregate?(expr.expr)
+      when AST::UnaryNot
         contains_aggregate?(expr.expr)
       when AST::IsNull
         contains_aggregate?(expr.expr)
@@ -3281,16 +3797,20 @@ module TrashPandaDB::SQL
         when Bool
           io.write_byte 1_u8
           io.write_byte(v ? 1_u8 : 0_u8)
-        when Int64, Float64
-          f = v.is_a?(Int64) ? v.to_f64 : v
-          if f.finite? && f == f.trunc && f >= Int64::MIN.to_f64 && f < 9223372036854775808.0
+        when Int64
+          io.write_byte 2_u8
+          io.write_bytes(v.as(Int64), IO::ByteFormat::BigEndian)
+        when Float64
+          f = v.as(Float64)
+          if f.finite? && f == f.trunc && f >= -9223372036854775808.0 && f < 9223372036854775808.0
+            # Integral REAL that fits Int64 groups with the integer; -0.0 -> 0.
             io.write_byte 2_u8
             io.write_bytes(f.to_i64, IO::ByteFormat::BigEndian)
           else
             # Normalize -0.0 to 0.0 so it groups with Int64 0 / 0.0.
             f = 0.0 if f == 0.0
             io.write_byte 3_u8
-            io.write_bytes(f.as(Float64), IO::ByteFormat::BigEndian)
+            io.write_bytes(f, IO::ByteFormat::BigEndian)
           end
         when String
           io.write_byte 4_u8
@@ -3390,6 +3910,9 @@ module TrashPandaDB::SQL
       when AST::BitNot
         v = eval_with_group(expr.expr, group_rows, schema, binder)
         v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
+      when AST::UnaryNot
+        v = eval_with_group(expr.expr, group_rows, schema, binder)
+        v.nil? ? nil.as(Value) : ((!truthy?(v)) ? 1_i64 : 0_i64).as(Value)
       when AST::CaseExpr
         if op = expr.operand
           base = eval_with_group(op, group_rows, schema, binder)
@@ -3544,7 +4067,21 @@ module TrashPandaDB::SQL
         sc_idx = output_index_to_sel_index(stmt, ord - 1, schema)
         if sc_idx
           sc = stmt.sel_cols[sc_idx]
-          unless sc.expr.is_a?(AST::Star) || sc.expr.is_a?(AST::QualifiedStar)
+          if sc.expr.is_a?(AST::Star)
+            # output position within star = source column position
+            offset = output_offset(stmt, sc_idx, schema)
+            src_pos = (ord - 1) - offset
+            return row_val_or_default(row, src_pos, schema) if src_pos >= 0 && src_pos < schema.cols.size
+          elsif qs = sc.expr.as?(AST::QualifiedStar)
+            offset = output_offset(stmt, sc_idx, schema)
+            src_pos = (ord - 1) - offset
+            prefix = "#{qs.tbl}."
+            cols = schema.cols.select { |c| c.name.starts_with?(prefix) }
+            cols = schema.cols if cols.empty?
+            if src_pos >= 0 && src_pos < cols.size
+              return row_val_or_default(row, schema.cols.index(cols[src_pos]).not_nil!, schema)
+            end
+          else
             return eval_expr(sc.expr, row, schema, binder)
           end
         end
@@ -3704,25 +4241,85 @@ module TrashPandaDB::SQL
       schema : TableSchema,
       binder : ParamBinder
     ) : Tuple(Array(AST::SelCol), Array(Row), TableSchema)
-      new_sel_cols = sel_cols.dup
+      return {sel_cols, rows, schema} unless sel_cols.any? { |sc| contains_window?(sc.expr) }
       new_cols = schema.cols.dup
       aug_rows = rows.map(&.dup)
       win_idx = schema.cols.size
-
-      sel_cols.each_with_index do |sc, i|
-        w = sc.expr.as?(AST::WindowExpr) || next
+      # Collect every WindowExpr occurrence (nested included), dedup by identity within this call
+      found = [] of AST::WindowExpr
+      collect_windows = ->(e : AST::Expr, fn : Proc(AST::Expr, Nil)) {}
+      # Recursive collector defined as method-like via explicit stack walk using helper below
+      sel_cols.each do |sc|
+        collect_window_exprs(sc.expr, found)
+      end
+      # Map object_id -> synthetic col name
+      syn_map = Hash(UInt64, String).new
+      found.each do |w|
+        next if syn_map.has_key?(w.object_id.to_u64)
         values = compute_window_values(w, rows, schema, binder)
         syn = "_win_#{win_idx}"
+        win_idx += 1
+        syn_map[w.object_id.to_u64] = syn
         new_cols << ColSchema.new(syn, "ANY", false)
         aug_rows.each_with_index { |row, j| row << values[j] }
-        alias_name = sc.alias_name || w.fn.downcase
-        new_sel_cols[i] = AST::SelCol.new(AST::ColRef.new(nil, syn), alias_name)
-        win_idx += 1
       end
-
-      pk_names = schema.pk_idx ? [schema.cols[schema.pk_idx.not_nil!].name] : [] of String
+      new_sel_cols = sel_cols.map do |sc|
+        rewritten = rewrite_window_exprs(sc.expr, syn_map)
+        AST::SelCol.new(rewritten, sc.alias_name)
+      end
+      pk_names = schema.pk_col_names
       new_schema = TableSchema.new(schema.name, new_cols, pk_names)
       {new_sel_cols, aug_rows, new_schema}
+    end
+
+    private def collect_window_exprs(expr : AST::Expr, acc : Array(AST::WindowExpr)) : Nil
+      case expr
+      when AST::WindowExpr
+        acc << expr unless acc.any? { |w| w.object_id == expr.object_id }
+        expr.fn_args.each { |a| collect_window_exprs(a, acc) }
+        expr.partition_by.each { |a| collect_window_exprs(a, acc) }
+        expr.order_by.each { |oi| collect_window_exprs(oi.expr, acc) }
+      when AST::FnCall then expr.args.each { |a| collect_window_exprs(a, acc) }
+      when AST::BinOp
+        collect_window_exprs(expr.left, acc); collect_window_exprs(expr.right, acc)
+      when AST::BitNot then collect_window_exprs(expr.expr, acc)
+      when AST::UnaryNot then collect_window_exprs(expr.expr, acc)
+      when AST::CaseExpr
+        collect_window_exprs(expr.operand.not_nil!, acc) if expr.operand
+        expr.whens.each { |c, r| collect_window_exprs(c, acc); collect_window_exprs(r, acc) }
+        collect_window_exprs(expr.else_expr.not_nil!, acc) if expr.else_expr
+      when AST::IsNull then collect_window_exprs(expr.expr, acc)
+      when AST::LikeExpr
+        collect_window_exprs(expr.expr, acc); collect_window_exprs(expr.pattern, acc)
+        collect_window_exprs(expr.escape.not_nil!, acc) if expr.escape
+      when AST::InExpr
+        collect_window_exprs(expr.expr, acc); expr.values.each { |v| collect_window_exprs(v, acc) }
+      end
+    end
+
+    private def rewrite_window_exprs(expr : AST::Expr, syn_map : Hash(UInt64, String)) : AST::Expr
+      case expr
+      when AST::WindowExpr
+        AST::ColRef.new(nil, syn_map[expr.object_id.to_u64])
+      when AST::FnCall
+        AST::FnCall.new(expr.fn, expr.args.map { |a| rewrite_window_exprs(a, syn_map) }, expr.cast_type)
+      when AST::BinOp
+        AST::BinOp.new(expr.op, rewrite_window_exprs(expr.left, syn_map), rewrite_window_exprs(expr.right, syn_map))
+      when AST::BitNot then AST::BitNot.new(rewrite_window_exprs(expr.expr, syn_map))
+      when AST::UnaryNot then AST::UnaryNot.new(rewrite_window_exprs(expr.expr, syn_map))
+      when AST::CaseExpr
+        AST::CaseExpr.new(
+          expr.operand ? rewrite_window_exprs(expr.operand.not_nil!, syn_map).as(AST::Expr) : nil,
+          expr.whens.map { |c, r| {rewrite_window_exprs(c, syn_map), rewrite_window_exprs(r, syn_map)}.as(Tuple(AST::Expr, AST::Expr)) },
+          expr.else_expr ? rewrite_window_exprs(expr.else_expr.not_nil!, syn_map).as(AST::Expr) : nil)
+      when AST::IsNull then AST::IsNull.new(rewrite_window_exprs(expr.expr, syn_map), expr.negated)
+      when AST::LikeExpr
+        AST::LikeExpr.new(rewrite_window_exprs(expr.expr, syn_map), rewrite_window_exprs(expr.pattern, syn_map), expr.negated,
+          expr.escape ? rewrite_window_exprs(expr.escape.not_nil!, syn_map).as(AST::Expr) : nil, expr.glob, expr.regexp)
+      when AST::InExpr
+        AST::InExpr.new(rewrite_window_exprs(expr.expr, syn_map), expr.values.map { |v| rewrite_window_exprs(v, syn_map) }, expr.subquery, expr.negated)
+      else expr
+      end
     end
 
     private def compute_window_values(
@@ -3838,7 +4435,7 @@ module TrashPandaDB::SQL
           end
 
         when "LAG", "LEAD"
-          offset = w.fn_args.size >= 2 ? to_i64(eval_expr(w.fn_args[1], [] of Value, nil, binder)).to_i : 1
+          offset = w.fn_args.size >= 2 ? to_i64(eval_expr(w.fn_args[1], rows[sorted[0]], schema, binder)).to_i : 1
           offset = -offset if w.fn == "LEAD"
           sorted.each_with_index do |idx, pos|
             src_pos = pos - offset
@@ -3847,7 +4444,7 @@ module TrashPandaDB::SQL
               val = w.fn_args.first? ? eval_expr(w.fn_args[0], rows[src_idx], schema, binder) : nil.as(Value)
               result[idx] = val
             else
-              default_val = w.fn_args.size >= 3 ? eval_expr(w.fn_args[2], [] of Value, nil, binder) : nil.as(Value)
+              default_val = w.fn_args.size >= 3 ? eval_expr(w.fn_args[2], rows[idx], schema, binder) : nil.as(Value)
               result[idx] = default_val
             end
           end
@@ -3873,14 +4470,27 @@ module TrashPandaDB::SQL
           end
 
         when "SUM", "AVG", "COUNT", "MIN", "MAX"
-          sorted.each_with_index do |idx, pos|
-            fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
-            if fr.nil?
-              result[idx] = w.fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value)
-              next
+          # M-28: linear running accumulation when the frame's start is
+          # unbounded preceding and the end is monotone non-decreasing
+          # (covers RANGE/ROWS UNBOUNDED PRECEDING .. CURRENT ROW, GROUPS
+          # ..CURRENT ROW, and UNBOUNDED PRECEDING..UNBOUNDED FOLLOWING).
+          # COUNT(*) is O(1) per row in that case.
+          if running_window_fast?(effective_frame)
+            run = WindowRun.new(w.fn, w.fn_args, rows, sorted, schema, binder, self)
+            sorted.each_with_index do |idx, pos|
+              fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
+              result[idx] = run.step(fr, pos)
             end
-            frame_rows = (fr[0]..fr[1]).map { |k| rows[sorted[k]] }
-            result[idx] = compute_aggregate(AST::FnCall.new(w.fn, w.fn_args), frame_rows, schema, binder)
+          else
+            sorted.each_with_index do |idx, pos|
+              fr = window_frame_range(effective_frame, pos, sorted.size, peer_starts, peer_ends, group_idx, range_svals, grp)
+              if fr.nil?
+                result[idx] = w.fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value)
+                next
+              end
+              frame_rows = (fr[0]..fr[1]).map { |k| rows[sorted[k]] }
+              result[idx] = compute_aggregate(AST::FnCall.new(w.fn, w.fn_args), frame_rows, schema, binder)
+            end
           end
 
         when "NTILE"
@@ -3901,6 +4511,128 @@ module TrashPandaDB::SQL
     end
 
     # Returns inclusive [start, end] positions in sorted order, or nil if empty.
+    # M-28: frame starts at UNBOUNDED PRECEDING and ends at a non-
+    # decreasing bound, so an incremental accumulator is exact.
+    private def running_window_fast?(frame : AST::WindowFrame) : Bool
+      return false unless frame.start_bound.bound_type.unbounded_preceding?
+      case frame.end_bound.bound_type
+      when AST::WindowBoundType::UnboundedFollowing, AST::WindowBoundType::CurrentRow then true
+      else false
+      end
+    end
+
+    # Incremental window aggregate over sorted positions. Start is always
+    # 0 (UNBOUNDED PRECEDING); end only moves forward, so each source row
+    # is fed to the accumulator at most once across the partition.
+    private class WindowRun
+      @fed : Int32
+      @sum_acc : SumAccumulator
+      @avg_acc : AvgAccumulator
+      @count : Int64
+      @best : Value
+      @has_best : Bool
+
+      def initialize(@fn : String, @args : Array(AST::Expr), @rows : Array(Row), @sorted : Array(Int32), @schema : TableSchema, @binder : ParamBinder, @db : Database)
+        @fed = -1
+        @sum_acc = SumAccumulator.new
+        @avg_acc = AvgAccumulator.new
+        @count = 0_i64
+        @best = nil.as(Value)
+        @has_best = false
+      end
+
+      def step(fr : Tuple(Int32, Int32)?, pos : Int32) : Value
+        f = fr
+        if f.nil?
+          return @fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value)
+        end
+        lo, hi = f
+        return @fn == "COUNT" ? 0_i64.as(Value) : nil.as(Value) if lo > hi
+        # Fast path only ever sees lo == 0; if that ever changes, rebuild.
+        if lo != 0
+          return rebuild(lo, hi)
+        end
+        if hi > @fed
+          (Math.max(@fed + 1, 0)..hi).each do |k|
+            row = @rows[@sorted[k]]
+            feed(row)
+          end
+          @fed = hi
+        end
+        result_value
+      end
+
+      private def feed(row : Row) : Nil
+        arg = @args[0]?
+        return if !arg.nil? && arg.is_a?(AST::Star) && @fn != "COUNT"
+        case @fn
+        when "COUNT"
+          if arg.nil? || arg.is_a?(AST::Star)
+            @count += 1
+          else
+            @count += 1 unless @db.eval_expr_pub(arg, row, @schema, @binder).nil?
+          end
+        when "SUM"
+          @sum_acc.add(arg ? @db.eval_expr_pub(arg, row, @schema, @binder) : nil.as(Value)) if arg
+        when "AVG"
+          @avg_acc.add(arg ? @db.eval_expr_pub(arg, row, @schema, @binder) : nil.as(Value)) if arg
+        when "MIN", "MAX"
+          if arg
+            v = @db.eval_expr_pub(arg, row, @schema, @binder)
+            unless v.nil?
+              if !@has_best || (@fn == "MAX" ? Database.compare_window_values(@best, v) < 0 : Database.compare_window_values(@best, v) > 0)
+                @best = v
+                @has_best = true
+              end
+            end
+          end
+        end
+        nil
+      end
+
+      private def result_value : Value
+        case @fn
+        when "COUNT" then @count.as(Value)
+        when "SUM"   then @sum_acc.result
+        when "AVG"   then @avg_acc.result
+        when "MIN", "MAX" then @has_best ? @best : nil.as(Value)
+        else nil.as(Value)
+        end
+      end
+
+      private def rebuild(lo : Int32, hi : Int32) : Value
+        rows = (lo..hi).map { |k| @rows[@sorted[k]] }
+        Database.compute_window_aggregate_fallback(@fn, @args, rows, @schema, @binder)
+      end
+    end
+
+    # compare_values is pure in its arguments; the nested WindowRun class
+    # reaches it through this class-method shim.  A dedicated comparison
+    # instance avoids touching any real pager state.
+    @@window_cmp_db : Database? = nil
+
+    def self.compare_window_values(l : Value, r : Value) : Int32
+      db = @@window_cmp_db ||= new(Storage::Pager.new(nil))
+      db.compare_values_pub(l, r)
+    end
+
+    def self.compute_window_aggregate_fallback(fn : String, args : Array(AST::Expr), rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Value
+      db = @@window_cmp_db ||= new(Storage::Pager.new(nil))
+      db.compute_aggregate_pub(AST::FnCall.new(fn, args), rows, schema, binder)
+    end
+
+    def compare_values_pub(l : Value, r : Value) : Int32
+      compare_values(l, r)
+    end
+
+    def compute_aggregate_pub(fn : AST::FnCall, rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Value
+      compute_aggregate(fn, rows, schema, binder)
+    end
+
+    def eval_expr_pub(expr : AST::Expr, row : Row, schema : TableSchema?, binder : ParamBinder) : Value
+      eval_expr(expr, row, schema, binder)
+    end
+
     private def window_frame_range(
       frame : AST::WindowFrame,
       pos : Int32,
@@ -4022,7 +4754,7 @@ module TrashPandaDB::SQL
       binder : ParamBinder
     ) : {Array(String), Array(Row)}
       # Pre-compute window functions if any sel_col uses one
-      sel_cols, rows, schema = resolve_window_functions(sel_cols, rows, schema, binder) if sel_cols.any? { |sc| sc.expr.is_a?(AST::WindowExpr) }
+      sel_cols, rows, schema = resolve_window_functions(sel_cols, rows, schema, binder) if sel_cols.any? { |sc| contains_window?(sc.expr) }
       col_names = sel_cols.map { |sc| sel_col_name(sc) }
       schema_size = schema.cols.size
       result_rows = rows.map do |row|
@@ -4109,6 +4841,9 @@ module TrashPandaDB::SQL
       when AST::BitNot
         v = eval_expr(expr.expr, row, schema, binder, excluded_row)
         v.nil? ? nil.as(Value) : (~sqlite_to_i64(v)).as(Value)
+      when AST::UnaryNot
+        v = eval_expr(expr.expr, row, schema, binder, excluded_row)
+        v.nil? ? nil.as(Value) : ((!truthy?(v)) ? 1_i64 : 0_i64).as(Value)
       when AST::CaseExpr
         if op = expr.operand
           base = eval_expr(op, row, schema, binder, excluded_row)
@@ -4137,7 +4872,18 @@ module TrashPandaDB::SQL
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
         members = if sq = expr.subquery
           result = exec_subquery(sq, binder)
-          result.is_a?(QueryResult) ? result.rows.map(&.first?) : [] of Value
+          if result.is_a?(QueryResult)
+            if !result.col_names.empty? && result.col_names.size != 1 && (result.rows.first? ? result.rows.first.not_nil!.size != 1 : result.col_names.size != 1)
+              raise DB::Error.new("sub-select returns #{result.col_names.size} columns - expected 1")
+            end
+            # Also check actual row width when col_names unreliable
+            if (fr = result.rows.first?) && fr.size != 1
+              raise DB::Error.new("sub-select returns #{fr.size} columns - expected 1")
+            end
+            result.rows.map(&.first?)
+          else
+            [] of Value
+          end
         else
           expr.values.map { |e| eval_expr(e, row, schema, binder, excluded_row) }
         end
@@ -4153,6 +4899,10 @@ module TrashPandaDB::SQL
       when AST::Subquery
         result = exec_subquery(expr.stmt, binder)
         if result.is_a?(QueryResult)
+          width = result.rows.first? ? result.rows.first.not_nil!.size : result.col_names.size
+          if width > 1
+            raise DB::Error.new("sub-select returns #{width} columns - expected 1")
+          end
           # `|| nil` here turned a genuine false first-column value into
           # NULL (#60); only a missing row or column yields NULL.
           if first_row = result.rows.first?
@@ -4197,7 +4947,7 @@ module TrashPandaDB::SQL
       when "CURRENT_TIME"
         return Time.utc.to_s("%H:%M:%S").as(Value)
       end
-      if expr.quoted && schema.nil?
+      if expr.quoted && (schema.nil? || schema.cols.empty?)
         return expr.col.as(Value)
       end
       s = schema || raise DB::Error.new("column reference requires a FROM clause")
@@ -4212,6 +4962,16 @@ module TrashPandaDB::SQL
       # Safe access: rows stored before ALTER TABLE ADD COLUMN have fewer elements.
       # NOT NULL DEFAULT columns return their default value (SQLite semantics).
       row_val_or_default(row, idx, s)
+    end
+
+    private def eval_insert_value(expr : AST::Expr, row : Row, schema : TableSchema, binder : ParamBinder) : Value
+      eval_expr(expr, row, schema, binder)
+    rescue ex : DB::Error
+      if expr.is_a?(AST::ColRef) && expr.quoted && ex.message.try(&.starts_with?("no such column"))
+        expr.col.as(Value)
+      else
+        raise ex
+      end
     end
 
     private def eval_binop(expr : AST::BinOp, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value
@@ -4628,7 +5388,50 @@ module TrashPandaDB::SQL
       negated ? !matched : matched
     end
 
+    private def validate_fn_arity!(expr : AST::FnCall) : Nil
+      n = expr.args.size
+      err = ->(msg : String) { raise DB::Error.new(msg) }
+      case expr.fn
+      when "NULLIF"
+        err.call("NULLIF requires 2 arguments") unless n == 2
+      when "IFNULL"
+        err.call("IFNULL requires 2 arguments") unless n == 2
+      when "COALESCE"
+        err.call("COALESCE requires at least 1 argument") if n < 1
+      when "CAST"
+        err.call("CAST requires exactly one argument") unless n == 1
+      when "EXISTS"
+        err.call("EXISTS requires 1 argument") unless n == 1
+      when "LAST_INSERT_ROWID"
+        err.call("LAST_INSERT_ROWID takes no arguments") unless n == 0
+      when "COUNT"
+        err.call("COUNT requires 1 argument") unless n == 1
+      when "MAX", "MIN", "SUM", "AVG"
+        # Aggregate MAX/MIN can be multi-arg scalar in some engines; here aggregates/window use 1. Scalar eval returns nil anyway; require >=1
+        err.call("#{expr.fn} requires at least 1 argument") if n < 1
+      when "LENGTH", "LEN", "UPPER", "LOWER", "ABS"
+        err.call("#{expr.fn} requires 1 argument") unless n == 1
+      when "TRIM", "LTRIM", "RTRIM"
+        err.call("#{expr.fn} requires 1 or 2 arguments") unless n == 1 || n == 2
+      when "REPLACE"
+        err.call("REPLACE requires 3 arguments") unless n == 3
+      when "INSTR"
+        err.call("INSTR requires 2 arguments") unless n == 2
+      when "SUBSTR", "SUBSTRING"
+        err.call("#{expr.fn} requires 2 or 3 arguments") unless n == 2 || n == 3
+      when "ROUND"
+        err.call("ROUND requires 1 or 2 arguments") unless n == 1 || n == 2
+      when "REGEXP"
+        err.call("REGEXP requires 2 arguments") unless n == 2
+      when "STRFTIME"
+        err.call("STRFTIME requires at least 2 arguments") if n < 2
+      when "DATETIME", "DATE"
+        err.call("#{expr.fn} requires at least 1 argument") if n < 1
+      end
+    end
+
     private def eval_fn_call(expr : AST::FnCall, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value
+      validate_fn_arity!(expr)
       case expr.fn
       when "LAST_INSERT_ROWID"
         @last_insert_rowid.as(Value)
@@ -5037,15 +5840,60 @@ module TrashPandaDB::SQL
     end
 
     private def compare_numeric(l : Value, r : Value) : Int32
+      # Exact Int64 vs Float64 comparison without rounding the integer (H-25):
+      # 9007199254740993 must not equal 9007199254740992.0.
       if l.is_a?(Float64) || r.is_a?(Float64)
-        lf = self.class.sqlite_numeric_to_f64(l)
-        rf = self.class.sqlite_numeric_to_f64(r)
-        return 0 if lf == rf
-        lf < rf ? -1 : 1
+        return compare_int_float(l, r)
+      end
+      li = l.is_a?(Bool) ? (l ? 1_i64 : 0_i64) : l.as(Int64)
+      ri = r.is_a?(Bool) ? (r ? 1_i64 : 0_i64) : r.as(Int64)
+      li <=> ri
+    end
+
+    # Compare numeric l vs r where at least one is Float64.
+    private def compare_int_float(l : Value, r : Value) : Int32
+      # Normalize Bool to Int64 for the integer side.
+      ln = l.is_a?(Bool) ? (l ? 1_i64 : 0_i64).as(Value) : l
+      rn = r.is_a?(Bool) ? (r ? 1_i64 : 0_i64).as(Value) : r
+      if ln.is_a?(Int64) && rn.is_a?(Float64)
+        return -compare_float_int(rn.as(Float64), ln.as(Int64))
+      end
+      if ln.is_a?(Float64) && rn.is_a?(Int64)
+        return compare_float_int(ln.as(Float64), rn.as(Int64))
+      end
+      lf = self.class.sqlite_numeric_to_f64(ln)
+      rf = self.class.sqlite_numeric_to_f64(rn)
+      return 0 if lf == rf
+      # NaN sorts above everything here (matches previous < fallback only roughly; NaN literals not storable via SQL anyway)
+      return 1 if lf.nan?
+      return -1 if rf.nan?
+      lf < rf ? -1 : 1
+    end
+
+    private def compare_float_int(f : Float64, i : Int64) : Int32
+      return 1 if f.nan?
+      return -1 if f.infinite? && f > 0
+      return 1 if f.infinite? && f < 0
+      if f == f.trunc && f >= -9223372036854775808.0 && f < 9223372036854775808.0
+        fi = f.to_i64
+        c = fi <=> i
+        return c if c != 0
+        return 0 # exact integral float equals int (incl -0.0 == 0)
+      end
+      if f >= 9223372036854775808.0
+        return 1 # f > any Int64 (every Int64 < 2^63 <= f; if f==2^63, i<=MAX<f)
+      end
+      if f < -9223372036854775808.0
+        return -1
+      end
+      # Non-integral f in Int64 range: trunc toward zero
+      t = f.trunc.to_i64
+      if f > 0
+        # i <= t => i < f (f>i) ; i > t => i >= t+1 > f (f<i)
+        return i <= t ? 1 : -1
       else
-        li = l.is_a?(Bool) ? (l ? 1_i64 : 0_i64) : l.as(Int64)
-        ri = r.is_a?(Bool) ? (r ? 1_i64 : 0_i64) : r.as(Int64)
-        li <=> ri
+        # f<0 non-integral: t is ceil. i >= t => i > f (f<i) ; i < t => i < f (f>i)
+        return i >= t ? -1 : 1
       end
     end
 
@@ -5232,6 +6080,8 @@ module TrashPandaDB::SQL
         "(#{expr_to_sql(expr.left)}#{op}#{expr_to_sql(expr.right)})"
       when AST::BitNot
         "(~#{expr_to_sql(expr.expr)})"
+      when AST::UnaryNot
+        "(NOT #{expr_to_sql(expr.expr)})"
       when AST::IsNull
         expr.negated ? "(#{expr_to_sql(expr.expr)} IS NOT NULL)" : "(#{expr_to_sql(expr.expr)} IS NULL)"
       when AST::LikeExpr

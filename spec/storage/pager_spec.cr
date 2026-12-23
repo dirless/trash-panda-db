@@ -411,7 +411,9 @@ class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
       assert_equal big, tree2.search(big_key).not_nil!
       assert_equal "inline".to_slice, tree2.search("row-2".to_slice).not_nil!
 
-      # The next checkpoint relabels it without disturbing the rows.
+      # The next checkpoint relabels it (after effective-version advance,
+      # H-11) without disturbing the rows.
+      pager2.advance_effective_version!(TrashPandaDB::Storage::DB_VERSION)
       pager2.checkpoint
       assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
       pager2.close
@@ -439,6 +441,8 @@ class TrashPandaDBStoragePagerHeaderVersionTest < TPDBTest
       assert pager.wal.committed.empty?, "setup: nothing committed yet"
       wal_size_before = File.size("#{path}-wal")
       wal_bytes_before = File.read("#{path}-wal")
+      # H-11: restamp only after effective version advances (pages rewritten).
+      pager.advance_effective_version!(TrashPandaDB::Storage::DB_VERSION)
       pager.checkpoint
       assert_equal TrashPandaDB::Storage::DB_VERSION, header_version(path)
       assert_equal TrashPandaDB::Storage::DB_VERSION, pager.stamped_version
@@ -989,11 +993,10 @@ class TrashPandaDBStoragePagerFreeListTest < TPDBTest
     pager = TrashPandaDB::Storage::Pager.new(nil)
     a = pager.allocate_page
     pager.free_page(a)
-    pager.free_page(a)
-    # Pin current behaviour: a double free creates a self-cycle, which
-    # freelist_count detects (-1). Callers (BTree) must free each page once.
+    # M-13: double free is rejected instead of creating a self-cycle.
+    assert_raises_matching(DB::Error, /double free/) { pager.free_page(a) }
     assert_equal a, pager.free_list_head
-    assert_equal(-1_i64, pager.freelist_count)
+    assert_equal 1_i64, pager.freelist_count
   end
 
   def test_release_savepoint_after_free_keeps_page_on_free_list_through_commit_and_reopen

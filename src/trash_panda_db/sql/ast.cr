@@ -45,6 +45,12 @@ module TrashPandaDB::SQL
       def initialize(@op : Op, @left : Expr, @right : Expr); end
     end
 
+    # NOT expr (logical NOT, truthiness-based)
+    class UnaryNot < Expr
+      getter expr : Expr
+      def initialize(@expr : Expr); end
+    end
+
     # ~expr (bitwise NOT)
     class BitNot < Expr
       getter expr : Expr

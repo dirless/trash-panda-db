@@ -11,13 +11,11 @@ require "socket"
 # connection objects that carry only the URI; there is no persistent socket.
 #
 # Routing:
-#   SELECT / EXPLAIN / PRAGMA  → "query"  (linearisable read from leader)
+#   SELECT / EXPLAIN / PRAGMA / WITH ... SELECT  → "query" (linearisable read)
 #   Everything else            → "propose" (write, forwarded to leader)
 #
-# Transactions (BEGIN/COMMIT/ROLLBACK) are forwarded via "propose". Multi-
-# statement transactions work correctly as long as each propose reaches the
-# same leader — which holds since the leader serialises execution via its
-# internal mutex and writes are forwarded to it automatically.
+# Transactions are rejected: Raft proposals have no session identity, so
+# BEGIN/COMMIT/ROLLBACK cannot be isolated between clients.
 
 class TrashPandaDB::RaftDriver < DB::Driver
   MAX_REPLY_LINE_SIZE = 16 * 1024 * 1024
@@ -36,30 +34,31 @@ class TrashPandaDB::RaftDriver < DB::Driver
     end
 
     def perform_begin_transaction
-      _propose("BEGIN", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("transactions are not supported through the Raft driver")
     end
 
     def perform_commit_transaction
-      _propose("COMMIT", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("transactions are not supported through the Raft driver")
     end
 
     def perform_rollback_transaction
-      _propose("ROLLBACK", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("transactions are not supported through the Raft driver")
     end
 
     def perform_create_savepoint(name)
-      _propose("SAVEPOINT #{name}", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("savepoints are not supported through the Raft driver")
     end
 
     def perform_release_savepoint(name)
-      _propose("RELEASE SAVEPOINT #{name}", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("savepoints are not supported through the Raft driver")
     end
 
     def perform_rollback_savepoint(name)
-      _propose("ROLLBACK TO SAVEPOINT #{name}", [] of TrashPandaDB::SQL::Value)
+      raise ::DB::Error.new("savepoints are not supported through the Raft driver")
     end
 
     def do_close
+      super
     end
 
     def send_request(action : String, sql : String, args : Array(TrashPandaDB::SQL::Value)) : JSON::Any
@@ -81,7 +80,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
         end
       end
 
-      sock = TCPSocket.new(host, port, connect_timeout: 5.seconds)
+      sock = TCPSocket.new(host, port, connect_timeout: 5.seconds, dns_timeout: 2.seconds)
       # Must outlast the server-side forwarding chain: a request landing on
       # a follower waits for the leader (FORWARD_TIMEOUT, 30s) before its
       # reply comes back. See RaftNodeServer::CLIENT_HANDLING_BUDGET in
@@ -123,7 +122,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
       when Int64   then j.number(v)
       when Float64 then j.number(v)
       when String  then j.string(v)
-      when Bytes   then j.string(v.hexstring)
+      when Bytes   then j.object { j.field "type", "blob"; j.field "hex", v.hexstring }
       end
     end
   end
@@ -161,14 +160,38 @@ class TrashPandaDB::RaftDriver < DB::Driver
     end
 
     protected def do_close
+      super
     end
 
     private def select_action(sql : String) : String
-      s = sql.strip.upcase
-      (s.starts_with?("SELECT") || s.starts_with?("EXPLAIN") || s.starts_with?("PRAGMA")) ? "local_query" : "propose"
+      stmt = TrashPandaDB::SQL::Parser.new(TrashPandaDB::SQL::Lexer.new(sql).tokenize).parse rescue nil
+      case stmt
+      when TrashPandaDB::SQL::AST::Select, TrashPandaDB::SQL::AST::CompoundSelect,
+           TrashPandaDB::SQL::AST::WithSelect, TrashPandaDB::SQL::AST::Explain
+        "query"
+      when TrashPandaDB::SQL::AST::With
+        stmt.stmt.is_a?(TrashPandaDB::SQL::AST::Select) ||
+          stmt.stmt.is_a?(TrashPandaDB::SQL::AST::CompoundSelect) ||
+          stmt.stmt.is_a?(TrashPandaDB::SQL::AST::WithSelect) ? "query" : "propose"
+      when TrashPandaDB::SQL::AST::Pragma
+        arg = stmt.arg
+        read_only = arg.nil? || arg.empty? || stmt.name == "table_info" || stmt.name == "table_xinfo" ||
+          stmt.name == "index_list" || stmt.name == "index_info" || stmt.name == "foreign_key_list" ||
+          stmt.name == "database_list"
+        read_only ? "query" : "propose"
+      else
+        s = sql.strip.upcase
+        (s.starts_with?("SELECT") || s.starts_with?("EXPLAIN") || s.starts_with?("PRAGMA") || s.starts_with?("VALUES")) ? "query" : "propose"
+      end
     end
 
     private def json_to_value(v : JSON::Any) : TrashPandaDB::SQL::Value
+      if obj = v.as_h?
+        if obj["type"]?.try(&.as_s?) == "blob"
+          hex = obj["hex"]?.try(&.as_s?) || ""
+          return hex.hexbytes rescue nil.as(TrashPandaDB::SQL::Value)
+        end
+      end
       case v.raw
       when Nil     then nil.as(TrashPandaDB::SQL::Value)
       when Bool    then (v.as_bool ? 1_i64 : 0_i64).as(TrashPandaDB::SQL::Value)

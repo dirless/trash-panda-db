@@ -296,7 +296,10 @@ module TrashPandaDB::Storage
 
     private def self.encode_ordered_float(io : IO, val : Float64) : Nil
       io.write_byte(IDX_TAG_NUMBER)
-      write_ordered_bits(io, val.nan? ? Float64::INFINITY : val)
+      # Canonicalize -0.0 to 0.0 (they compare equal) and NaN to +Inf so
+      # equal values share one index key. Int64 0 encodes via 0.0 above.
+      v = val.nan? ? Float64::INFINITY : (val == 0.0 ? 0.0 : val)
+      write_ordered_bits(io, v)
     end
 
     private def self.write_ordered_bits(io : IO, val : Float64) : Nil

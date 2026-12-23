@@ -465,6 +465,35 @@ class RaftLogSnapshotInstallTest < TPDBTest
     end
   end
 
+  # Format 3 appends a CRC32 field to every entry line. A line whose CRC is
+  # wrong (torn write, bit-rot that keeps the JSON parseable) is skipped and
+  # the file rewritten without it, exactly like an unparseable line; the
+  # index-consistency check still guards every accepted entry.
+  def test_format3_lines_carry_crc32_and_bad_crc_is_dropped_on_reopen
+    log = RaftLog.new(tmp_dir)
+    log.append(1_i64, "op-1")
+    log.append(1_i64, "op-2")
+    log.append(1_i64, "op-3")
+    log.close
+
+    lines = File.read_lines(log_path)
+    assert_equal RaftLog::LOG_FORMAT, JSON.parse(lines.first)["log_format"].as_i
+    assert_match(/,"crc":"[0-9a-f]{8}"\}$/, lines[1])
+
+    # Corrupt the SQL of entry 2 without fixing its CRC: still valid JSON,
+    # wrong checksum. Reopen must drop it (and heal the file) rather than
+    # replay altered SQL.
+    corrupted = lines.map { |l| l.gsub("op-2", "op-X") }
+    File.write(log_path, corrupted.join("\n") + "\n")
+
+    reopened = RaftLog.new(tmp_dir)
+    assert_equal 1, reopened.last_index # op-3 skipped too: index check would
+    # misplace it after the dropped op-2, so it is dropped as torn as well.
+    reopened.close
+    healed = File.read_lines(log_path)
+    refute healed.join("\n").includes?("op-X")
+  end
+
   def test_a_newer_log_format_raises_instead_of_being_guessed_at
     header = %({"type":"sentinel","term":2,"index":10,"sql":"","log_format":99})
     File.write(log_path, header + "\n")

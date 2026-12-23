@@ -7,6 +7,9 @@ class TrashPandaDB::Driver < DB::Driver
     # across connections (e.g., pool_spec multi-fiber writes).
     @shared_db : SQL::Database
     @pager : Storage::Pager
+    @open_connections : Int32 = 0
+    @closed : Bool = false
+    @owner_mu : Mutex = Mutex.new
 
     def initialize(@options : ::DB::Connection::Options, @uri : URI)
       # Extract file path from URI
@@ -22,7 +25,18 @@ class TrashPandaDB::Driver < DB::Driver
     end
 
     def build : ::DB::Connection
-      TrashPandaDB::Connection.new(@options, @uri, @shared_db, @pager)
+      @owner_mu.synchronize { @open_connections += 1 }
+      TrashPandaDB::Connection.new(@options, @uri, @shared_db, @pager, -> { connection_closed })
+    end
+
+    def connection_closed : Nil
+      should_close = @owner_mu.synchronize do
+        @open_connections -= 1 if @open_connections > 0
+        @open_connections == 0 && !@closed && (@closed = true)
+      end
+      return unless should_close
+      @shared_db.flush_and_checkpoint rescue nil
+      @pager.close rescue nil
     end
   end
 

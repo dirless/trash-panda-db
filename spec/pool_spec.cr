@@ -29,5 +29,64 @@ class DbPoolTest < TPDBTest
       refute_equal rows.map(&.[1]).sort, rows.map(&.[1])
     end
   end
+
+  def test_sequential_queries_reuse_single_connection
+    with_db "#{DB_FILENAME}?max_pool_size=1" do |db|
+      assert_equal 1, db.scalar("SELECT 1")
+      assert_equal 2, db.scalar("SELECT 2")
+    end
+  end
+end
+
+# C-06 residual: pooled connections share one SQL::Database, so a second
+# connection must not be able to BEGIN over, COMMIT, or ROLLBACK another
+# connection's managed transaction. The first connection's commit must
+# settle only its own work; the second connection's attempt to transact
+# while the first is open must raise (instead of nesting and having its
+# commit clear both frames).
+class DbPoolTransactionIsolationTest < TPDBTest
+  def test_second_connection_cannot_transact_over_another_connections_transaction
+    with_db "#{DB_FILENAME}?max_pool_size=2" do |db|
+      db.exec "CREATE TABLE items (n INTEGER)"
+
+      db.transaction do |tx1|
+        tx1.connection.exec "INSERT INTO items VALUES (1)"
+        # A second, simultaneously checked-out connection tries to begin
+        # its own transaction and commit: both must be refused while the
+        # first transaction is open. (db.transaction on this pool would
+        # block on checkout in a single-fiber test, so check out the
+        # second connection explicitly.)
+        conn2 = db.checkout
+        begin
+          assert_raises_matching(DB::Error, /another connection/) do
+            conn2.transaction { |tx2| tx2.connection.exec "INSERT INTO items VALUES (2)" }
+          end
+        ensure
+          conn2.release
+        end
+        tx1.connection.exec "INSERT INTO items VALUES (3)"
+      end
+
+      # Only the owner transaction's rows committed.
+      rows = db.query_all "SELECT n FROM items ORDER BY n", as: {Int32}
+      assert_equal [1, 3], rows
+    end
+  end
+
+  def test_owner_commit_and_rollback_still_work_sequentially
+    with_db "#{DB_FILENAME}?max_pool_size=2" do |db|
+      db.exec "CREATE TABLE items (n INTEGER)"
+      db.transaction { |tx| tx.connection.exec "INSERT INTO items VALUES (1)" }
+      begin
+        db.transaction do |tx|
+          tx.connection.exec "INSERT INTO items VALUES (2)"
+          raise "boom"
+        end
+      rescue
+      end
+      rows = db.query_all "SELECT n FROM items ORDER BY n", as: {Int32}
+      assert_equal [1], rows
+    end
+  end
 end
 

@@ -37,7 +37,7 @@ module TrashPandaDB::Storage
     def self.migrate_v1_file(path : String) : Result
       raise DB::Error.new("no such file: #{path}") unless File.exists?(path)
 
-      page_count, payload = read_v1_payload(path)
+      _page_count, payload = read_v1_payload(path)
       parsed = parse_v1_payload(payload)
 
       tmp_path = "#{path}.migrate-tmp"
@@ -49,8 +49,37 @@ module TrashPandaDB::Storage
         raise ex
       end
 
-      File.delete("#{path}-wal") rescue nil
-      File.rename(tmp_path, path)
+      # H-17: install new main file (with its WAL already checkpointed away
+      # by write_current_format+close) BEFORE deleting the old WAL.  A crash
+      # before the unlink leaves a stale v1 WAL beside a v7 main file; the
+      # new WAL replay validates magic/CRC and the stale frames are from a
+      # different generation -- to avoid replaying them, checkpoint in
+      # write_current_format removed its own WAL, and we rename the new
+      # main first, fsync dir, then delete old WAL + fsync dir.  If a crash
+      # leaves the stale WAL, Pager open will replay v1-era frames whose
+      # CRCs (v4 layout differs) fail and are truncated -- but committed
+      # new-format frames could be clobbered.  Stronger: move stale WAL
+      # aside by rename to a .migrate-old name before installing, fsync,
+      # then delete after install.  Rename is atomic; crash either side
+      # keeps one complete WAL under a known name.
+      wal_path = "#{path}-wal"
+      stale_wal = "#{path}.migrate-old-wal"
+      File.delete(stale_wal) rescue nil
+      had_wal = File.exists?(wal_path)
+      File.rename(wal_path, stale_wal) if had_wal
+      Durability.fsync_dir(path) if had_wal
+      begin
+        File.rename(tmp_path, path)
+        Durability.fsync_dir(path)
+      rescue ex
+        File.rename(stale_wal, wal_path) rescue nil
+        Durability.fsync_dir(path) rescue nil
+        raise ex
+      end
+      # New DB installed durably; drop its (empty, checkpointed) WAL if any
+      # was recreated, then the stale generation.
+      File.delete(wal_path) rescue nil
+      File.delete(stale_wal) rescue nil
       Durability.fsync_dir(path)
       result
     end
@@ -79,6 +108,12 @@ module TrashPandaDB::Storage
 
       pages = Hash(UInt32, Bytes).new
       file_page_count = IO::ByteFormat::LittleEndian.decode(UInt32, header[DB_PGCOUNT_OFFSET, 4])
+      max_pages_from_size = raw.bytesize > DB_HEADER_SIZE ? ((raw.bytesize - DB_HEADER_SIZE + PAGE_SIZE - 1) // PAGE_SIZE).to_u32 : 0_u32
+      if file_page_count > max_pages_from_size && file_page_count > 4096_u32
+        raise DB::Error.new("corrupt v1 file: header claims #{file_page_count} pages but file holds #{max_pages_from_size} pages")
+      end
+      file_page_count = max_pages_from_size if file_page_count > max_pages_from_size
+      raise DB::Error.new("corrupt v1 file: page count #{file_page_count} exceeds resource limit") if file_page_count > 1_000_000_u32
       append_file_pages(pages, raw, file_page_count)
 
       page_count = file_page_count
@@ -116,11 +151,14 @@ module TrashPandaDB::Storage
     # frames ever overlaid the main file.
     private def self.apply_v1_wal(pages : Hash(UInt32, Bytes), wal_path : String) : UInt32
       highest = 0_u32
+      if File.size(wal_path) > 0 && File.size(wal_path) < V1_WAL_HEADER_SIZE
+        raise DB::Error.new("corrupt v1 WAL: nonempty file shorter than the #{V1_WAL_HEADER_SIZE}-byte header")
+      end
       File.open(wal_path) do |f|
         next highest if f.size < V1_WAL_HEADER_SIZE
         header = Bytes.new(8)
         f.read_fully?(header)
-        next highest unless String.new(header) == WAL_MAGIC
+        raise DB::Error.new("corrupt v1 WAL: bad magic") unless String.new(header) == WAL_MAGIC
         f.seek(V1_WAL_HEADER_SIZE)
 
         pending = Hash(UInt32, Bytes).new
@@ -130,6 +168,7 @@ module TrashPandaDB::Storage
           f.read_fully?(fh)
           page_no = IO::ByteFormat::LittleEndian.decode(UInt32, fh[0, 4])
           flags = IO::ByteFormat::LittleEndian.decode(UInt32, fh[4, 4])
+          raise DB::Error.new("corrupt v1 WAL: frame page #{page_no} exceeds resource limit") if page_no > 1_000_000_u32
           data = Bytes.new(PAGE_SIZE.to_i)
           f.read_fully?(data)
           next if page_no == 0

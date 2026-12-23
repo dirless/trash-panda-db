@@ -159,7 +159,7 @@ class AggregateMultiColTest < TPDBTest
       db.exec "INSERT INTO t (v) VALUES (10)"
       db.exec "INSERT INTO t (v) VALUES (20)"
       rows = db.query_all("SELECT COUNT(*), SUM(v) FROM t LIMIT 0", as: {Int64, Int64})
-      assert_equal [{2_i64, 30_i64}], rows
+      assert_equal [] of {Int64, Int64}, rows
     end
   end
 

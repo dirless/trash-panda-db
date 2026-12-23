@@ -432,9 +432,10 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       pager.write_page(1_u32, page)
       pager.commit
 
-      result = TrashPandaDB::Storage::Catalog.load(pager)
-      assert_equal 0, result[:tables].size
-      assert_equal 0, result[:indexes].size
+      # H-18: unexpected catalog type is corruption, not an empty catalog.
+      assert_raises_matching(DB::Error, /corrupt catalog/) do
+        TrashPandaDB::Storage::Catalog.load(pager)
+      end
     end
   end
 
@@ -510,7 +511,7 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       pager.write_page(first_cont, cont)
       pager.commit
 
-      assert_raises_matching(DB::Error, /corrupt catalog: continuation page #{first_cont} has type byte/) do
+      assert_raises_matching(DB::Error, /corrupt catalog/) do
         TrashPandaDB::Storage::Catalog.load(pager)
       end
     end
@@ -529,7 +530,7 @@ class TrashPandaDBStorageCatalogTest < TPDBTest
       pager.commit
 
       table, root = make_table(pager, "only", 2)
-      assert_raises_matching(DB::Error, /corrupt catalog: continuation page #{first_cont} has type byte/) do
+      assert_raises_matching(DB::Error, /corrupt catalog/) do
         TrashPandaDB::Storage::Catalog.save(pager, {"only" => table},
           {"only" => TrashPandaDB::Storage::BTree.new(pager, root)})
       end

@@ -64,7 +64,9 @@ end
 # ── RPC ───────────────────────────────────────────────────────────────────────
 
 def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSON::Any
-  TCPSocket.open(host, port) do |sock|
+  sock = TCPSocket.new(host, port, connect_timeout: 5.seconds, dns_timeout: 2.seconds)
+  begin
+    sock.write_timeout = 5.seconds
     # Must outlast the server-side forwarding chain (see RaftNodeServer's
     # CLIENT_HANDLING_BUDGET = CLIENT_READ_TIMEOUT + FORWARD_TIMEOUT +
     # CLIENT_REPLY_WRITE_TIMEOUT = 45s in trashpandadb.cr): a write landing
@@ -85,6 +87,8 @@ def rpc(host : String, port : Int32, action : String, sql : String? = nil) : JSO
     end
     sock.puts req
     JSON.parse(read_bounded_line(sock, MAX_REPLY_LINE_SIZE).not_nil!)
+  ensure
+    sock.close rescue nil
   end
 rescue ex
   JSON.parse(%({"ok":false,"error":#{ex.message.to_json}}))
@@ -505,10 +509,44 @@ else
     nodes_ok = false
     puts "✗  All nodes agree (#{got} rows) but that exceeds all #{n_written + n_failed} attempted writes."
   elsif got == n_written
-    puts "✓  All #{addrs.size} nodes consistent: #{n_written} rows confirmed on every node."
+    # Verify acknowledged IDs directly; matching counts alone can hide an
+    # acknowledged loss offset by an unacknowledged committed write.
+    ref_addr = addrs.find { |a| counts[a]? == got }
+    verified = false
+    if ref_addr
+      r = rpc_addr(ref_addr, "local_query", "SELECT id FROM hammer ORDER BY id")
+      if r["ok"]?.try(&.as_bool)
+        actual_ids = r["rows"].as_a.map { |row| row.as_a.first.as_s }.to_set
+        missing = successful_ids.to_set - actual_ids
+        if missing.empty?
+          verified = true
+          puts "✓  All #{addrs.size} nodes consistent: #{n_written} acknowledged rows confirmed on every node."
+        else
+          nodes_ok = false
+          puts "✗  Acknowledged writes missing despite matching count: #{missing.size} (first: #{missing.to_a.sort.first(5).join(", ")})"
+        end
+      end
+    end
+    nodes_ok = false unless verified
   else
     extra = got - n_written
-    puts "✓  All #{addrs.size} nodes consistent: #{got} rows on every node (#{n_written} reported ok + #{extra} committed-but-unacked due to chaos)."
+    ref_addr = addrs.find { |a| counts[a]? == got }
+    verified = false
+    if ref_addr
+      r = rpc_addr(ref_addr, "local_query", "SELECT id FROM hammer ORDER BY id")
+      if r["ok"]?.try(&.as_bool)
+        actual_ids = r["rows"].as_a.map { |row| row.as_a.first.as_s }.to_set
+        missing = successful_ids.to_set - actual_ids
+        if missing.empty?
+          verified = true
+          puts "✓  All #{addrs.size} nodes consistent: #{got} rows on every node (#{n_written} reported ok + #{extra} committed-but-unacked due to chaos)."
+        else
+          nodes_ok = false
+          puts "✗  Acknowledged writes missing: #{missing.size} (first: #{missing.to_a.sort.first(5).join(", ")})"
+        end
+      end
+    end
+    nodes_ok = false unless verified
   end
 end
 

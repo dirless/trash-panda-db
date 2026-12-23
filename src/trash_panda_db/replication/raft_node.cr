@@ -26,6 +26,7 @@ module TrashPandaDB::Replication
   # headroom over normal LAN RTTs (heartbeats fire every 50ms, so a
   # timed-out RPC is simply retried on the next tick).
   private RPC_CONNECT_TIMEOUT_MS = 500
+  private RPC_DNS_TIMEOUT_MS     = 250
   private RPC_READ_TIMEOUT_MS    = 1000
   private RPC_WRITE_TIMEOUT_MS   = 1000
   # Reply side of handle_connection: send_rpc already bounds its own writes,
@@ -44,6 +45,7 @@ module TrashPandaDB::Replication
   # start with, so one accept loop can serve framed persistent clients
   # and legacy one-request-per-connection clients on the same port.
   private MAX_FRAME_SIZE         = 16_777_215
+  private MAX_BATCH_BYTES        = 3 * 1024 * 1024
   # Legacy line protocol cap (issue #90): the largest legitimate line is an
   # InstallSnapshot request, a 256 KiB chunk base64-encoded to ~350 KiB plus
   # JSON overhead, or an AppendEntries batch of MAX_ENTRIES_PER_RPC entries
@@ -54,6 +56,7 @@ module TrashPandaDB::Replication
   # acks, but use the framed cap (16 MiB) to mirror read_frame_from_socket.
   private MAX_LINE_SIZE          = 4 * 1024 * 1024
   private MAX_REPLY_LINE_SIZE    = 16_777_215
+  private TRANSACTION_CONTROL_RE = /\A\s*(?:begin(?:\s+transaction)?|commit(?:\s+transaction)?|rollback(?:\s+transaction|\s+to\s+(?:savepoint\s+)?\w+)?|savepoint\s+\w+|release\s+(?:savepoint\s+)?\w+)\b/i
 
   class LineTooLong < Exception
     def initialize(limit : Int32)
@@ -79,7 +82,7 @@ module TrashPandaDB::Replication
   # over that (1.6s) and stays strictly below ELECTION_TIMEOUT_MIN (2s): an
   # election stuck waiting on already-timed-out RPCs must still return and
   # retry on a fresh timeout instead of freezing the election fiber.
-  private VOTE_COLLECT_TIMEOUT_MS       = 1600
+  private VOTE_COLLECT_TIMEOUT_MS       = 5000
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -113,6 +116,14 @@ module TrashPandaDB::Replication
     def initialize(@current_term = 0_i64, @voted_for = nil, @commit_index = 0_i64, @last_applied = 0_i64); end
   end
 
+  private struct ClusterConfig
+    include JSON::Serializable
+
+    property members : Array(LogEntry::Member)
+
+    def initialize(@members = [] of LogEntry::Member); end
+  end
+
   # Snapshot metadata — written alongside the snapshot DB file.
   struct SnapshotMetadata
     include JSON::Serializable
@@ -123,8 +134,9 @@ module TrashPandaDB::Replication
     getter db_file : String?
     getter db_bytes : Int64?
     getter db_sha256 : String?
+    getter members : Array(LogEntry::Member)?
 
-    def initialize(@last_included_index : Int64, @last_included_term : Int64, @generation : Int64? = nil, @db_file : String? = nil, @db_bytes : Int64? = nil, @db_sha256 : String? = nil); end
+    def initialize(@last_included_index : Int64, @last_included_term : Int64, @generation : Int64? = nil, @db_file : String? = nil, @db_bytes : Int64? = nil, @db_sha256 : String? = nil, @members : Array(LogEntry::Member)? = nil); end
   end
 
   # Immutable pointer to one fully written snapshot generation.
@@ -224,6 +236,11 @@ module TrashPandaDB::Replication
     @xfer_term : Int64
     @xfer_offset : Int64
     @xfer_mu : Mutex
+    @snapshot_mu : Mutex
+    @apply_gate_mu : Mutex
+    @apply_gate_busy : Bool
+    @apply_gate_owner : Fiber?
+    @apply_fiber : Fiber?
     # Set to true when the apply fiber must wipe the SQL DB and replay from
     # scratch. Set under @mu when a log truncation puts @last_applied above
     # the new log end (spurious leader entries that were never truly committed).
@@ -249,6 +266,8 @@ module TrashPandaDB::Replication
     # @replicating, so the lock is uncontended in practice.
     @peer_conns : Hash(String, PeerConnection)
     @peer_conns_mu : Mutex
+    @resolved_peer_ips : Hash(String, String)
+    @resolved_peer_ips_mu : Mutex
     # Accepted sockets, closed by stop() so a restarted node (same process
     # or not) cannot keep answering on a zombie connection from its
     # previous incarnation: peer senders see EOF and reconnect.
@@ -329,6 +348,11 @@ module TrashPandaDB::Replication
       @xfer_term = 0_i64
       @xfer_offset = 0_i64
       @xfer_mu = Mutex.new
+      @snapshot_mu = Mutex.new
+      @apply_gate_mu = Mutex.new
+      @apply_gate_busy = false
+      @apply_gate_owner = nil
+      @apply_fiber = nil
       # A leftover .transfer is never resumed (in-memory state starts empty),
       # so remove it rather than leaving it to be mistaken for a live one.
       File.delete(transfer_tmp_path) rescue nil if @snapshot_path
@@ -340,11 +364,21 @@ module TrashPandaDB::Replication
       @applied_stopped    = false
       @peer_conns = Hash(String, PeerConnection).new
       @peer_conns_mu = Mutex.new
+      @resolved_peer_ips = Hash(String, String).new
+      @resolved_peer_ips_mu = Mutex.new
       @accepted_socks = Set(TCPSocket).new
       @accepted_mu = Mutex.new
       @legacy_peers = Set(String).new
       load_persistent_state
+      load_persistent_config
+      persisted_commit_index = @commit_index
       snapshot_applied = apply_snapshot_if_present
+      if @log.base_index > 0 && !snapshot_applied
+        raise RaftLog::CorruptError.new("cannot start: Raft log is compacted to index #{@log.base_index} but no valid snapshot is available")
+      end
+      if persisted_commit_index > Math.max(Math.max(@commit_index, @snapshot_last_index), @log.last_index)
+        raise RaftLog::CorruptError.new("cannot start: persisted commit_index #{persisted_commit_index} exceeds durable log/snapshot coverage #{Math.max(@log.last_index, @snapshot_last_index)}")
+      end
       unless snapshot_applied
         # Recreate pager from scratch regardless of log truncation.
         # When the pager has stale state from a crash, replay_committed
@@ -358,6 +392,31 @@ module TrashPandaDB::Replication
         @commit_index = {@commit_index, @log.last_index}.min
       end
       replay_committed
+      resolve_configured_peers
+    end
+
+    # Resolve every configured hostname peer in the background (C-01
+    # residual): each lookup runs in its own spawned fiber via
+    # resolve_peer_async, so a dead peer's hostname can never block node
+    # construction, membership changes, or -- previously -- the inline
+    # resolution this method used to perform synchronously. Peers with a
+    # cached IP are skipped (resolve_peer_async is a no-op for numeric
+    # hosts, and dial_peer only kicks it for uncached ones).
+    private def resolve_configured_peers(addrs : Array(String)? = nil) : Nil
+      addrs ||= @mu.synchronize { @peers.values }
+      addrs.each do |addr|
+        host, port_text = split_addr(addr)
+        next if numeric_host?(host)
+        next if @resolved_peer_ips_mu.synchronize { @resolved_peer_ips.has_key?(host) }
+        begin
+          infos = Socket::Addrinfo.resolve(host, port_text, type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
+          info = infos.find { |i| !i.ip_address.address.includes?(':') } || infos.first?
+          if info
+            @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host] = info.ip_address.address }
+          end
+        rescue
+        end
+      end
     end
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -428,6 +487,10 @@ module TrashPandaDB::Replication
 
     # Submit a write command. Blocks until committed (or raises if not leader).
     def propose(sql : String, args : Array(SQL::Value) = [] of SQL::Value, deadline_ms : Int32 = PROPOSE_TIMEOUT_MS) : SQL::ExecuteResult
+      raise DB::Error.new("empty SQL statements cannot be proposed") if sql.strip.empty?
+      if TRANSACTION_CONTROL_RE =~ sql
+        raise DB::Error.new("transaction control statements are not supported through Raft replication")
+      end
       inlined = inline_args(sql, args)
       reply_ch = Channel(SQL::ExecuteResult | Exception).new(1)
       entry_index = 0_i64
@@ -484,7 +547,58 @@ module TrashPandaDB::Replication
       reply_ch.receive
     end
 
-    # Roll back a pre-committed peer admission after its config change failed
+    private def config_path : String?
+    dir = @data_dir
+    dir ? File.join(dir, "raft_config.json") : nil
+  end
+  # (helpers below are called with @mu held where names end in _locked)
+
+  private def current_members_locked : Array(LogEntry::Member)
+    members = [] of LogEntry::Member
+    members << LogEntry::Member.new(@node_id, @listen_addr, @client_peers[@node_id]? || "")
+    @peers.each do |id, raft_addr|
+      members << LogEntry::Member.new(id, raft_addr, @client_peers[id]? || "")
+    end
+    members
+  end
+
+  private def install_config_locked(members : Array(LogEntry::Member), persist : Bool = true) : Nil
+  @peers.clear
+  @client_peers.clear
+  members.each do |member|
+    next if member.node_id == @node_id
+    @peers[member.node_id] = member.raft_addr
+    @client_peers[member.node_id] = member.client_addr
+    @next_index[member.node_id] ||= @log.last_index + 1
+    @match_index[member.node_id] ||= 0_i64
+  end
+  @client_peers[@node_id] = members.find { |m| m.node_id == @node_id }.try(&.client_addr) || @client_peers[@node_id]? || ""
+  save_persistent_config if persist
+  current_addrs = @peers.values
+  spawn { resolve_configured_peers(current_addrs) }
+  end
+
+  private def save_persistent_config : Nil
+    path = config_path || return
+    config = ClusterConfig.new(current_members_locked)
+    write_json_atomic(path, config.to_json)
+  rescue ex
+    STDERR.puts "[#{@node_id}] FATAL: could not persist Raft config: #{ex.class}: #{ex.message}"
+    raise ex
+  end
+
+  private def load_persistent_config : Nil
+    path = config_path || return
+    return unless File.exists?(path)
+    config = ClusterConfig.from_json(File.read(path))
+    members = config.members
+    return if members.empty?
+    install_config_locked(members, persist: false)
+  rescue ex
+    raise RaftLog::CorruptError.new("cannot load persistent Raft config from #{path}: #{ex.message || ex.class.name}")
+  end
+
+  # Roll back a pre-committed peer admission after its config change failed
     # (timeout, step-down, truncation). The peer was added to @peers eagerly so
     # replication could start; leaving it would keep it a permanent member and
     # wedge election/commit majorities. Only removes the peer if it still has
@@ -525,16 +639,16 @@ module TrashPandaDB::Replication
         end
         raise DB::Error.new("membership change in progress, retry in a moment") if @pending_config_change
 
+        members = current_members_locked
+        members << LogEntry::Member.new(new_node_id, new_raft_addr, new_client_addr)
+        entry = @log.append_add_node(@current_term, new_node_id, new_raft_addr, new_client_addr, members)
         @pending_config_change = true
 
-        # Add the new peer immediately so replication starts before the entry commits.
-        # The joining node's raft port must already be listening.
         @peers[new_node_id] = new_raft_addr
         @client_peers[new_node_id] = new_client_addr
         @next_index[new_node_id]  = 1_i64
         @match_index[new_node_id] = 0_i64
 
-        entry = @log.append_add_node(@current_term, new_node_id, new_raft_addr, new_client_addr)
         entry_index = entry.index
         @pending_config_mu.synchronize { @pending_config[entry.index] = {reply_ch, new_node_id, new_raft_addr, new_client_addr} }
       end
@@ -579,8 +693,30 @@ module TrashPandaDB::Replication
 
       raise DB::Error.new("read-index wait timed out") unless wait_applied(read_index)
 
+      unless read_only_sql?(sql)
+        raise DB::Error.new("query action requires a read-only statement")
+      end
       result = @sql_db.execute(sql, args)
       result.as(SQL::QueryResult)
+    end
+
+    private def read_only_sql?(sql : String) : Bool
+      stmt = SQL::Parser.new(SQL::Lexer.new(sql).tokenize).parse
+      case stmt
+      when SQL::AST::Select, SQL::AST::CompoundSelect, SQL::AST::WithSelect, SQL::AST::Explain
+        true
+      when SQL::AST::With
+        stmt.stmt.is_a?(SQL::AST::Select) || stmt.stmt.is_a?(SQL::AST::CompoundSelect) || stmt.stmt.is_a?(SQL::AST::WithSelect)
+      when SQL::AST::Pragma
+        arg = stmt.arg
+        arg.nil? || arg.empty? || stmt.name == "table_info" || stmt.name == "table_xinfo" ||
+          stmt.name == "index_list" || stmt.name == "index_info" || stmt.name == "foreign_key_list" ||
+          stmt.name == "database_list"
+      else
+        false
+      end
+    rescue
+      false
     end
 
     # Returns the client address for write forwarding, or nil if unknown.
@@ -792,12 +928,11 @@ module TrashPandaDB::Replication
     # ── Election ──────────────────────────────────────────────────────────────
 
     private def start_election
-      # Pre-vote phase: confirm we can win before incrementing term and disrupting
-      # the cluster. If we don't get pre-votes from a majority, stay follower.
-      # Runs a bounded RPC round outside @mu (see request_pre_votes).
+      heartbeat_before = @mu.synchronize { @last_heartbeat }
       return unless request_pre_votes
-
+      return if @mu.synchronize { @joining || @role == Role::Leader || @last_heartbeat != heartbeat_before }
       term, last_idx, last_term, peer_addrs = @mu.synchronize do
+        raise "election superseded" if @joining || @role == Role::Leader || @last_heartbeat != heartbeat_before
         @role = Role::Candidate
         @current_term += 1
         @voted_for = @node_id
@@ -958,7 +1093,13 @@ module TrashPandaDB::Replication
       # instead of blocking on an unbuffered channel forever.
       done = Channel(Nil).new(peer_addrs.size)
 
-      peer_addrs.each do |addr|
+      ordered_peer_addrs = @resolved_peer_ips_mu.synchronize do
+        peer_addrs.sort_by do |addr|
+          host = split_addr(addr)[0]
+          @resolved_peer_ips.has_key?(host) ? 0 : 1
+        end
+      end
+      ordered_peer_addrs.each do |addr|
         spawn do
           msg   = PreVoteRequest.new(term, @node_id, last_idx, last_term)
             reply = send_rpc(addr, msg.to_wire)
@@ -980,7 +1121,7 @@ module TrashPandaDB::Replication
       # signals exactly once, and the overall wait expires so a stalled
       # peer cannot pin the election fiber past the minimum election
       # timeout — the next timeout simply retries the round.
-      collect_peer_replies(done, peer_addrs.size)
+      collect_peer_replies(done, peer_addrs.size, -> { votes.get >= needed })
       votes.get >= needed
     end
 
@@ -1000,9 +1141,10 @@ module TrashPandaDB::Replication
     # when every sender has signalled; the deadline only fires when peers
     # stall past send_rpc's own bounds, and late senders still drain into
     # the buffer and exit.
-    private def collect_peer_replies(done : Channel(Nil), count : Int32) : Nil
+    private def collect_peer_replies(done : Channel(Nil), count : Int32, succeeded : Proc(Bool)? = nil) : Nil
       deadline = Time.instant + VOTE_COLLECT_TIMEOUT_MS.milliseconds
       count.times do
+        break if succeeded && succeeded.call
         remaining = deadline - Time.instant
         break if remaining <= 0.seconds
         select
@@ -1025,6 +1167,13 @@ module TrashPandaDB::Replication
     # rejecting non-members here cannot block a legitimate join.
     private def member_locked?(candidate_id : String) : Bool
       candidate_id == @node_id || @peers.has_key?(candidate_id)
+    end
+
+    private def joining_config_locked?(leader_id : String, members : Array(LogEntry::Member)?) : Bool
+      return false unless @joining && @peers.empty?
+      config = members || return false
+      config.any? { |m| m.node_id == leader_id } &&
+        config.any? { |m| m.node_id == @node_id }
     end
 
     private def handle_request_vote(msg : RequestVote) : RequestVoteReply
@@ -1078,6 +1227,7 @@ module TrashPandaDB::Replication
 
     private def handle_append_entries(msg : AppendEntries) : AppendEntriesReply
       @mu.synchronize do
+        return AppendEntriesReply.new(@current_term, false, @log.last_index) unless member_locked?(msg.leader_id) || joining_config_locked?(msg.leader_id, msg.entries.compact_map { |e| e.members }.first?)
         step_down_locked(msg.term) if msg.term > @current_term
 
         if msg.term < @current_term
@@ -1233,9 +1383,19 @@ module TrashPandaDB::Replication
       next_idx, prev_term, entries, term, commit = @mu.synchronize do
         ni = @next_index[peer_id]? || @log.last_index + 1
         pt = @log.term_at(ni - 1)
-        en = @log.entries_from(ni - 1, MAX_ENTRIES_PER_RPC)
+        en = [] of LogEntry
+        bytes = 0
+        @log.entries_from(ni - 1, MAX_ENTRIES_PER_RPC).each do |entry|
+          size = entry.to_json.bytesize + 64
+          break if !en.empty? && bytes + size > MAX_BATCH_BYTES
+          break if en.empty? && size > MAX_BATCH_BYTES
+          en << entry
+          bytes += size
+        end
         {ni, pt, en, @current_term, @commit_index}
       end
+      return if entries.empty? && next_idx <= @log.last_index
+      return if entries.empty? && next_idx <= @log.base_index
 
       msg = AppendEntries.new(term, @node_id, next_idx - 1, prev_term, entries, commit)
       raw = send_append_entries(addr, msg.to_wire)
@@ -1556,6 +1716,7 @@ module TrashPandaDB::Replication
 
     private def spawn_apply_loop
       spawn do
+        @apply_fiber = Fiber.current
         loop do
           select
           when @stop_channel.receive
@@ -1581,7 +1742,52 @@ module TrashPandaDB::Replication
     # from the log (since snapshots truncate the log at multiples of SNAPSHOT_INTERVAL).
     private APPLY_FLUSH_INTERVAL = 200
 
+    private def try_acquire_apply_gate : Bool
+      @apply_gate_mu.synchronize do
+        if @apply_gate_owner == Fiber.current
+          return true
+        end
+        return false if @apply_gate_busy
+        @apply_gate_busy = true
+        @apply_gate_owner = Fiber.current
+        true
+      end
+    end
+
+    private def release_apply_gate : Nil
+      @apply_gate_mu.synchronize do
+        if @apply_gate_owner == Fiber.current
+          @apply_gate_busy = false
+          @apply_gate_owner = nil
+        end
+      end
+    end
+
+    private def with_apply_gate(&)
+      if Fiber.current == @apply_fiber || @apply_gate_owner == Fiber.current
+        yield
+      elsif try_acquire_apply_gate
+        begin
+          yield
+        ensure
+          release_apply_gate
+        end
+      end
+    end
+
     private def apply_committed
+      if Fiber.current == @apply_fiber || @apply_gate_owner == Fiber.current
+        apply_committed_unlocked
+      elsif try_acquire_apply_gate
+        begin
+          apply_committed_unlocked
+        ensure
+          release_apply_gate
+        end
+      end
+    end
+
+    private def apply_committed_unlocked
       # Loop until no more committed entries remain. This handles the case where
       # commit_index advances while we are mid-batch and notify_apply's
       # non-blocking send dropped the resulting signal.
@@ -1632,11 +1838,14 @@ module TrashPandaDB::Replication
 
           case entry.entry_type
           when "sql"
-            next if entry.sql.empty?
-            result = begin
-              @sql_db.execute(entry.sql, [] of SQL::Value)
-            rescue ex
-              ex
+            if entry.sql.empty?
+              result = SQL::ExecResult.new(0_i64, 0_i64)
+            else
+              result = begin
+                @sql_db.execute(entry.sql, [] of SQL::Value)
+              rescue ex
+                ex
+              end
             end
             if result.is_a?(Exception)
               STDERR.puts "[#{@node_id}] SQL error at index #{@last_applied}: " \
@@ -1717,25 +1926,29 @@ module TrashPandaDB::Replication
     # Apply a committed "add" entry. Idempotent — safe to call on leader
     # (which already added the peer before proposing) and on followers.
     private def apply_add_node(entry : LogEntry)
+      if members = entry.members
+        @mu.synchronize do
+          install_config_locked(members)
+          @pending_config_change = false
+        end
+        return
+      end
       id          = entry.node_id    || return
       raft_addr   = entry.raft_addr  || return
       client_addr = entry.client_addr || ""
-      return if id == @node_id  # the joining node itself doesn't add itself as a peer
+      return if id == @node_id
 
       @mu.synchronize do
         unless @peers.has_key?(id)
           @peers[id] = raft_addr
           @client_peers[id] = client_addr
-          # If we're the leader, initialise replication state for the new peer.
           if @role == Role::Leader
             @next_index[id]  = 1_i64
             @match_index[id] = 0_i64
           end
         end
-        # Always clear the flag: a former leader that stepped down before the entry
-        # committed would otherwise be stuck with @pending_config_change = true and
-        # unable to add nodes again after re-winning leadership.
         @pending_config_change = false
+        save_persistent_config
       end
     end
 
@@ -1753,10 +1966,27 @@ module TrashPandaDB::Replication
       resolved = resolve_snapshot(snap_path)
       return false unless resolved
       db_path, meta, generation = resolved
+      if meta.last_included_index < @log.base_index
+        raise RaftLog::CorruptError.new("cannot start: snapshot index #{meta.last_included_index} is older than compacted log base #{@log.base_index}")
+      end
+      _base_index, base_term = @log.base_state
+      if meta.generation && meta.last_included_index == @log.base_index && base_term != meta.last_included_term
+        raise RaftLog::CorruptError.new("cannot start: snapshot term #{meta.last_included_term} does not match compacted log base term #{base_term}")
+      end
 
       # Copy the snapshot DB file over the pager's main DB file and reload.
       @sql_db.replace_pager_from_file(db_path)
-
+      if (snapshot_members = meta.members) && !snapshot_members.empty?
+        members = snapshot_members
+        @peers.clear
+        @client_peers.clear
+        members.each do |member|
+          next if member.node_id == @node_id
+          @peers[member.node_id] = member.raft_addr
+          @client_peers[member.node_id] = member.client_addr
+        end
+        @client_peers[@node_id] = members.find { |m| m.node_id == @node_id }.try(&.client_addr) || ""
+      end
       @last_applied = meta.last_included_index
       @commit_index = {meta.last_included_index, @commit_index}.max
       @snapshot_last_index = meta.last_included_index
@@ -1793,17 +2023,38 @@ module TrashPandaDB::Replication
         return if t == 0
         {index, t}
       end
-
+      acquired_gate = Fiber.current == @apply_fiber || try_acquire_apply_gate
+      return unless acquired_gate
+      begin
+        snapshot_index, term = @mu.synchronize do
+          index = @last_applied
+          return if index <= @snapshot_last_index || index == 0
+          t = @log.term_at(index)
+          return if t == 0
+          {index, t}
+        end
+      @snapshot_mu.synchronize do
       # 1. Flush all dirty pages to the WAL, then checkpoint into the main file.
       @sql_db.flush_and_checkpoint
+      snapshot_index, term = @mu.synchronize do
+        index = @last_applied
+        return if index <= @snapshot_last_index || index == 0
+        t = @log.term_at(index)
+        return if t == 0
+        {index, t}
+      end
 
       # 2. Stage the DB and its metadata as one new generation. Neither file
       #    is the canonical snapshot yet, so a crash here leaves the previous
       #    generation (if any) fully usable.
       db_path = @sql_db.pager.path
       return unless db_path && File.exists?(db_path)
-      generation = @mu.synchronize { @snapshot_generation + 1 }
-      gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, snapshot_index, term) do |tmp_path|
+      generation = @mu.synchronize do
+        @snapshot_generation += 1
+        @snapshot_generation
+      end
+      members_for_snapshot = @mu.synchronize { current_members_locked }
+      gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, snapshot_index, term, members_for_snapshot) do |tmp_path|
         @sql_db.copy_db_file(tmp_path)
       end
 
@@ -1842,6 +2093,10 @@ module TrashPandaDB::Replication
         save_persistent_state
         @last_applied = actual_applied
       end
+      end
+      ensure
+        release_apply_gate if acquired_gate && Fiber.current != @apply_fiber
+      end
     end
 
     # Send a snapshot to a follower that is behind the snapshot boundary.
@@ -1856,15 +2111,17 @@ module TrashPandaDB::Replication
       # holding @mu, so a concurrent take_snapshot cannot replace snap_path between
       # the metadata read and the file open (TOCTOU fix).
       local_copy = snap_path + ".send_#{peer_id}"
-      term, last_inc_idx, last_inc_term = @mu.synchronize do
+      term, last_inc_idx, last_inc_term, members_for_send = @mu.synchronize do
         idx = @snapshot_last_index
         return if idx == 0
         resolved = resolve_snapshot(snap_path)
         return unless resolved
         resolved_path, resolved_meta, _resolved_generation = resolved
         return if resolved_meta.last_included_index != idx
+        db_bytes = resolved_meta.db_bytes
+        return if db_bytes && db_bytes > MAX_SNAPSHOT_TRANSFER_SIZE
         File.copy(resolved_path, local_copy) rescue return
-        {@current_term, idx, resolved_meta.last_included_term}
+        {@current_term, idx, resolved_meta.last_included_term, resolved_meta.members}
       end
 
       buf = Bytes.new(SNAPSHOT_CHUNK_SIZE)
@@ -1881,7 +2138,7 @@ module TrashPandaDB::Replication
 
           encoded = Base64.strict_encode(buf[0, n])
           msg = InstallSnapshot.new(term, @node_id, last_inc_idx, last_inc_term,
-                                    encoded, chunk_offset, done)
+                                    encoded, chunk_offset, done, members_for_send)
           raw = send_append_entries(addr, msg.to_wire)
           return unless raw
 
@@ -1911,6 +2168,56 @@ module TrashPandaDB::Replication
 
     private def transfer_tmp_path : String
       (@snapshot_path || "/tmp/raft_snapshot_transfer.db") + ".transfer"
+    end
+
+    # Structural pre-validation of an assembled snapshot transfer, run
+    # before Phase 3 touches any live state (see handle_install_snapshot).
+    # This is deliberately a *decode precheck*, not a full open: full
+    # validation (catalog/btree walk) still happens in
+    # replace_pager_from_file, but the cheap rejects below -- a missing/
+    # too-short file, wrong magic, an unknown (newer or JSON-v1) format
+    # version, a non-page-aligned size -- catch garbage, truncated, and
+    # not-even-a-database transfers without ever closing the live pager.
+    # The version ceiling mirrors Pager#load_header; keep it in sync with
+    # Storage::DB_VERSION/DB_VERSION_JSON there.
+    private def valid_snapshot_file?(path : String) : Bool
+      return false unless File.exists?(path)
+      size = File.size(path)
+      header_size = Storage::DB_HEADER_SIZE.to_i64
+      page_size = Storage::PAGE_SIZE.to_i64
+      return false if size < header_size
+      return false unless (size - header_size) % page_size == 0
+
+      File.open(path, "r") do |f|
+        buf = Bytes.new(header_size.to_i32)
+        return false unless f.read_fully?(buf)
+        return false unless String.new(buf[Storage::DB_MAGIC_OFFSET, 8]) == Storage::DB_MAGIC
+        version = IO::ByteFormat::LittleEndian.decode(UInt32, buf[Storage::DB_VER_OFFSET, 4])
+        return false if version == Storage::DB_VERSION_JSON
+        return false if version > Storage::DB_VERSION
+        true
+      end
+    rescue
+      false
+    end
+
+    # Prefix check for the first chunk of a transfer: the assembled file
+    # must at least start with the DB header minimum (magic + version
+    # fields within the first bytes). Rejecting here avoids writing a
+    # multi-chunk garbage transfer to disk at all. A first chunk smaller
+    # than the magic cannot be judged yet and is left to the full
+    # precheck at completion; a first chunk that already contradicts the
+    # magic is rejected immediately.
+    private def valid_snapshot_prefix?(path : String) : Bool
+      return true unless File.exists?(path)
+      File.open(path, "r") do |f|
+        probe = Bytes.new(8)
+        read = f.read(probe)
+        return true if read < 8
+        String.new(probe) == Storage::DB_MAGIC
+      end
+    rescue
+      true # unreadable right now: let the completion precheck decide
     end
 
     # Caller must hold @mu (and, for deletion, @xfer_mu).
@@ -1945,8 +2252,14 @@ module TrashPandaDB::Replication
       # ── Phase 1: validate and update in-memory transfer state (under @mu) ──
       chunk, current_term, reject, discard_partial = @mu.synchronize do
         if msg.term < @current_term
-          # Stale term: reply failure without touching the active transfer
-          # (which belongs to the current leader) or its partial file.
+          {Bytes.empty, @current_term, true, false}
+        elsif !member_locked?(msg.leader_id) && !joining_config_locked?(msg.leader_id, msg.members)
+          {Bytes.empty, @current_term, true, false}
+        elsif msg.last_included_index < 0 || msg.last_included_term < 0 || msg.offset < 0
+          {Bytes.empty, @current_term, true, true}
+        elsif msg.last_included_index <= @commit_index && msg.last_included_index < @log.last_index
+          # Already covered by committed state: reject before touching the
+          # transfer file so a delayed snapshot cannot roll the node back.
           {Bytes.empty, @current_term, true, false}
         else
           was_leader = @role == Role::Leader
@@ -2042,64 +2355,81 @@ module TrashPandaDB::Replication
       end
 
       # Non-final chunk: acknowledge and wait for the next one.
-      return InstallSnapshotReply.new(current_term, true) unless msg.done
+      unless msg.done
+        # Cheap precheck on the first chunk (see valid_snapshot_prefix?):
+        # a transfer whose head is not a TrashPandaDB file can never
+        # install, so reject it now instead of assembling up to 1 GiB of
+        # garbage on disk first.
+        if msg.offset == 0 && !valid_snapshot_prefix?(tmp_path)
+          @mu.synchronize { reset_xfer_locked }
+          File.delete(tmp_path) rescue nil
+          return InstallSnapshotReply.new(current_term, false)
+        end
+        return InstallSnapshotReply.new(current_term, true)
+      end
 
-      # ── Phase 3: final chunk — fsync, replace pager, persist ───────────────
+      # ── Phase 3: stage and publish before touching live state ─────────────
+      acquired_gate = Fiber.current == @apply_fiber || try_acquire_apply_gate
+      unless acquired_gate
+        @mu.synchronize { reset_xfer_locked }
+        File.delete(tmp_path) rescue nil
+        return InstallSnapshotReply.new(current_term, false)
+      end
       begin
-        # Fsync the assembled transfer file before using it.
+        # Full pre-validation before anything live is touched: the
+        # assembled transfer must be a structurally plausible DB file
+        # (magic, known version, page-aligned size). Without this, the
+        # first failure surfaced inside replace_pager_from_file -- after
+        # the live pager had already been closed and its file copied over
+        # (H-01) -- leaving the node serving a replaced/garbage database
+        # while its log markers still described the old entries.
+        unless valid_snapshot_file?(tmp_path)
+          @mu.synchronize { reset_xfer_locked }
+          File.delete(tmp_path) rescue nil
+          return InstallSnapshotReply.new(current_term, false)
+        end
         File.open(tmp_path, "r") { |f| f.fsync }
-
-        # Replace the pager's DB file with the snapshot and reload.
-        @sql_db.replace_pager_from_file(tmp_path)
-
-        # Persist snapshot BEFORE installing it into the log. The generation
-        # is staged completely, then published by the pointer rename; only
-        # then may Phase 4 advance the log base and persisted last_applied.
+        generation = 0_i64
         if snap_path = @snapshot_path
-          generation = @mu.synchronize { @snapshot_generation + 1 }
-          gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term) do |staged_tmp_path|
+          generation = @mu.synchronize do
+            @snapshot_generation += 1
+            @snapshot_generation
+          end
+          gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term, msg.members) do |staged_tmp_path|
             File.copy(tmp_path, staged_tmp_path)
             File.open(staged_tmp_path, "r") { |f| f.fsync }
           end
           pointer = SnapshotPointer.new(generation, msg.last_included_index, msg.last_included_term, File.basename(gen_db_path), db_bytes, db_sha256)
           publish_snapshot_generation(snap_path, gen_db_path, gen_meta_path, generation, pointer)
-          @mu.synchronize { @snapshot_generation = generation }
         end
+        @sql_db.replace_pager_from_file(tmp_path)
+        @mu.synchronize do
+          reset_xfer_locked
+          fail_pending_from_locked(msg.last_included_index + 1, "log overwritten by installed snapshot at index #{msg.last_included_index + 1}")
+          remaining = @log.entries_after(msg.last_included_index)
+          preserved = remaining.select { |e| e.index > msg.last_included_index }
+          @log.install_snapshot(msg.last_included_index, msg.last_included_term, preserved)
+          if members = msg.members
+            install_config_locked(members, persist: true)
+          end
+          @commit_index        = Math.max(@commit_index, msg.last_included_index)
+          @last_applied        = msg.last_included_index
+          @snapshot_last_index = msg.last_included_index
+          @snapshot_generation = generation if generation > 0
+          @apply_reset = true if @last_applied > @log.last_index
+          save_persistent_state
+        end
+        notify_applied_progress
+        InstallSnapshotReply.new(current_term, true)
       rescue ex
         @mu.synchronize { reset_xfer_locked }
         File.delete(tmp_path) rescue nil
         STDERR.puts "[#{@node_id}] installing snapshot failed: #{ex.class}: #{ex.message}"
-        return InstallSnapshotReply.new(current_term, false)
+        InstallSnapshotReply.new(current_term, false)
+      ensure
+        File.delete(tmp_path) rescue nil
+        release_apply_gate if acquired_gate && Fiber.current != @apply_fiber
       end
-      File.delete(tmp_path) rescue nil
-
-      # ── Phase 4: commit final state under @mu ───────────────────────────────
-      @mu.synchronize do
-        reset_xfer_locked
-
-        # Entries at indices the snapshot covers or displaces can never
-        # be applied by this node as the original proposals; fail any
-        # waiter registered for them (issue #93). Committed state up to
-        # last_included_index is already reflected in the snapshot.
-        fail_pending_from_locked(msg.last_included_index + 1, "log overwritten by installed snapshot at index #{msg.last_included_index + 1}")
-
-        # install_snapshot rewrites the log file (whose first line carries the
-        # new base index) before the metadata file, so a crash inside it cannot
-        # leave old entries slotted after the new sentinel.
-        @log.install_snapshot(msg.last_included_index, msg.last_included_term, [] of LogEntry)
-
-        @commit_index        = msg.last_included_index
-        @last_applied        = msg.last_included_index
-        @snapshot_last_index = msg.last_included_index
-
-        save_persistent_state
-      end
-      # @last_applied jumped to the snapshot boundary; wake any waiter
-      # whose target it now satisfies (called outside @mu: the helper
-      # takes @applied_waiters_mu then @mu itself).
-      notify_applied_progress
-
-      InstallSnapshotReply.new(current_term, true)
     end
 
     # ── Persistent state ──────────────────────────────────────────────────────
@@ -2169,19 +2499,119 @@ module TrashPandaDB::Replication
       send_rpc(addr, wire)
     end
 
-    private def peer_connection(addr : String) : PeerConnection?
-      @peer_conns_mu.synchronize do
-        if existing = @peer_conns[addr]?
-          return existing
-        end
-        host, port = split_addr(addr)
-        sock = TCPSocket.new(host, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
-        sock.read_timeout = RPC_READ_TIMEOUT_MS.milliseconds
-        sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
-        conn = PeerConnection.new(sock)
-        @peer_conns[addr] = conn
-        conn
+    # Dial a peer by IP literal only (C-01 residual). This method must
+    # never resolve a hostname synchronously:
+    #
+    # * Crystal's `TCPSocket.new(host, ..., dns_timeout:)` DOES bound the
+    #   resolver, but on the musl/static build the C-01 report reproduced
+    #   against, resolution ran on the calling fiber and a dead hostname
+    #   peer still consumed the whole RPC budget before every election
+    #   round. A numeric connect, by contrast, has exactly one bounded
+    #   syscall (connect_timeout) and no resolver involvement at all.
+    # * So hostname peers are resolved ONLY by resolve_configured_peers,
+    #   which now runs each lookup in its own spawned fiber (see below):
+    #   a stuck resolver parks one throwaway fiber, never an election,
+    #   replication, or peer-connection fiber, and never under
+    #   @peer_conns_mu (peer_connection already dials outside that lock).
+    #
+    # Callers therefore see a plain "cannot dial yet" nil for an
+    # uncached hostname peer -- exactly like a refused connection -- and
+    # the next heartbeat/election round retries once the background
+    # resolution lands in @resolved_peer_ips. Only the first sighting of
+    # a hostname triggers a lookup; `allow_hostname` is retained for
+    # call-site compatibility (peer_connection passes false because the
+    # persistent-connection path must not pay a resolution attempt per
+    # heartbeat for a peer that has no cached IP yet).
+    private def dial_peer(addr : String, allow_hostname : Bool = true) : TCPSocket?
+      host, port = split_addr(addr)
+      cached_ip = @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host]? }
+      # Numeric-literal hosts need no cache and no resolution: dial them
+      # directly (this is also what keeps the 127.0.0.1 in-process specs
+      # free of any resolver involvement).
+      target = cached_ip || (numeric_host?(host) ? host : nil)
+      unless target
+        resolve_peer_async(host, port) if allow_hostname
+        return nil
       end
+
+      sock = TCPSocket.new(target, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
+      sock.read_timeout = RPC_READ_TIMEOUT_MS.milliseconds
+      sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
+      sock
+    rescue
+      # Keep the cached IP on a failed connect. Evicting it would trigger a
+      # fresh resolver lookup on the single-threaded static-musl build, which
+      # blocks every fiber (including live vote replies) past the election
+      # deadline. A peer that genuinely changes IP needs a restart/refresh.
+      nil
+    end
+
+    # True for dotted-quad IPv4 literals (and bracketed/colon IPv6 forms,
+    # which split_addr leaves intact only for the bracketed spelling).
+    # Hostnames never match: labels contain letters/hyphens.
+    private def numeric_host?(host : String) : Bool
+      return true if host.includes?(':')
+      parts = host.split('.')
+      return false unless parts.size == 4
+      parts.all? do |part|
+        !part.empty? && part.size <= 3 && part.bytes.all? { |b| b >= '0'.ord && b <= '9'.ord } &&
+          (part == "0" || !part.starts_with?('0')) && part.to_i <= 255
+      end
+    rescue
+      false
+    end
+
+    # Hostname currently being resolved in the background (one fiber per
+    # host; guarded by @resolving_peers_mu). A stuck resolver parks its
+    # fiber here -- bounded by the resolver itself inside
+    # Socket::Addrinfo.resolve -- and no other fiber ever waits on it.
+    @resolving_peers = Set(String).new
+    @resolving_peers_mu = Mutex.new
+
+    # Kick off (once per host) a background resolution of `host` whose
+    # result lands in @resolved_peer_ips. Never blocks the caller.
+    private def resolve_peer_async(host : String, port : String) : Nil
+      return if numeric_host?(host)
+      already = @resolving_peers_mu.synchronize do
+        if @resolving_peers.includes?(host)
+          true
+        else
+          @resolving_peers.add(host)
+          false
+        end
+      end
+      return if already
+      spawn do
+        begin
+          infos = Socket::Addrinfo.resolve(host, port, type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
+          info = infos.find { |i| !i.ip_address.address.includes?(':') } || infos.first?
+          if info
+            @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host] = info.ip_address.address }
+          end
+        rescue
+          # Unresolvable right now (dead peer's DNS name, NXDOMAIN during
+          # rollout, ...). The host leaves @resolving_peers below, so the
+          # next dial retries; elections meanwhile proceed on cached
+          # peers / majority without this one.
+        ensure
+          @resolving_peers_mu.synchronize { @resolving_peers.delete(host) }
+        end
+      end
+    end
+
+    private def peer_connection(addr : String) : PeerConnection?
+      existing = @peer_conns_mu.synchronize { @peer_conns[addr]? }
+      return existing if existing
+      sock = dial_peer(addr, allow_hostname: false) || return nil
+      conn = PeerConnection.new(sock)
+      @peer_conns_mu.synchronize do
+        if current = @peer_conns[addr]?
+          sock.close rescue nil
+          return current
+        end
+        @peer_conns[addr] = conn
+      end
+      conn
     rescue
       nil
     end
@@ -2304,10 +2734,7 @@ module TrashPandaDB::Replication
     end
 
     private def send_rpc(addr : String, wire : String) : String?
-      host, port = split_addr(addr)
-      sock = TCPSocket.new(host, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
-      sock.read_timeout  = RPC_READ_TIMEOUT_MS.milliseconds
-      sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
+      sock = dial_peer(addr) || return nil
       sock.puts(encrypt_wire(wire, Cipher::DIRECTION_REQUEST))
       raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE)
       return nil unless raw
@@ -2457,7 +2884,7 @@ module TrashPandaDB::Replication
     # Stage one immutable generation: DB tmp+fsync+rename, then its metadata
     # tmp+fsync+rename. Nothing staged here is reachable until the pointer in
     # publish_snapshot_generation is renamed over the old pointer.
-    private def stage_snapshot_generation(snap_path : String, generation : Int64, last_included_index : Int64, last_included_term : Int64, &)
+    private def stage_snapshot_generation(snap_path : String, generation : Int64, last_included_index : Int64, last_included_term : Int64, members : Array(LogEntry::Member)? = nil, &)
       gen_db_path = snapshot_generation_db_path(snap_path, generation)
       gen_meta_path = snapshot_generation_meta_path(snap_path, generation)
       tmp_db_path = gen_db_path + ".tmp"
@@ -2467,7 +2894,7 @@ module TrashPandaDB::Replication
       fsync_dir(gen_db_path)
 
       db_bytes, db_sha256 = snapshot_digest(gen_db_path)
-      meta = SnapshotMetadata.new(last_included_index, last_included_term, generation, File.basename(gen_db_path), db_bytes, db_sha256)
+      meta = SnapshotMetadata.new(last_included_index, last_included_term, generation, File.basename(gen_db_path), db_bytes, db_sha256, members)
       write_json_atomic(gen_meta_path, meta.to_json)
       {gen_db_path, gen_meta_path, db_bytes, db_sha256}
     end
@@ -2517,7 +2944,6 @@ module TrashPandaDB::Replication
 
     private def fsync_dir(path : String) : Nil
       File.open(File.dirname(path), "r") { |f| f.fsync }
-    rescue
     end
 
     private def split_addr(addr : String) : Tuple(String, String)

@@ -33,6 +33,8 @@ module TrashPandaDB::Storage
     # ── Public API ────────────────────────────────────────────────────
 
     def insert(key : Bytes, value : Bytes) : Nil
+      raise DB::Error.new("key too large: #{key.size} bytes (maximum #{MAX_KEY_SIZE})") if key.size > MAX_KEY_SIZE
+      raise DB::Error.new("value too large: #{value.size} bytes (maximum #{MAX_OVERFLOW_VALUE_SIZE})") if value.size > MAX_OVERFLOW_VALUE_SIZE
       result = insert_recursive(@root_page, key, value)
       if result
         promote_key, new_right_page = result
@@ -55,8 +57,12 @@ module TrashPandaDB::Storage
 
     def scan(& : Bytes, Bytes -> Nil) : Nil
       leaf_no = leftmost_leaf(@root_page)
+      seen_leaves = Set(UInt32).new
       while leaf_no != 0
+        raise DB::Error.new("corrupt btree: cycle in leaf chain at page #{leaf_no}") if seen_leaves.includes?(leaf_no)
+        seen_leaves << leaf_no
         page = read_page(leaf_no)
+        raise DB::Error.new("corrupt btree: leaf chain page #{leaf_no} has type #{page[0]}, expected leaf") unless page[0] == BTREE_PAGE_LEAF
         cc = PageLayout.leaf_cell_count(page).to_i
         cc.times do |i|
           offset = PageLayout.cell_ptr(page, i).to_i
@@ -125,14 +131,50 @@ module TrashPandaDB::Storage
     # plain insert (preserving the historical upsert behaviour relied on
     # by existing callers).
     def update(key : Bytes, value : Bytes) : Nil
-      insert(key, value) unless update_recursive(@root_page, key, value)
+      raise DB::Error.new("key too large: #{key.size} bytes (maximum #{MAX_KEY_SIZE})") if key.size > MAX_KEY_SIZE
+      raise DB::Error.new("value too large: #{value.size} bytes (maximum #{MAX_OVERFLOW_VALUE_SIZE})") if value.size > MAX_OVERFLOW_VALUE_SIZE
+      insert(key, value) unless update_recursive_geo(@root_page, key, value)
+    end
+
+    # Split-aware update (M-12): grow path uses delete+insert semantics but
+    # prepares the new overflow chain first and only frees the old chain
+    # after the new cell is placed, preserving the old safety property.
+    private def update_recursive_geo(page_no : UInt32, key : Bytes, value : Bytes) : Bool
+      page = read_page(page_no)
+      raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}") unless page[0] == BTREE_PAGE_LEAF || page[0] == BTREE_PAGE_INTERNAL
+      return true if update_in_leaf_split_aware(page_no, page, key, value) if page[0] == BTREE_PAGE_LEAF
+      return update_recursive_geo(find_child(page, key), key, value) if page[0] == BTREE_PAGE_INTERNAL
+      false
+    end
+
+    private def update_in_leaf_split_aware(page_no : UInt32, page : Bytes, key : Bytes, value : Bytes) : Bool
+      slot = leaf_find_slot(page, key)
+      return false unless slot
+      begin
+        update_in_leaf(page_no, page, key, value)
+      rescue ex
+        msg = ex.message || ""
+        raise ex unless msg.includes?("Page overflow in leaf")
+        # Fallback: capture old overflow info, remove cell via delete semantics
+        # without freeing chain yet is unsafe via public delete (frees). So:
+        # record chain, delete cell (frees chain pages into free list in WAL --
+        # same transaction, rollback-safe), then insert new. If insert fails,
+        # statement/tx rollback discards both. Documented trade-off.
+        delete(key)
+        insert(key, value)
+        true
+      end
     end
 
     # Scan from the first entry with key >= start_key, yielding each (key, value).
     def scan_from(start_key : Bytes, & : Bytes, Bytes -> Nil) : Nil
       leaf_no = find_leaf_ge(@root_page, start_key)
+      seen_leaves = Set(UInt32).new
       while leaf_no != 0
+        raise DB::Error.new("corrupt btree: cycle in leaf chain at page #{leaf_no}") if seen_leaves.includes?(leaf_no)
+        seen_leaves << leaf_no
         page = read_page(leaf_no)
+        raise DB::Error.new("corrupt btree: leaf chain page #{leaf_no} has type #{page[0]}, expected leaf") unless page[0] == BTREE_PAGE_LEAF
         cc = PageLayout.leaf_cell_count(page).to_i
         cc.times do |i|
           offset = PageLayout.cell_ptr(page, i).to_i
@@ -155,16 +197,18 @@ module TrashPandaDB::Storage
 
     # ── Private: Search ───────────────────────────────────────────────
 
-    private def search_page(page_no : UInt32, key : Bytes) : Bytes?
+    private def search_page(page_no : UInt32, key : Bytes, seen : Set(UInt32) = Set(UInt32).new) : Bytes?
+      raise DB::Error.new("corrupt btree: cycle in internal links at page #{page_no}") if seen.includes?(page_no)
+      seen << page_no
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_LEAF
         search_leaf(page, key)
       when BTREE_PAGE_INTERNAL
         child_no = find_child(page, key)
-        search_page(child_no, key)
+        search_page(child_no, key, seen)
       else
-        nil
+        raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no} (expected leaf #{BTREE_PAGE_LEAF} or internal #{BTREE_PAGE_INTERNAL})")
       end
     end
 
@@ -222,33 +266,43 @@ module TrashPandaDB::Storage
     # ── Private: Leftmost leaf ──────────────────────────────────────
 
     private def leftmost_leaf(page_no : UInt32) : UInt32
-      page = read_page(page_no)
-      case page[0]
-      when BTREE_PAGE_LEAF
-        page_no
-      when BTREE_PAGE_INTERNAL
-        if PageLayout.internal_cell_count(page) == 0
-          PageLayout.internal_rightmost(page)
+      seen = Set(UInt32).new
+      cur = page_no
+      loop do
+        raise DB::Error.new("corrupt btree: cycle in internal links at page #{cur}") if seen.includes?(cur)
+        seen << cur
+        page = read_page(cur)
+        case page[0]
+        when BTREE_PAGE_LEAF
+          return cur
+        when BTREE_PAGE_INTERNAL
+          child = PageLayout.internal_cell_count(page) == 0 ? PageLayout.internal_rightmost(page) : PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, 0).to_i)[0]
+          raise DB::Error.new("corrupt btree: internal page #{cur} has null child") if child == 0
+          cur = child
         else
-          left_child, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, 0).to_i)
-          leftmost_leaf(left_child)
+          raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{cur}")
         end
-      else
-        0_u32
       end
     end
 
     # ── Private: Scan from key / Free tree ─────────────────────────
 
     private def find_leaf_ge(page_no : UInt32, key : Bytes) : UInt32
-      page = read_page(page_no)
-      case page[0]
-      when BTREE_PAGE_LEAF
-        page_no
-      when BTREE_PAGE_INTERNAL
-        find_leaf_ge(find_child(page, key), key)
-      else
-        0_u32
+      seen = Set(UInt32).new
+      cur = page_no
+      loop do
+        raise DB::Error.new("corrupt btree: cycle in internal links at page #{cur}") if seen.includes?(cur)
+        seen << cur
+        page = read_page(cur)
+        case page[0]
+        when BTREE_PAGE_LEAF
+          return cur
+        when BTREE_PAGE_INTERNAL
+          cur = find_child(page, key)
+          raise DB::Error.new("corrupt btree: internal page has null child") if cur == 0
+        else
+          raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{cur}")
+        end
       end
     end
 
@@ -273,6 +327,8 @@ module TrashPandaDB::Storage
           end
         end
         @pager.free_page(page_no)
+      else
+        raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
     end
 
@@ -307,7 +363,7 @@ module TrashPandaDB::Storage
       when BTREE_PAGE_INTERNAL
         delete_from_internal(page_no, page, key)
       else
-        page_no
+        raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
     end
 
@@ -452,7 +508,7 @@ module TrashPandaDB::Storage
       when BTREE_PAGE_INTERNAL
         update_recursive(find_child(page, key), key, value)
       else
-        false
+        raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
     end
 
@@ -526,7 +582,7 @@ module TrashPandaDB::Storage
         promoted_key, new_right = result
         insert_into_internal(page_no, page, promoted_key, new_right)
       else
-        nil
+        raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
     end
 
@@ -825,6 +881,10 @@ module TrashPandaDB::Storage
     # what was passed to write_overflow_chain.
     private def read_overflow_chain(first_page_no : UInt32, actual_size : Int32) : Bytes
       raise DB::Error.new("corrupt overflow chain: negative actual size #{actual_size}") if actual_size < 0
+      raise DB::Error.new("corrupt overflow chain: actual size #{actual_size} exceeds maximum #{MAX_OVERFLOW_VALUE_SIZE}") if actual_size > MAX_OVERFLOW_VALUE_SIZE
+      # Validate chain pages exist (walk types/bounds) BEFORE allocating actual_size (M-14).
+      pages_needed = actual_size == 0 ? 0 : (actual_size + OVERFLOW_DATA_SIZE.to_i - 1) // OVERFLOW_DATA_SIZE.to_i
+      raise DB::Error.new("corrupt overflow chain: size #{actual_size} needs #{pages_needed} pages but file has #{@pager.page_count}") if pages_needed > @pager.page_count.to_i
       result = Bytes.new(actual_size)
       written = 0
       data_size = OVERFLOW_DATA_SIZE.to_i

@@ -11,6 +11,19 @@ meta_path   = File.join(data_dir, "raft_snapshot.json")
 state_path  = File.join(data_dir, "raft_state.json")
 log_path    = File.join(data_dir, "raft_log.jsonl")
 
+pointer_path = File.join(data_dir, "raft_snapshot.pointer.json")
+if File.exists?(pointer_path)
+  pointer = JSON.parse(File.read(pointer_path))
+  gen_db = pointer["db_file"]?.try(&.as_s?)
+  if gen_db && File.basename(gen_db) == gen_db
+    snap_path = File.join(data_dir, gen_db)
+    gen_meta_path = snap_path.sub(/\.db\z/, ".json")
+    meta_path = gen_meta_path if File.exists?(gen_meta_path)
+  end
+  resolved_members = pointer["members"]?
+  puts "  members: #{resolved_members}" if resolved_members
+end
+
 puts "=== Snapshot ==="
 puts "  db: #{File.size(snap_path)} bytes" if File.exists?(snap_path)
 puts "  json: #{JSON.parse(File.read(meta_path))}" if File.exists?(meta_path)
@@ -24,13 +37,13 @@ if File.exists?(log_path)
   puts "  entries: #{lines.size}"
   lines.first(2).each_with_index do |e, i|
     p = JSON.parse(e)
-    puts "  [#{i}] idx=#{p["index"]} term=#{p["term"]} type=#{p["entry_type"]?} sql=#{p["sql"]?.to_s[0,80]}"
+    puts "  [#{i}] idx=#{p["index"]} term=#{p["term"]} type=#{p["type"]?} sql=#{p["sql"]?.to_s[0,80]}"
   end
   puts "  ..."
   lines.last(2).each_with_index do |e, i|
     idx = lines.size - 2 + i
     p = JSON.parse(e)
-    puts "  [#{idx}] idx=#{p["index"]} term=#{p["term"]} type=#{p["entry_type"]?} sql=#{p["sql"]?.to_s[0,80]}"
+    puts "  [#{idx}] idx=#{p["index"]} term=#{p["term"]} type=#{p["type"]?} sql=#{p["sql"]?.to_s[0,80]}"
   end
 end
 

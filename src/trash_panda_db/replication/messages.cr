@@ -128,7 +128,10 @@ module TrashPandaDB::Replication
     getter offset : Int64  # byte offset of this chunk in the snapshot file
     getter done : Bool     # true iff this is the last chunk
 
-    def initialize(@term, @leader_id, @last_included_index, @last_included_term, @data, @offset, @done); end
+    @[JSON::Field(emit_null: false)]
+    getter members : Array(LogEntry::Member)?
+
+    def initialize(@term, @leader_id, @last_included_index, @last_included_term, @data, @offset, @done, @members : Array(LogEntry::Member)? = nil); end
 
     def to_wire : String
       %({"type":"InstallSnapshot",) + to_json[1..]

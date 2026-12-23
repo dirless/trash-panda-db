@@ -18,6 +18,10 @@ module TrashPandaDB::Storage
     # committed).  The pager treats this as authoritative when present:
     # see Pager#load_header.
     getter committed_state : Tuple(UInt32, UInt32)?
+    getter committed_header : Tuple(Int64, Int32, Int32)?
+    getter committed_effective_version : UInt32?
+    getter poisoned : Bool
+    getter valid_end_offset : Int64
 
     # page_no → page bytes for the current (not yet committed) transaction
     getter dirty : Hash(UInt32, Bytes)
@@ -33,6 +37,10 @@ module TrashPandaDB::Storage
     def initialize(@path : String?)
       @committed = Hash(UInt32, Bytes).new
       @committed_state = nil
+      @committed_header = nil
+      @committed_effective_version = nil
+      @poisoned = false
+      @valid_end_offset = WAL_HEADER_SIZE.to_i64
       @dirty     = Hash(UInt32, Bytes).new
       @savepoints = Array(Tuple(String, Hash(UInt32, Bytes))).new
       @file      = nil.as(File?)
@@ -75,40 +83,71 @@ module TrashPandaDB::Storage
     # written even for an empty transaction when state is supplied, so an
     # allocate-only commit is durable too; with no state (legacy callers)
     # an empty commit remains a no-op.
-    def commit(page_count : UInt32? = nil, free_list_head : UInt32? = nil) : Nil
-      state = page_count && free_list_head ? {page_count.not_nil!, free_list_head.not_nil!} : nil
-      return if @dirty.empty? && state.nil?
-      if f = @file
-        # Write ALL dirty frames with flags=0
-        @dirty.each do |page_no, data|
-          write_frame(f, page_no, 0_u32, data)
-        end
-        # Write a commit sentinel frame with page_no=0, carrying the
-        # allocator state (untagged payload on legacy no-state commits).
-        # The payload stays a full PAGE_SIZE frame even though only the
-        # first 16 bytes are used: every frame (data or sentinel) is
-        # PAGE_SIZE bytes plus header/CRC, and replay locates frames by
-        # that fixed size and verifies the CRC over the whole payload.
-        # A header-only sentinel would need a new frame format version
-        # and a replay path that distinguishes it, for 4 KiB per commit.
-        sentinel = Bytes.new(PAGE_SIZE)
-        if st = state
-          IO::ByteFormat::LittleEndian.encode(st[0], sentinel[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
-          IO::ByteFormat::LittleEndian.encode(st[1], sentinel[WAL_COMMIT_STATE_FREELIST_OFFSET, 4])
-          WAL_COMMIT_STATE_MAGIC.to_slice.copy_to(sentinel[WAL_COMMIT_STATE_MAGIC_OFFSET, 8])
-        end
-        write_frame(f, 0_u32, WAL_FRAME_COMMIT, sentinel)
-        f.flush
-        Durability.fdatasync(f)
+    def commit(page_count : UInt32? = nil, free_list_head : UInt32? = nil,
+               user_version : Int64? = nil, application_id : Int32? = nil, schema_version : Int32? = nil,
+               effective_version : UInt32? = nil) : Nil
+      raise IO::Error.new("WAL is poisoned after a failed commit; reopen the database to recover") if @poisoned
+      header_state = nil
+      if !user_version.nil? && !application_id.nil? && !schema_version.nil?
+        header_state = {user_version.not_nil!, application_id.not_nil!, schema_version.not_nil!}
       end
-      # Promote ALL dirty pages to committed. Savepoints end with the
-      # transaction: keeping them would resurrect pre-commit pages into a
-      # fresh @dirty on a later pop (mirrors the pager clearing its
-      # allocator snapshots in Pager#commit).
+      eff = effective_version || page_count
+      state = page_count && free_list_head ? {page_count.not_nil!, free_list_head.not_nil!} : nil
+      return if @dirty.empty? && state.nil? && header_state.nil? && effective_version.nil?
+      if f = @file
+        start_pos = @valid_end_offset
+        begin
+          f.seek(start_pos)
+          @dirty.each do |page_no, data|
+            write_frame(f, page_no, 0_u32, data)
+          end
+          sentinel = Bytes.new(PAGE_SIZE)
+          if st = state
+            IO::ByteFormat::LittleEndian.encode(st[0], sentinel[WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
+            IO::ByteFormat::LittleEndian.encode(st[1], sentinel[WAL_COMMIT_STATE_FREELIST_OFFSET, 4])
+            WAL_COMMIT_STATE_MAGIC.to_slice.copy_to(sentinel[WAL_COMMIT_STATE_MAGIC_OFFSET, 8])
+          end
+          if hs = header_state
+            IO::ByteFormat::LittleEndian.encode(hs[0], sentinel[WAL_COMMIT_STATE2_USER_VERSION_OFFSET, 8])
+            IO::ByteFormat::LittleEndian.encode(hs[1], sentinel[WAL_COMMIT_STATE2_APPLICATION_ID_OFFSET, 4])
+            IO::ByteFormat::LittleEndian.encode(hs[2], sentinel[WAL_COMMIT_STATE2_SCHEMA_VERSION_OFFSET, 4])
+            WAL_COMMIT_STATE2_MAGIC.to_slice.copy_to(sentinel[WAL_COMMIT_STATE2_MAGIC_OFFSET, 8])
+            IO::ByteFormat::LittleEndian.encode(eff || 0_u32, sentinel[WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+            flags2 = WAL_COMMIT_STATE2_FLAG_HEADER
+            flags2 |= WAL_COMMIT_STATE2_FLAG_EFFECTIVE if eff
+            IO::ByteFormat::LittleEndian.encode(flags2, sentinel[WAL_COMMIT_STATE2_FLAGS_OFFSET, 4])
+          elsif eff
+            WAL_COMMIT_STATE2_MAGIC.to_slice.copy_to(sentinel[WAL_COMMIT_STATE2_MAGIC_OFFSET, 8])
+            IO::ByteFormat::LittleEndian.encode(eff, sentinel[WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+            IO::ByteFormat::LittleEndian.encode(WAL_COMMIT_STATE2_FLAG_EFFECTIVE, sentinel[WAL_COMMIT_STATE2_FLAGS_OFFSET, 4])
+          end
+          write_frame(f, 0_u32, WAL_FRAME_COMMIT, sentinel)
+          f.flush
+          Durability.fdatasync(f)
+          @valid_end_offset = f.pos
+        rescue ex
+          begin
+            f.truncate(start_pos)
+            f.seek(start_pos)
+            f.flush
+            Durability.fdatasync(f)
+          rescue
+            @poisoned = true
+            raise ex
+          end
+          raise ex
+        end
+      end
       @dirty.each { |k, v| @committed[k] = v }
       @dirty.clear
       @savepoints.clear
       @committed_state = state if state
+      @committed_header = header_state if header_state
+      @committed_effective_version = eff if eff
+    end
+
+    def poison! : Nil
+      @poisoned = true
     end
 
     # Discard all dirty (uncommitted) writes.
@@ -155,6 +194,7 @@ module TrashPandaDB::Storage
         f.truncate(WAL_HEADER_SIZE.to_i64)
         @checksummed = true
         write_wal_header(f)
+        @valid_end_offset = WAL_HEADER_SIZE.to_i64
       end
     end
 
@@ -186,6 +226,7 @@ module TrashPandaDB::Storage
       # while we still know the WAL is brand new (write_wal_header fsyncs
       # the header itself).
       Durability.fsync_dir(path)
+      @valid_end_offset = WAL_HEADER_SIZE.to_i64
       @file = f
     end
 
@@ -230,6 +271,7 @@ module TrashPandaDB::Storage
       # replay would skip.  Without this, silent data loss follows.
       f.truncate(WAL_HEADER_SIZE.to_i64)
       write_wal_header(f)
+      @valid_end_offset = WAL_HEADER_SIZE.to_i64
     end
 
     # Replay committed frames from an existing WAL into @committed.
@@ -309,6 +351,26 @@ module TrashPandaDB::Storage
           else
             @committed_state = nil
           end
+          if String.new(data[WAL_COMMIT_STATE2_MAGIC_OFFSET, 8]) == WAL_COMMIT_STATE2_MAGIC
+            flags2 = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE2_FLAGS_OFFSET, 4])
+            if (flags2 & WAL_COMMIT_STATE2_FLAG_HEADER) != 0
+              @committed_header = {
+                IO::ByteFormat::LittleEndian.decode(Int64, data[WAL_COMMIT_STATE2_USER_VERSION_OFFSET, 8]),
+                IO::ByteFormat::LittleEndian.decode(Int32, data[WAL_COMMIT_STATE2_APPLICATION_ID_OFFSET, 4]),
+                IO::ByteFormat::LittleEndian.decode(Int32, data[WAL_COMMIT_STATE2_SCHEMA_VERSION_OFFSET, 4]),
+              }
+            else
+              @committed_header = nil
+            end
+            if (flags2 & WAL_COMMIT_STATE2_FLAG_EFFECTIVE) != 0
+              @committed_effective_version = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+            else
+              @committed_effective_version = nil
+            end
+          else
+            @committed_header = nil
+            @committed_effective_version = nil
+          end
           valid_end = f.pos
         else
           pending[page_no] = data
@@ -321,6 +383,7 @@ module TrashPandaDB::Storage
         f.flush
         f.fsync
       end
+      @valid_end_offset = valid_end
     end
 
     private def valid_frame_header?(page_no : UInt32, flags : UInt32) : Bool

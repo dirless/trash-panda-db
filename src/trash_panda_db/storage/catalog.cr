@@ -75,17 +75,27 @@ module TrashPandaDB::Storage
     # is missing, or whose next_page is outside the file, is corrupt: the
     # chain was aimed at a btree/free page or past the end.
     private def self.decode_cont_header(page : Bytes, page_no : UInt32, pager : Pager) : Tuple(UInt32, Int32)
-      if pager.stamped_version >= DB_VERSION_CATALOG_CONT
-        unless page[0] == BTREE_PAGE_CATALOG_CONT
-          raise corrupt("continuation page #{page_no} has type byte #{page[0]}, expected #{BTREE_PAGE_CATALOG_CONT} (catalog continuation)")
-        end
+      # Dual-format (H-11): typed pages carry BTREE_PAGE_CATALOG_CONT at [0];
+      # legacy (pre-v7) pages have next_page at [0..3].  Detect per page by
+      # the type byte, not solely by the stamped header: a WAL-only v7 write
+      # over a v6 header and a restamped v7 header over legacy pages both
+      # occur in crash windows.  Ambiguity: a legacy next_page whose low
+      # byte equals the type byte (next_page in 5, 261, ...) is misread
+      # typed; the bounds/next checks then either fail closed or, for
+      # next_page=5 (invalid as a catalog cont in practice here), raise.
+      # On balance per-page sniffing is strictly safer than header-only.
+      if page[0] == BTREE_PAGE_CATALOG_CONT
         next_page = LE.decode(UInt32, page[1, 4])
         if next_page != 0 && next_page > pager.page_count
           raise corrupt("continuation page #{page_no} points to page #{next_page} beyond end of file (#{pager.page_count} pages)")
         end
         {next_page, CONT_HDR_SIZE}
       else
-        {LE.decode(UInt32, page[0, 4]), 4}
+        next_page = LE.decode(UInt32, page[0, 4])
+        if next_page != 0 && next_page > pager.page_count
+          raise corrupt("continuation page #{page_no} points to page #{next_page} beyond end of file (#{pager.page_count} pages)")
+        end
+        {next_page, 4}
       end
     end
 
@@ -205,7 +215,12 @@ module TrashPandaDB::Storage
       return empty if pager.page_count < CATALOG_PAGE
 
       page = pager.read_page(CATALOG_PAGE)
-      return empty unless page[0] == BTREE_PAGE_CATALOG
+      if page[0] != BTREE_PAGE_CATALOG
+        # All-zero page 1 is a fresh/unwritten catalog (new DB); any other
+        # type byte is physical corruption (H-18) -- never silently empty.
+        return empty if page.all?(&.zero?)
+        raise corrupt("catalog page 1 has type byte #{page[0]}, expected #{BTREE_PAGE_CATALOG} (catalog)")
+      end
 
       table_count = LE.decode(UInt16, page[1, 2]).to_i
       next_np     = LE.decode(UInt32, page[3, 4])
@@ -260,6 +275,9 @@ module TrashPandaDB::Storage
       io.write_byte(schema.auto_pk ? 1_u8 : 0_u8)
       LE.encode(next_rowid, io)
       LE.encode(est_rows || -1_i64, io)
+      pk_names = schema.pk_col_names
+      io.write_byte(pk_names.size.to_u8)
+      pk_names.each { |n| write_name_byte(io, n, "primary key column") }
       schema.cols.each do |col|
         write_name_byte(io, col.name, "column name")
         write_name_byte(io, col.type_str, "column type")
@@ -314,6 +332,16 @@ module TrashPandaDB::Storage
         raw = decode_io(Int64, io)
         est_rows = raw >= 0 ? raw : nil
       end
+      persisted_pk_names = [] of String
+      if extended
+        pk_count = read_byte!(io).to_i
+        pk_count.times do
+          n = read_byte!(io).to_i
+          buf = Bytes.new(n)
+          read_fully!(io, buf)
+          persisted_pk_names << String.new(buf)
+        end
+      end
 
       cols = Array(SQL::ColSchema).new(col_count)
       col_count.times do
@@ -347,7 +375,7 @@ module TrashPandaDB::Storage
       if pk_idx_raw >= cols.size
         raise corrupt("table #{name.inspect} has pk_idx #{pk_idx_raw} with only #{cols.size} column(s)")
       end
-      pk_col_names = pk_idx_raw >= 0 ? [cols[pk_idx_raw].name] : [] of String
+      pk_col_names = persisted_pk_names.empty? ? (pk_idx_raw >= 0 ? [cols[pk_idx_raw].name] : [] of String) : persisted_pk_names
       schema = SQL::TableSchema.new(name, cols, pk_col_names)
       {name, schema, next_rowid, root_page, est_rows}
     end

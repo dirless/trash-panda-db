@@ -121,19 +121,26 @@ class RaftDriverRoutingTest < TPDBTest
   include RaftDriverSpecHelpers
   QUERY_OK = %({"ok":true,"cols":["v"],"rows":[[1]]})
 
-  def test_select_routes_to_local_query
+  def test_select_routes_to_query
     with_fake_raft_driver(QUERY_OK) do |db, server|
       db.query("SELECT v FROM t") { |rs| rs.move_next }
       db.query("  select v from t") { |rs| rs.move_next }
-      assert_equal ["local_query", "local_query"], server.actions
+      assert_equal ["query", "query"], server.actions
     end
   end
 
-  def test_explain_and_pragma_route_to_local_query
+  def test_cte_select_routes_to_query
+    with_fake_raft_driver(QUERY_OK) do |db, server|
+      db.query("WITH x(v) AS (SELECT 1 AS v) SELECT v FROM x") { |rs| rs.move_next }
+      assert_equal ["query"], server.actions
+    end
+  end
+
+  def test_explain_and_pragma_route_to_query
     with_fake_raft_driver(QUERY_OK) do |db, server|
       db.query("EXPLAIN SELECT v FROM t") { |rs| rs.move_next }
       db.query("PRAGMA table_info(t)") { |rs| rs.move_next }
-      assert_equal ["local_query", "local_query"], server.actions
+      assert_equal ["query", "query"], server.actions
     end
   end
 
@@ -283,7 +290,7 @@ class RaftDriverErrorTest < TPDBTest
       ex = assert_raises(DB::Error) { db.exec("INSERT INTO t VALUES (1)") }
       assert_match /Raft propose failed/, ex.to_s
       ex2 = assert_raises(DB::Error) { db.query("SELECT 1") { |rs| rs.move_next } }
-      assert_match /Raft local_query failed/, ex2.to_s
+      assert_match /Raft query failed/, ex2.to_s
     end
   end
 
@@ -339,7 +346,8 @@ class RaftDriverCoercionTest < TPDBTest
       assert_equal 11_i64, params[6].as_i64
       assert_in_delta 1.5, params[7].as_f, 0.0001
       assert_equal ts.to_rfc3339, params[8].as_s
-      assert_equal "de", params[9].as_s
+      assert_equal "blob", params[9]["type"].as_s
+      assert_equal "de", params[9]["hex"].as_s
     end
   end
 
@@ -379,46 +387,20 @@ end
 
 class RaftDriverTransactionTest < TPDBTest
   include RaftDriverSpecHelpers
-  def test_transaction_commands_propose_begin_commit_rollback
-    reply_for = ->(req : JSON::Any) do
-      case req["sql"].as_s
-      when "INSERT INTO t VALUES (1)" then %({"ok":true,"rows_affected":1,"last_id":1})
-      when "SELECT v FROM t"          then %({"ok":true,"cols":["v"],"rows":[[1]]})
-      else                                  %({"ok":true})
-      end
-    end
-    with_fake_raft_driver(reply_for) do |db, server|
-      db.transaction do |tx|
-        tx.connection.exec "INSERT INTO t VALUES (1)"
-        assert_equal 1, tx.connection.query_one("SELECT v FROM t", as: Int32)
-      end
-      begin
-        db.transaction { |tx| tx.connection.exec("INSERT INTO t VALUES (1)"); raise "boom" }
-      rescue
-      end
-      sqls = server.recorded.map { |r| r["sql"].as_s }
-      assert_equal ["BEGIN", "INSERT INTO t VALUES (1)", "SELECT v FROM t", "COMMIT",
-                    "BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"], sqls
-      assert server.actions.all? { |a| a == "propose" || a == "local_query" }
-      assert_equal "local_query", server.recorded[2]["action"].as_s
+  def test_transactions_are_rejected_instead_of_proposing_global_begin_commit
+    with_fake_raft_driver(%({"ok":true})) do |db, server|
+      ex = assert_raises(DB::Error) { db.transaction { |_| } }
+      assert_match /not supported/, ex.to_s
+      assert_empty server.recorded
     end
   end
 
-  def test_with_raft_node_transaction_round_trip
+  def test_with_raft_node_transaction_is_rejected
     with_driver_raft do |node, port|
       assert driver_raft_wait_leader(node)
       DB.open "trashpandaraft://127.0.0.1:#{port}" do |db|
-        db.exec "CREATE TABLE txr (id INTEGER PRIMARY KEY, v TEXT)"
-        db.transaction do |tx|
-          tx.connection.exec "INSERT INTO txr VALUES (1, 'committed')"
-        end
-        assert_equal "committed", db.query_one("SELECT v FROM txr WHERE id = 1", as: String)
-        # Rollback semantics over Raft are not asserted here: BEGIN/COMMIT/
-        # ROLLBACK are proposed as separate log entries, each applied by a
-        # fresh server fiber, so raw-transaction visibility (tracked by
-        # issuing fiber in sql/database.cr) does not hold across the wire.
-        # The fake-server test above pins that the driver still forwards
-        # BEGIN/COMMIT/ROLLBACK as proposes.
+        ex = assert_raises(DB::Error) { db.transaction { |_| } }
+        assert_match /not supported/, ex.to_s
       end
     end
   end

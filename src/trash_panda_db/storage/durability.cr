@@ -40,7 +40,8 @@ module TrashPandaDB::Storage
       {% if flag?(:win32) %}
         file.fsync
       {% else %}
-        LibC.fdatasync(file.fd)
+        rc = LibC.fdatasync(file.fd)
+        raise IO::Error.from_errno("fdatasync failed") if rc != 0
       {% end %}
     end
   end

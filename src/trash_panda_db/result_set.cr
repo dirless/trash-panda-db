@@ -87,12 +87,20 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   end
 
   def read(t : Int64?.class) : Int64?
+    col_idx = @col_idx
     val = read
     case val
     when Int64   then val
     when Nil     then nil
     when Float64 then val.to_i64
-    else nil
+    else
+      raise DB::ColumnTypeMismatchError.new(
+        context: "#{self.class}#read",
+        column_index: col_idx,
+        column_name: column_name(col_idx),
+        column_type: val.class.to_s,
+        expected_type: "Int64?"
+      )
     end
   end
 
@@ -123,12 +131,20 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   end
 
   def read(t : Float64?.class) : Float64?
+    col_idx = @col_idx
     val = read
     case val
     when Float64 then val
     when Int64   then val.to_f64
     when Nil     then nil
-    else nil
+    else
+      raise DB::ColumnTypeMismatchError.new(
+        context: "#{self.class}#read",
+        column_index: col_idx,
+        column_name: column_name(col_idx),
+        column_type: val.class.to_s,
+        expected_type: "Float64?"
+      )
     end
   end
 
@@ -138,6 +154,7 @@ class TrashPandaDB::ResultSet < DB::ResultSet
     val = read
     case val
     when String then val
+    when Bytes  then val.hexstring
     else
       raise DB::ColumnTypeMismatchError.new(
         context: "#{self.class}#read",
@@ -154,6 +171,7 @@ class TrashPandaDB::ResultSet < DB::ResultSet
     val = read
     case val
     when String then val
+    when Bytes  then val.hexstring
     when Nil    then nil
     else
       raise DB::ColumnTypeMismatchError.new(
@@ -232,7 +250,9 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   end
 
   private def parse_time(text : String) : Time
-    if text.includes?("+") || text.includes?(" -")
+    if text.ends_with?("Z") || (text.size > 19 && text[19] == '-' ) || (text.size > 19 && text[19] == '+')
+      Time::Format::RFC_3339.parse(text)
+    elsif text.includes?("+") || text.includes?(" -")
       Time.parse(text, TrashPandaDB::DATE_FORMAT_SUBSECOND_Z, TrashPandaDB::TIME_ZONE)
     elsif text.includes?(".")
       Time.parse(text, TrashPandaDB::DATE_FORMAT_SUBSECOND, location: TrashPandaDB::TIME_ZONE)
@@ -250,5 +270,6 @@ class TrashPandaDB::ResultSet < DB::ResultSet
   end
 
   protected def do_close
+    statement.release_from_result_set
   end
 end

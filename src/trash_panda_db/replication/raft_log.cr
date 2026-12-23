@@ -1,4 +1,5 @@
 require "json"
+require "digest/crc32"
 require "./log_entry"
 
 module TrashPandaDB::Replication
@@ -56,7 +57,17 @@ module TrashPandaDB::Replication
     # Bumped only when the layout of raft_log.jsonl changes.
     #   1 — bare entry lines, base index in raft_log_meta.json
     #   2 — the same entry lines preceded by a header line
-    LOG_FORMAT = 2
+    #   3 — every entry line carries a trailing `,"crc":"xxxxxxxx"` field: the
+    #       CRC32 (8 lowercase hex digits) of the entry JSON without that
+    #       field. A line whose CRC is missing or wrong in a format-3 file is
+    #       a torn/corrupted record: replay skips it (exactly like an
+    #       unparseable line) and rewrites the file without it, so a torn
+    #       tail healed by a crash can never be silently accepted as a valid
+    #       entry with altered SQL. Format 1/2 files need no CRC field and
+    #       are rewritten as format 3 on open; a format-3 file is NOT
+    #       downgraded by older builds (they refuse log_format > 2 rather
+    #       than guessing), so upgrading is a one-way door for the log file.
+    LOG_FORMAT = 3
 
     @base_index : Int64
     @base_term : Int64
@@ -171,19 +182,29 @@ module TrashPandaDB::Replication
       @mu.synchronize do
         idx = last_index_unlocked + 1
         entry = LogEntry.sql_entry(term, idx, sql)
+        begin
+          persist(entry)
+        rescue ex
+          rewrite_file rescue nil
+          raise CorruptError.new("failed to persist Raft log entry #{idx}: #{ex.message}")
+        end
         @entries << entry
-        persist(entry)
         entry
       end
     end
 
     # Append a membership-change entry and persist it.
-    def append_add_node(term : Int64, node_id : String, raft_addr : String, client_addr : String) : LogEntry
+    def append_add_node(term : Int64, node_id : String, raft_addr : String, client_addr : String, members : Array(LogEntry::Member)? = nil) : LogEntry
       @mu.synchronize do
         idx = last_index_unlocked + 1
-        entry = LogEntry.add_node(term, idx, node_id, raft_addr, client_addr)
+        entry = LogEntry.add_node(term, idx, node_id, raft_addr, client_addr, members)
+        begin
+          persist(entry)
+        rescue ex
+          rewrite_file rescue nil
+          raise CorruptError.new("failed to persist Raft log entry #{idx}: #{ex.message}")
+        end
         @entries << entry
-        persist(entry)
         entry
       end
     end
@@ -201,6 +222,8 @@ module TrashPandaDB::Replication
         end
 
         needs_sync = false
+        original_entries = @entries.dup
+        begin
         base_slot = (prev_index - @base_index).to_i32
         new_entries.each_with_index do |entry, i|
           slot = (base_slot + 1 + i).to_i32
@@ -219,6 +242,11 @@ module TrashPandaDB::Replication
           end
         end
         sync_file if needs_sync
+        rescue ex
+          @entries = original_entries
+          rewrite_file rescue nil
+          raise ex
+        end
         true
       end
     end
@@ -330,16 +358,22 @@ module TrashPandaDB::Replication
     private def replay(meta : RaftLogMeta?) : Bool
       path = @path.not_nil!
       needs_rewrite = false
+      truncated_tail = false
       format = 0
 
       if File.exists?(path)
         File.read_lines(path).each do |raw|
           line = raw.strip
           next if line.empty?
+          next if truncated_tail
 
           if format == 0
             if header = parse_log_header(line)
-              format = LOG_FORMAT
+              # parse_log_header leaves the on-disk version in @file_format:
+              # 2 = legacy unchecksummed file (rewrite as v3 on open);
+              # 3 = checksummed entries (verify every line's CRC below).
+              format = @file_format
+              needs_rewrite = true if format < LOG_FORMAT
               @base_index = header.base_index
               @base_term = header.base_term
               @entries = [LogEntry.new(@base_term, @base_index, "")]
@@ -354,12 +388,26 @@ module TrashPandaDB::Replication
             @entries = [LogEntry.new(@base_term, @base_index, "")]
           end
 
+          if format >= LOG_FORMAT && !valid_entry_crc?(line)
+            # Format-3 line with a missing/wrong CRC32: torn or corrupted
+            # record. Treat it exactly like an unparseable line below --
+            # skip it (later lines still carry the indices this slot
+            # expects, and the index check below still applies to every
+            # accepted entry) and rewrite the file to drop it. Verifying
+            # the CRC before parsing means bit-rot that leaves valid JSON
+            # with altered SQL is caught here instead of replayed.
+            needs_rewrite = true
+            truncated_tail = true
+            next
+          end
+
           entry = LogEntry.from_json(line) rescue nil
           if entry.nil?
             # Appends are fsynced in batches, so a crash can leave one
-            # partially written line. Skip it — the lines after it still carry
-            # the indices this slot expects — and rewrite the file to drop it.
+            # partially written line. Truncate the suffix so later records
+            # cannot be misplaced behind a dropped line.
             needs_rewrite = true
+            truncated_tail = true
             next
           end
 
@@ -389,7 +437,11 @@ module TrashPandaDB::Replication
       needs_rewrite || format == 0
     end
 
-    # The first line of a LOG_FORMAT 2 file, or nil for a line that is an entry
+    # On-disk version of the file currently being replayed (2 or 3 once a
+    # header was parsed); set by parse_log_header, read by replay.
+    @file_format : Int32 = 0
+
+    # The first line of a LOG_FORMAT 2+ file, or nil for a line that is an entry
     # (format-1 file). The header is sentinel-shaped, so its "index"/"term" are
     # the base index/term. A line that does not parse at all is left to
     # `replay`, which treats it as a torn record; a format this build does not
@@ -401,6 +453,7 @@ module TrashPandaDB::Replication
       if version > LOG_FORMAT
         raise CorruptError.new("raft_log.jsonl uses log format #{version}; this build reads up to #{LOG_FORMAT}")
       end
+      @file_format = version.to_i32
       RaftLogMeta.new(json["index"].as_i64, json["term"].as_i64)
     rescue ex : CorruptError
       raise ex
@@ -408,9 +461,44 @@ module TrashPandaDB::Replication
       nil
     end
 
+    # CRC32 (8 lowercase hex digits) of an entry's JSON without the crc
+    # field. The writers below produce exactly one shape --
+    # `<json-without-closing-brace>,"crc":"xxxxxxxx"}` -- so verification
+    # strips that fixed suffix rather than re-serializing (re-serialization
+    # would have to reproduce field order/escaping byte-for-byte).
+    private def entry_crc32(json_without_crc : String) : String
+      crc = Digest::CRC32.new
+      crc.update(json_without_crc.to_slice)
+      IO::ByteFormat::BigEndian.decode(UInt32, crc.final).to_s(16).rjust(8, '0')
+    end
+
+    # The on-disk line for an entry: its JSON with the CRC32 field appended
+    # before the closing brace.
+    private def entry_line(entry : LogEntry) : String
+      json = entry.to_json
+      body = json.ends_with?("}") ? json[0...-1] : json
+      %(#{body},"crc":"#{entry_crc32(json)}"})
+    end
+
+    # True iff `line` is `<body>,"crc":"xxxxxxxx"}` with a CRC32 matching
+    # `body`. Any other shape (no field, non-hex, truncated) is invalid.
+    private def valid_entry_crc?(line : String) : Bool
+      return false unless line.ends_with?("}")
+      suffix_size = 18
+      return false if line.bytesize <= suffix_size
+      body = line[0...-suffix_size]
+      suffix = line[-suffix_size..]
+      return false unless suffix.starts_with?(",\"crc\":\"") && suffix.ends_with?("\"}")
+      hex = suffix[8, 8]
+      return false unless hex.size == 8
+      hex == entry_crc32(body + "}")
+    rescue
+      false
+    end
+
     private def write_to_file(entry : LogEntry)
       if f = @file
-        f.puts(entry.to_json)
+        f.puts(entry_line(entry))
         f.flush
       end
     end
@@ -440,7 +528,7 @@ module TrashPandaDB::Replication
           file.puts(log_header_json)
           @entries.each_with_index do |e, i|
             next if i == 0  # the sentinel is the header line
-            file.puts(e.to_json)
+            file.puts(entry_line(e))
           end
           file.fsync
         end
@@ -474,7 +562,6 @@ module TrashPandaDB::Replication
 
     private def fsync_dir(path : String) : Nil
       File.open(File.dirname(path), "r") { |f| f.fsync }
-    rescue
     end
 
     # The metadata is derived from the log file, but a file we cannot parse

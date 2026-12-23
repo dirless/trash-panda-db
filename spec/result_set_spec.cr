@@ -38,6 +38,26 @@ class TrashPandaDBResultSetTest < TPDBTest
     end
   end
 
+  def test_nullable_numeric_reads_reject_type_mismatches
+    with_db do |db|
+      db.exec "CREATE TABLE vals (v TEXT)"
+      db.exec "INSERT INTO vals VALUES ('not-an-int')"
+      db.query("SELECT v FROM vals") do |rs|
+        assert rs.move_next
+        assert_raises(DB::ColumnTypeMismatchError) { rs.read(Int64?) }
+      end
+      db.query("SELECT v FROM vals") do |rs|
+        assert rs.move_next
+        assert_raises(DB::ColumnTypeMismatchError) { rs.read(Float64?) }
+      end
+      db.exec "INSERT INTO vals VALUES (NULL)"
+      db.query("SELECT v FROM vals WHERE v IS NULL") do |rs|
+        assert rs.move_next
+        assert_nil rs.read(Int64?)
+      end
+    end
+  end
+
   def test_reads_time_stored_in_text_fields_too
     with_db do |db|
       db.exec "CREATE TABLE test_table (test_date text)"
