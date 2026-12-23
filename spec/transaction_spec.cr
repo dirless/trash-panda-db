@@ -315,3 +315,39 @@ class TransactionsPersistenceTest < TPDBTest
     cleanup_tx
   end
 end
+
+class TransactionStrayRollbackTest < TPDBTest
+  def test_stray_rollback_raises_and_does_not_break_later_transaction
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES ('kept')"
+      assert_raises_matching DB::Error, /cannot rollback - no transaction is active/ do
+        db.exec "ROLLBACK"
+      end
+      assert_raises_matching DB::Error, /cannot commit - no transaction is active/ do
+        db.exec "COMMIT"
+      end
+      db.exec "BEGIN"
+      db.exec "DELETE FROM t"
+      db.exec "ROLLBACK"
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t").as(Int64)
+    end
+  end
+
+  def test_stray_release_and_rollback_to_do_not_break_later_transaction
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+      db.exec "INSERT INTO t (v) VALUES ('kept')"
+      assert_raises DB::Error do
+        db.exec "RELEASE SAVEPOINT nope"
+      end
+      assert_raises DB::Error do
+        db.exec "ROLLBACK TO nope"
+      end
+      db.exec "BEGIN"
+      db.exec "DELETE FROM t"
+      db.exec "ROLLBACK"
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t").as(Int64)
+    end
+  end
+end

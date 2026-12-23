@@ -57,6 +57,17 @@ class GroupByHavingBasicGroupByTest < TPDBTest
     end
   end
 
+  def test_max_and_min_over_three_values_per_group
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (1, 'a', 5)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (2, 'a', 7)"
+      db.exec "INSERT INTO t (id, g, v) VALUES (3, 'a', 9)"
+      assert_equal 9_i64, db.scalar("SELECT MAX(v) FROM t GROUP BY g").as(Int64)
+      assert_equal 5_i64, db.scalar("SELECT MIN(v) FROM t GROUP BY g").as(Int64)
+    end
+  end
+
   def test_avg_per_group
     with_mem_db do |db|
       db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, g TEXT, v INTEGER)"
