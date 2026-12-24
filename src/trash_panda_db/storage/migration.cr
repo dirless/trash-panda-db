@@ -35,9 +35,17 @@ module TrashPandaDB::Storage
     # Migrates the v1 file at `path` in place. Raises DB::Error (leaving the
     # original untouched) unless `path` is a v1 file with a parseable payload.
     def self.migrate_v1_file(path : String) : Result
+      # D-07: refuse a symlinked source (main or WAL) before any
+      # File.read/rename/delete below can be redirected through it.
+      # The swap renames/deletes are pathname-based by nature; the
+      # residual TOCTOU window is covered by the documented trust
+      # assumption that the DB directory is not attacker-writable
+      # (see Durability.verify_regular_file).
+      Durability.reject_symlink(path)
       raise DB::Error.new("no such file: #{path}") unless File.exists?(path)
 
       wal_path = "#{path}-wal"
+      Durability.reject_symlink(wal_path) if File.exists?(wal_path)
       stale_wal = "#{path}.migrate-old-wal"
       # Recover an interrupted swap: if the previous attempt renamed the v1
       # WAL aside but crashed before installing the new main file, put it back

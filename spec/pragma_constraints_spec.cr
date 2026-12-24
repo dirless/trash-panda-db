@@ -233,3 +233,109 @@ class PragmaConstraintsTest < TPDBTest
     delete_db_files(path)
   end
 end
+
+# Q-04: CHECK AST is cached on ColSchema like default_ast, and repeated
+# inserts/updates still enforce it correctly.
+class CheckAstCacheTest < TPDBTest
+  def test_check_ast_cached_on_col_schema_is_reused
+    col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false, nil, "x > 0")
+    first = col.check_ast
+    assert first.is_a?(TrashPandaDB::SQL::AST::BinOp)
+    assert_same first, col.check_ast
+  end
+
+  def test_check_ast_nil_without_check_sql
+    col = TrashPandaDB::SQL::ColSchema.new("x", "INTEGER", false)
+    assert_nil col.check_ast
+  end
+
+  def test_repeated_inserts_enforce_cached_check
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER CHECK (age > 0))"
+      db.exec "INSERT INTO t VALUES (1, 10)"
+      db.exec "INSERT INTO t VALUES (2, 20)"
+      assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (3, -1)" }
+      assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "UPDATE t SET age = 0 WHERE id = 1" }
+      assert_equal 2_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+end
+
+# Q-07: regenerated default_sql/check_sql (expr_to_sql/select_to_sql)
+# must quote keyword-colliding identifiers so the stored SQL re-parses.
+# Pre-fix, a keyword table inside a subquery in a CHECK was re-emitted
+# bare (FROM union) and every INSERT failed with "expected identifier,
+# got KwUnion"; a plain keyword column reference happened to re-parse
+# via keyword_as_ident? but is covered here for completeness.
+class KeywordQuotingRegenTest < TPDBTest
+  def test_keyword_column_check_round_trips
+    with_mem_db do |db|
+      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0))}
+      db.exec "INSERT INTO t VALUES (1, 10)"
+      assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (2, -1)" }
+      assert_equal 10_i64, db.scalar(%q{SELECT "union" FROM t WHERE id = 1})
+    end
+  end
+
+  def test_keyword_column_default_round_trips
+    with_mem_db do |db|
+      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "end" INTEGER DEFAULT 7)}
+      db.exec "INSERT INTO t (id) VALUES (1)"
+      assert_equal 7_i64, db.scalar(%q{SELECT "end" FROM t WHERE id = 1})
+    end
+  end
+
+  def test_keyword_table_in_check_subquery_round_trips
+    with_mem_db do |db|
+      db.exec %q{CREATE TABLE "union" (x INTEGER)}
+      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (EXISTS (SELECT 1 FROM "union")))}
+      # Table empty: CHECK correctly rejects (regenerated SQL re-parsed).
+      assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (1, 10)" }
+      db.exec %q{INSERT INTO "union" VALUES (1)}
+      db.exec "INSERT INTO t VALUES (1, 10)"
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+
+  def test_keyword_table_in_default_subquery_round_trips
+    with_mem_db do |db|
+      db.exec %q{CREATE TABLE "select" (x INTEGER)}
+      db.exec %q{INSERT INTO "select" VALUES (42)}
+      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER DEFAULT ((SELECT x FROM "select")))}
+      db.exec "INSERT INTO t (id) VALUES (1)"
+      assert_equal 42_i64, db.scalar("SELECT v FROM t WHERE id = 1")
+    end
+  end
+
+  def test_keyword_column_check_survives_catalog_round_trip
+    path = File.join(Dir.tempdir, "tpdb_q07_#{Process.pid}.tpdb")
+    delete_db_files(path)
+    begin
+      DB.open("trashpanda:#{path}") do |db|
+        db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0), "end" INTEGER DEFAULT 7)}
+        db.exec %q{INSERT INTO t (id, "union") VALUES (1, 10)}
+      end
+      # Reopen: check_sql/default_sql now come from the catalog and are
+      # re-parsed on every insert -- the exact Q-07 failure mode.
+      DB.open("trashpanda:#{path}") do |db|
+        db.exec %q{INSERT INTO t (id, "union") VALUES (2, 20)}
+        assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec %q{INSERT INTO t (id, "union") VALUES (3, -1)} }
+        assert_equal 7_i64, db.scalar(%q{SELECT "end" FROM t WHERE id = 1})
+      end
+    ensure
+      delete_db_files(path)
+    end
+  end
+
+  def test_plain_identifiers_stay_bare_in_regen
+    # The catalog spec pins the persisted bare form ("length(email) > 0");
+    # here the observable contract is that a plain-name CHECK still
+    # enforces on insert after regen.
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, age INTEGER CHECK (age > 0))"
+      db.exec "INSERT INTO t VALUES (1, 5)"
+      assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (2, -5)" }
+      assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
+    end
+  end
+end

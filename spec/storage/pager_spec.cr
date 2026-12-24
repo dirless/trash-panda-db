@@ -1020,3 +1020,51 @@ class TrashPandaDBStoragePagerFreeListTest < TPDBTest
     end
   end
 end
+
+# D-07: a symlinked DB/WAL path is refused before following it, and a
+# non-regular file (directory) named like a DB is refused by the fd check.
+# The full TOCTOU window in an attacker-writable directory cannot be
+# closed with Crystal's File.open (no O_NOFOLLOW); see
+# Durability.verify_regular_file for the trust assumption.
+class TrashPandaDBStoragePagerSymlinkTest < TPDBTest
+  def test_symlinked_db_path_is_refused
+    with_tmp_dir do |dir|
+      target = File.join(dir, "real.tpdb")
+      TrashPandaDB::Storage::Pager.new(target).close
+      link = File.join(dir, "link.tpdb")
+      File.symlink(target, link)
+      assert_raises_matching(DB::Error, /refusing to follow symlink/) do
+        TrashPandaDB::Storage::Pager.new(link)
+      end
+    end
+  end
+
+  def test_symlinked_wal_path_is_refused
+    with_tmp_dir do |dir|
+      target = File.join(dir, "real-wal")
+      File.write(target, "x")
+      link = File.join(dir, "link-wal")
+      File.symlink(target, link)
+      assert_raises_matching(DB::Error, /refusing to follow symlink/) do
+        TrashPandaDB::Storage::WAL.new(link)
+      end
+    end
+  end
+
+  def test_directory_named_as_db_is_refused_as_non_regular
+    with_tmp_dir do |dir|
+      sub = File.join(dir, "dbdir.tpdb")
+      FileUtils.mkdir_p(sub)
+      # File.open("r+b") on a directory raises IO::Error on POSIX before
+      # the S_ISREG check; either way it must not be treated as a DB.
+      begin
+        TrashPandaDB::Storage::Pager.new(sub)
+        raise "expected refusal for directory DB path"
+      rescue ex : DB::Error
+        assert_match(/non-regular/, ex.message)
+      rescue ex : IO::Error
+        assert ex.message, "directory open refused: #{ex.message}"
+      end
+    end
+  end
+end

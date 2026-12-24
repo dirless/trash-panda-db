@@ -50,5 +50,46 @@ module TrashPandaDB::Storage
         raise IO::Error.from_errno("fdatasync failed") if rc != 0
       {% end %}
     end
+
+    # D-07: verify an already-open file really is a regular file (the
+    # fd-based equivalent of `fstat` + `S_ISREG`), raising DB::Error
+    # otherwise. Call this immediately after File.open at pager/wal open
+    # sites so a directory/device/FIFO named like a DB/WAL is refused
+    # instead of being read/written as pages.
+    #
+    # TRUST ASSUMPTION: the database directory itself must NOT be
+    # attacker-writable. Crystal's File.open offers no O_NOFOLLOW flag
+    # (its modes are fixed strings; LibC.open + IO::FileDescriptor cannot
+    # be widened to the File API the pager/wal use -- File#truncate,
+    # #flock_exclusive, #path, ... -- so an O_NOFOLLOW fd cannot be used
+    # here without a much larger refactor), and File#info follows symlinks.
+    # The check below therefore closes the "wrong file type" hole but NOT
+    # a symlink swap in an attacker-writable directory: an attacker who
+    # can rename/replace entries in the DB dir can still redirect the
+    # open to another regular file. Documented here because README is
+    # out of scope for this change; operators must keep the DB dir
+    # trusted (same assumption SQLite makes).
+    #
+    # On win32, File#info is still available and regular files report
+    # file? == true, so the same check applies.
+    def self.verify_regular_file(file : File, path : String) : Nil
+      info = file.info
+      unless info.file?
+        raise DB::Error.new("refusing to open non-regular file as database: #{path} (type #{info.type})")
+      end
+    end
+
+    # D-07: refuse a symlink at `path` before opening it. This is a
+    # pathname check (lstat via follow_symlinks: false / symlink?), so it
+    # narrows -- but cannot eliminate -- the TOCTOU window between check
+    # and open in an attacker-writable directory (see the trust
+    # assumption on verify_regular_file). It does stop the common case:
+    # a DB/WAL path that simply *is* a symlink (planted or left over).
+    # Existence is the caller's concern; a missing path is not a symlink.
+    def self.reject_symlink(path : String) : Nil
+      if File.symlink?(path)
+        raise DB::Error.new("refusing to follow symlink as database file: #{path} (database directory must not be attacker-writable)")
+      end
+    end
   end
 end

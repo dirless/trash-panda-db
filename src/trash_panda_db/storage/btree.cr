@@ -956,16 +956,37 @@ module TrashPandaDB::Storage
 
     # Reassembles a value stored across overflow pages. actual_size must match
     # what was passed to write_overflow_chain.
+    #
+    # D-06: the chain is walked and counted *before* allocating the claimed
+    # result size. Previously only `pages_needed <= page_count` was checked,
+    # so a corrupt cell claiming up to MAX_OVERFLOW_VALUE_SIZE (256 MiB)
+    # forced a full-size transient allocation on every read even when the
+    # chain itself was bogus (cycle/wrong type/truncated -- all detected by
+    # the counting walk). The count must match pages_needed exactly:
+    # write_overflow_chain writes exactly that many pages, so a shorter
+    # chain is truncated and a longer one is corrupt. The second walk then
+    # copies data into the now-validated allocation.
     private def read_overflow_chain(first_page_no : UInt32, actual_size : Int32) : Bytes
       raise DB::Error.new("corrupt overflow chain: negative actual size #{actual_size}") if actual_size < 0
       raise DB::Error.new("corrupt overflow chain: actual size #{actual_size} exceeds maximum #{MAX_OVERFLOW_VALUE_SIZE}") if actual_size > MAX_OVERFLOW_VALUE_SIZE
-      # Validate chain pages exist (walk types/bounds) BEFORE allocating actual_size (M-14).
       pages_needed = actual_size == 0 ? 0 : (actual_size + OVERFLOW_DATA_SIZE.to_i - 1) // OVERFLOW_DATA_SIZE.to_i
       raise DB::Error.new("corrupt overflow chain: size #{actual_size} needs #{pages_needed} pages but file has #{@pager.page_count}") if pages_needed > @pager.page_count.to_i
-      result = Bytes.new(actual_size)
-      written = 0
       data_size = OVERFLOW_DATA_SIZE.to_i
 
+      # Pass 1: validate (bounds/cycle/type via walk_overflow_chain) and count.
+      chain_pages = 0
+      walk_overflow_chain(first_page_no) { |_page_no, _pg| chain_pages += 1 }
+      if chain_pages < pages_needed
+        written = {chain_pages * data_size, actual_size}.min
+        raise DB::Error.new("corrupt overflow chain: truncated at #{written} of #{actual_size} bytes starting at page #{first_page_no}")
+      end
+      if chain_pages > pages_needed
+        raise DB::Error.new("corrupt overflow chain: #{chain_pages} pages for size #{actual_size} which needs #{pages_needed} pages starting at page #{first_page_no}")
+      end
+
+      # Pass 2: the chain is validated, so allocating actual_size is safe.
+      result = Bytes.new(actual_size)
+      written = 0
       walk_overflow_chain(first_page_no) do |_page_no, pg|
         break if written >= actual_size
         chunk = {data_size, actual_size - written}.min

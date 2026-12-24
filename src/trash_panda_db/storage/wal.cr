@@ -47,6 +47,8 @@ module TrashPandaDB::Storage
       @checksummed = true
 
       if p = @path
+        # D-07: see Pager#initialize / Durability.verify_regular_file.
+        Durability.reject_symlink(p)
         if File.exists?(p)
           open_existing(p)
         else
@@ -92,6 +94,13 @@ module TrashPandaDB::Storage
         header_state = {user_version.not_nil!, application_id.not_nil!, schema_version.not_nil!}
       end
       eff = effective_version
+      # D-08 (write side): never stamp an out-of-range effective version
+      # that replay would then reject as corrupt; mirrors the replay
+      # validation so a bad in-process caller fails loudly here instead
+      # of poisoning the WAL for the next open.
+      if eff && (eff < 1 || eff > DB_VERSION)
+        raise DB::Error.new("corrupt WAL commit sentinel: effective_version #{eff} out of range 1..#{DB_VERSION}")
+      end
       state = page_count && free_list_head ? {page_count.not_nil!, free_list_head.not_nil!} : nil
       return if @dirty.empty? && state.nil? && header_state.nil? && effective_version.nil?
       if f = @file
@@ -221,6 +230,12 @@ module TrashPandaDB::Storage
 
     private def create_new(path : String) : Nil
       f = File.open(path, "w+b")
+      begin
+        Durability.verify_regular_file(f, path)
+      rescue ex
+        f.close rescue nil
+        raise ex
+      end
       write_wal_header(f)
       # A commit fdatasyncs the frame bytes, but that says nothing about the
       # directory entry naming the WAL.  If the entry is lost in a crash the
@@ -237,6 +252,7 @@ module TrashPandaDB::Storage
       f = File.open(path, "r+b")
 
       begin
+        Durability.verify_regular_file(f, path)
         size = f.size
         if size < WAL_HEADER_SIZE
           # A truncated header holds no frame a commit could have made
@@ -383,7 +399,15 @@ module TrashPandaDB::Storage
               @committed_header = nil
             end
             if (flags2 & WAL_COMMIT_STATE2_FLAG_EFFECTIVE) != 0
-              @committed_effective_version = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+              eff_ver = IO::ByteFormat::LittleEndian.decode(UInt32, data[WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+              # D-08: a sentinel claiming an out-of-range effective version
+              # (0 or > DB_VERSION) is corrupt, like the page_count check
+              # above; without this it steers version-dependent pager
+              # behaviour unchecked.
+              if eff_ver < 1 || eff_ver > DB_VERSION
+                raise DB::Error.new("corrupt WAL commit sentinel: effective_version #{eff_ver} out of range 1..#{DB_VERSION}")
+              end
+              @committed_effective_version = eff_ver
             else
               @committed_effective_version = nil
             end
@@ -411,7 +435,10 @@ module TrashPandaDB::Storage
       if page_no == 0
         (flags & WAL_FRAME_COMMIT) != 0
       else
-        page_no <= WAL_MAX_PAGE_NO
+        # D-09: only the page-0 sentinel may carry WAL_FRAME_COMMIT;
+        # a data frame with the bit set deviates from constants.cr's
+        # contract and is treated as torn/corrupt (replay stops there).
+        (flags & WAL_FRAME_COMMIT) == 0 && page_no <= WAL_MAX_PAGE_NO
       end
     end
 

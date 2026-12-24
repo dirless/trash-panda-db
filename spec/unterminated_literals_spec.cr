@@ -121,3 +121,57 @@ class UnterminatedLiteralsTest < TPDBTest
     assert_equal %(a"b), lex.call(%("a""b")).first.value
   end
 end
+
+# Q-06: lexer error messages truncate long SQL and strip control chars.
+class LexerErrorTruncationTest < TPDBTest
+  def test_long_sql_truncated_in_error
+    long = "SELECT '" + ("a" * 1000)
+    ex = assert_raises(DB::Error) { TrashPandaDB::SQL::Lexer.new(long).tokenize }
+    assert ex.message.not_nil!.size < 300, "error should be truncated, got #{ex.message.not_nil!.size} chars"
+    assert ex.message.not_nil!.includes?("...")
+    refute ex.message.not_nil!.includes?("a" * 300)
+  end
+
+  def test_control_chars_stripped_in_error
+    evil = "SELECT 'x\n\u001b[31mRED"
+    ex = assert_raises(DB::Error) { TrashPandaDB::SQL::Lexer.new(evil).tokenize }
+    refute ex.message.not_nil!.includes?('\n')
+    refute ex.message.not_nil!.includes?("\u001b")
+  end
+
+  def test_short_sql_unchanged
+    ex = assert_raises(DB::Error) { TrashPandaDB::SQL::Lexer.new("SELECT 'abc").tokenize }
+    assert_match(/unterminated string literal at pos 7 in: SELECT 'abc/, ex.message.not_nil!)
+  end
+end
+
+# Q-08: REGEXP/LIKE match-time errors surface as DB::Error. (The
+# default Mica engine cannot be made to raise at match time from SQL,
+# so the observable contract here is that invalid patterns still raise
+# DB::Error -- now via the same rescued path as match failures -- and
+# catastrophic-backtracking patterns complete instead of hanging.)
+class RegexMatchErrorTest < TPDBTest
+  def test_invalid_regexp_pattern_is_db_error
+    with_mem_db do |db|
+      assert_raises_matching(DB::Error, /invalid REGEXP pattern/) do
+        db.scalar("SELECT 'x' REGEXP '('")
+      end
+    end
+  end
+
+  def test_pathological_regexp_pattern_completes
+    with_mem_db do |db|
+      result = db.scalar("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!' REGEXP '^(a+)+$'")
+      # REGEXP yields 1/0 Int64 (SQLite regexp() semantics), not Bool.
+      assert_equal 0_i64, result
+      assert_equal 1_i64, db.scalar("SELECT 'aaa' REGEXP '^(a+)+$'")
+    end
+  end
+
+  def test_like_still_works_after_match_wrap
+    with_mem_db do |db|
+      assert_equal true, db.scalar("SELECT 'abc' LIKE 'a%'")
+      assert_equal false, db.scalar("SELECT 'abc' LIKE 'b%'")
+    end
+  end
+end

@@ -91,7 +91,18 @@ module TrashPandaDB::SQL
       getter values : Array(Expr)  # empty when subquery is set
       getter subquery : SelectStmt?
       getter negated : Bool
-      def initialize(@expr : Expr, @values : Array(Expr), @subquery : SelectStmt?, @negated : Bool); end
+      # Q-05: lazily-built hash set for constant (all-Lit) value lists,
+      # cached on the AST node so repeated evaluation over rows is O(1)
+      # per row instead of rebuilding the set (or rescanning) each time.
+      # AST nodes are parsed once and treated as immutable, so caching
+      # here is safe; synthetic nodes (group/window rewrites) are built
+      # fresh per evaluation and simply never hit the cache.
+      property const_set : Set(String)?
+      property const_set_has_null : Bool
+      def initialize(@expr : Expr, @values : Array(Expr), @subquery : SelectStmt?, @negated : Bool)
+        @const_set = nil.as(Set(String)?)
+        @const_set_has_null = false
+      end
     end
 
     class Subquery < Expr

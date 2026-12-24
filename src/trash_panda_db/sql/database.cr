@@ -134,12 +134,16 @@ module TrashPandaDB::SQL
     getter autoincrement : Bool
     @default_ast_sql : String?
     @default_ast : AST::Expr?
+    @check_ast_sql : String?
+    @check_ast : AST::Expr?
     def initialize(@name : String, type_str : String, @not_null : Bool, @default_sql : String? = nil,
                    @check_sql : String? = nil, @ref_table : String? = nil,
                    @ref_column : String? = nil, @autoincrement : Bool = false)
       @type_str = type_str.upcase
       @default_ast_sql = nil
       @default_ast = nil
+      @check_ast_sql = nil
+      @check_ast = nil
     end
 
     # Lazily parses default_sql once and caches the AST on this instance,
@@ -158,6 +162,25 @@ module TrashPandaDB::SQL
       parsed = SQL::Parser.new(SQL::Lexer.new(dsql).tokenize).parse_expr_public
       @default_ast_sql = dsql
       @default_ast = parsed
+      parsed
+    end
+
+    # Q-04: lazily parses check_sql once and caches the AST on this
+    # instance, exactly like default_ast above. enforce_checks runs on
+    # every inserted/updated row, so re-lexing/re-parsing a (potentially
+    # ~64 KiB) CHECK expression per row was pure waste. ColSchema is
+    # immutable (ALTER builds a new instance), and the sql-text key guard
+    # protects against any in-place change. Returns nil with no CHECK;
+    # parse errors propagate, matching the previous behavior.
+    def check_ast : AST::Expr?
+      csql = @check_sql
+      return nil if csql.nil?
+      cached_sql = @check_ast_sql
+      cached_ast = @check_ast
+      return cached_ast if !cached_sql.nil? && !cached_ast.nil? && cached_sql == csql
+      parsed = SQL::Parser.new(SQL::Lexer.new(csql).tokenize).parse_expr_public
+      @check_ast_sql = csql
+      @check_ast = parsed
       parsed
     end
   end
@@ -781,7 +804,7 @@ module TrashPandaDB::SQL
       ms = (Time.instant - t0).total_milliseconds
       if ms >= slow_query_ms
         @slow_queries_total.add(1)
-        STDERR.puts "[SLOW] #{ms.round.to_i}ms  #{sql}"
+        STDERR.puts "[SLOW] #{ms.round.to_i}ms  #{SQL.truncate_sql_for_log(sql)}"
       end
       exec_out
     end
@@ -1822,8 +1845,9 @@ module TrashPandaDB::SQL
     # The row's own column being NULL also skips its column CHECK entirely.
     private def enforce_checks(schema : TableSchema, row : Row, binder : ParamBinder) : Nil
       schema.cols.each do |col|
-        next unless csql = col.check_sql
-        expr = SQL::Parser.new(SQL::Lexer.new(csql).tokenize).parse_expr_public
+        # Q-04: use the cached CHECK AST instead of re-lexing/re-parsing
+        # check_sql on every row.
+        expr = col.check_ast || next
         result = eval_expr(expr, row, schema, binder)
         next if result.nil?
         unless truthy?(result)
@@ -5519,6 +5543,39 @@ module TrashPandaDB::SQL
       when AST::Star   then nil
       when AST::InExpr
         val = eval_expr(expr.expr, row, schema, binder, excluded_row)
+        # Q-05: for a constant IN list (all members are literals), build a
+        # hash set keyed by join_hash_key (which mirrors compare_values:
+        # Int64/Float64/Bool unify, TEXT/BLOB rank distinctly, NULL never
+        # matches) instead of a linear scan per outer row -- a 100k-member
+        # list over a large table was quadratic. Non-constant members
+        # (params, column refs, subqueries) keep the per-row eval +
+        # linear-scan path below, since their values can vary per row.
+        if !expr.subquery && expr.values.size > 16 && expr.values.all? { |e| e.is_a?(AST::Lit) }
+          # The set is cached on the InExpr node itself (built once, at
+          # first evaluation) so repeat evaluations over rows build
+          # neither a fresh set nor perform a linear scan.
+          set = expr.const_set
+          unless set
+            set = Set(String).new
+            has_null_member = false
+            expr.values.each do |e|
+              m = e.as(AST::Lit).val
+              if m.nil?
+                has_null_member = true
+              else
+                mk = join_hash_key([m])
+                set << mk if mk
+              end
+            end
+            expr.const_set = set
+            expr.const_set_has_null = has_null_member
+          end
+          has_null = val.nil? || expr.const_set_has_null
+          key = val.nil? ? nil : join_hash_key([val])
+          found = !key.nil? && set.includes?(key)
+          return nil.as(Value) if !found && has_null
+          return (expr.negated ? !found : found).as(Value)
+        end
         members = if sq = expr.subquery
           result = exec_subquery(sq, binder)
           if result.is_a?(QueryResult)
@@ -5859,8 +5916,22 @@ module TrashPandaDB::SQL
 
     # SQL LIKE matching. % matches any sequence; _ matches any single character.
     # Case-insensitive for ASCII letters (matches SQLite behaviour).
+    # Q-08: match-time regex errors (e.g. a PCRE2 match-limit failure
+    # under a -Duse_pcre2 build) must surface as DB::Error like the
+    # compile-time errors above, not escape as a raw Regex::Error that
+    # kills the caller's process. The default Mica engine is
+    # linear-time and does not raise here in practice; this is the
+    # fail-closed belt for other engines. Crystal exposes no knob to
+    # configure the PCRE2 match limit, so wrapping is all that is
+    # available without a custom match implementation.
     private def like_match(str : String, pattern : String, escape : Char? = nil) : Bool
-      like_regex(pattern, escape).matches?(str)
+      begin
+        like_regex(pattern, escape).matches?(str)
+      rescue ex : DB::Error
+        raise ex
+      rescue ex
+        raise DB::Error.new("LIKE match failed for pattern #{pattern.inspect}: #{ex.message}")
+      end
     end
 
     # SQLite REGEXP: x REGEXP y is regexp(y, x), i.e. the right operand is
@@ -5868,7 +5939,13 @@ module TrashPandaDB::SQL
     # NULL. An invalid pattern is an error, mirroring SQLite's regexp()
     # raising "Error evaluating function regexp:" on a bad pattern.
     private def regexp_match(str : String, pattern : String) : Bool
-      regexp_regex(pattern).matches?(str)
+      begin
+        regexp_regex(pattern).matches?(str)
+      rescue ex : DB::Error
+        raise ex
+      rescue ex
+        raise DB::Error.new("REGEXP match failed for pattern #{pattern.inspect}: #{ex.message}")
+      end
     end
 
     private def regexp_regex(pattern : String) : Regex
@@ -7034,8 +7111,20 @@ module TrashPandaDB::SQL
       end
     end
 
+    # Q-07: bare emission is only safe for a plain word that is NOT a
+    # lexer keyword. A table/column/alias created as "union"/"end" (or
+    # any other keyword-colliding name, quoted or not) previously
+    # re-emitted bare from expr_to_sql/select_to_sql, and the regenerated
+    # default_sql/check_sql then failed to re-parse on every INSERT.
+    # Quoting every keyword-colliding name makes regen round-trip; plain
+    # non-keyword names keep their historical bare form (catalog rows
+    # store default_sql/check_sql verbatim, so changing those would
+    # churn persisted text for every existing database).
     private def quote_ident(name : String, quoted : Bool = false) : String
-      return name if !quoted && name.matches?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+      if !quoted && name.matches?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) &&
+         !SQL::Lexer::KEYWORDS.has_key?(name.upcase)
+        return name
+      end
       "\"#{name.gsub("\"", "\"\"")}\""
     end
 

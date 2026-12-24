@@ -141,8 +141,22 @@ module TrashPandaDB::Storage
       @free_pages     = nil
       begin
         if p = path
+          # D-07: refuse a symlinked DB path and verify the opened fd is a
+          # regular file. The DB directory must not be attacker-writable
+          # (see Durability.verify_regular_file); Crystal File.open has no
+          # O_NOFOLLOW mode.
+          Durability.reject_symlink(p)
           if File.exists?(p)
-            @file = File.open(p, "r+b")
+            begin
+              @file = File.open(p, "r+b")
+              # D-07: on a verify failure the rescue below closes @file;
+              # if the open itself failed, @file is still nil.
+              Durability.verify_regular_file(@file.not_nil!, p)
+            rescue ex
+              begin; @file.try(&.close); rescue; nil; end
+              @file = nil
+              raise ex
+            end
             acquire_process_lock(p)
             if delete_stale_vacuum_tmp(p)
               Durability.fsync_dir(p)
@@ -153,6 +167,7 @@ module TrashPandaDB::Storage
           else
             file = File.open(p, "w+b")
             @file = file
+            Durability.verify_regular_file(file, p)
             acquire_process_lock(p)
             if delete_stale_vacuum_tmp(p)
               Durability.fsync_dir(p)

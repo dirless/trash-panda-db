@@ -419,6 +419,53 @@ class TrashPandaDBStorageBTreeTest < TPDBTest
     assert_raises_matching(DB::Error, /corrupt overflow chain.*page_count/) { tree.search(key) }
   end
 
+  # D-06: a chain shorter than the claimed actual_size must be rejected by
+  # the counting pass (before any actual_size allocation) as truncated,
+  # and a chain longer than pages_needed is corrupt.
+  def test_corrupt_overflow_truncated_chain_raises_on_search
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "trunc_key".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x5B_u8)
+    tree.insert(key, val)
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    pg = pager.read_page(first)
+    TrashPandaDB::Storage::PageLayout.overflow_set_next(pg, 0_u32)
+    pager.write_page(first, pg)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*truncated/) { tree.search(key) }
+  end
+
+  def test_corrupt_overflow_overlong_chain_raises_on_search
+    pager = make_pager
+    root = TrashPandaDB::Storage::BTree.create(pager)
+    tree = TrashPandaDB::Storage::BTree.new(pager, root)
+    key = "long_key".to_slice
+    val = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i * 2, 0x5C_u8)
+    tree.insert(key, val)
+    # Append a fresh overflow page to the tail: one page too many.
+    leaf = pager.read_page(root)
+    offset = TrashPandaDB::Storage::PageLayout.cell_ptr(leaf, 0).to_i
+    first = TrashPandaDB::Storage::PageLayout.leaf_cell_overflow_page_no(leaf, offset)
+    last = first
+    loop do
+      pg = pager.read_page(last)
+      nxt = TrashPandaDB::Storage::PageLayout.overflow_next(pg)
+      break if nxt == 0
+      last = nxt
+    end
+    extra = pager.allocate_page
+    extra_page = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i, 0_u8)
+    TrashPandaDB::Storage::PageLayout.init_overflow(extra_page, 0_u32)
+    pager.write_page(extra, extra_page)
+    tail = pager.read_page(last)
+    TrashPandaDB::Storage::PageLayout.overflow_set_next(tail, extra)
+    pager.write_page(last, tail)
+    assert_raises_matching(DB::Error, /corrupt overflow chain.*pages for size/) { tree.search(key) }
+  end
+
   def test_long_key_with_large_value_round_trips_through_overflow
     pager = make_pager
     root = TrashPandaDB::Storage::BTree.create(pager)

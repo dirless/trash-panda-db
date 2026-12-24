@@ -268,3 +268,61 @@ class ThreeValuedLogicTest < TPDBTest
     end
   end
 end
+
+# Q-05: large constant IN lists use a hash set (still three-valued-logic
+# correct); small/non-constant lists keep the linear path.
+class LargeConstantInListTest < TPDBTest
+  def test_large_constant_in_list_hash_path
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"
+      50.times { |i| db.exec "INSERT INTO t VALUES (#{i + 1}, #{i})" }
+      list = (0...100).map { |i| (i * 2).to_s }.join(",")
+      assert_equal (0...25).map { |i| (i * 2).to_i64 }, db.query_all("SELECT v FROM t WHERE v IN (#{list}) AND v < 50 ORDER BY v", as: Int64)
+      assert_equal 25, db.query_all("SELECT v FROM t WHERE v NOT IN (#{list})", as: Int64).size
+      assert_equal true, db.scalar("SELECT 42 IN (1, NULL, #{list})")
+      assert_nil db.scalar("SELECT 500 IN (1, NULL, #{list})")
+      assert_equal false, db.scalar("SELECT 500 IN (#{list})")
+    end
+  end
+
+  def test_large_constant_in_list_text_members
+    with_mem_db do |db|
+      db.exec "CREATE TABLE s (x TEXT)"
+      db.exec "INSERT INTO s VALUES ('t3')"
+      db.exec "INSERT INTO s VALUES ('nope')"
+      texts = (0...20).map { |i| "'t#{i}'" }.join(",")
+      assert_equal ["t3"], db.query_all("SELECT x FROM s WHERE x IN (#{texts})", as: String)
+    end
+  end
+end
+
+# Q-05 (cache): the constant-IN hash set is cached on the InExpr node
+# (built once, at first evaluation) rather than rebuilt per row.
+class LargeConstantInListCacheTest < TPDBTest
+  def test_in_expr_const_set_defaults_empty
+    list = (0...20).map { |i| i.to_s }.join(",")
+    expr = TrashPandaDB::SQL::Parser.new(
+      TrashPandaDB::SQL::Lexer.new("1 IN (#{list})").tokenize).parse_expr_public
+    assert expr.is_a?(TrashPandaDB::SQL::AST::InExpr)
+    in_expr = expr.as(TrashPandaDB::SQL::AST::InExpr)
+    assert_nil in_expr.const_set
+    assert_equal false, in_expr.const_set_has_null
+  end
+
+  def test_cached_set_stays_correct_across_rows
+    list = (0...100).map { |i| (i * 3).to_s }.join(",")
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (v INTEGER)"
+      db.exec "INSERT INTO t VALUES (0)"
+      db.exec "INSERT INTO t VALUES (3)"
+      db.exec "INSERT INTO t VALUES (297)"
+      db.exec "INSERT INTO t VALUES (298)"
+      # Repeated scans reuse the cached set; results must not drift.
+      3.times do
+        assert_equal [0_i64, 3_i64, 297_i64],
+          db.query_all("SELECT v FROM t WHERE v IN (#{list}) ORDER BY v", as: Int64)
+      end
+      assert_equal 1, db.query_all("SELECT v FROM t WHERE v NOT IN (#{list})", as: Int64).size
+    end
+  end
+end

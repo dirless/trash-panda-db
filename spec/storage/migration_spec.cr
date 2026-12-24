@@ -362,6 +362,34 @@ class V1MigrationTest < TPDBTest
     result.rows
   end
 
+  # D-07: migration refuses a symlinked source (main or WAL) before
+  # any read/rename/delete can be redirected through the link.
+  def test_symlinked_v1_source_is_refused
+    with_tmp_path do |path|
+      write_v1_file(path, SAMPLE_JSON)
+      link = "#{path}-link"
+      File.symlink(path, link)
+      assert_raises_matching(DB::Error, /refusing to follow symlink/) do
+        TrashPandaDB::Storage::Migration.migrate_v1_file(link)
+      end
+      # Target untouched: still a v1 file, still migratable directly.
+      result = TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      assert_equal 2, result.tables
+    end
+  end
+
+  def test_symlinked_v1_wal_is_refused
+    with_tmp_path do |path|
+      write_v1_file(path, SAMPLE_JSON)
+      target = "#{path}-waltarget"
+      File.write(target, "x")
+      File.symlink(target, "#{path}-wal")
+      assert_raises_matching(DB::Error, /refusing to follow symlink/) do
+        TrashPandaDB::Storage::Migration.migrate_v1_file(path)
+      end
+    end
+  end
+
   private def open_sqlite(path : String) : Tuple(TrashPandaDB::SQL::Database, TrashPandaDB::Storage::Pager)
     pager = TrashPandaDB::Storage::Pager.new(path)
     {TrashPandaDB::SQL::Database.new(pager), pager}

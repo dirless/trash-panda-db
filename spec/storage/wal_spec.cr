@@ -626,6 +626,21 @@ class TrashPandaDBStorageWalFrameValidationTest < TPDBTest
     end
   end
 
+  # D-09: a data frame (page_no != 0) carrying WAL_FRAME_COMMIT is invalid;
+  # replay stops at it, so neither it nor a following sentinel promotes it.
+  def test_data_frame_with_commit_flag_is_rejected_despite_valid_crc
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      bad = v4_frame(1_u32, TrashPandaDB::Storage::WAL_FRAME_COMMIT, 0x99)
+      sentinel = v4_frame(0_u32, 1_u32, 0)
+      write_wal(wal_path, 4_u32, [bad, sentinel])
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert wal.committed.empty?
+      assert_nil wal.read_page(1_u32)
+      wal.close
+    end
+  end
+
   def test_page_zero_without_commit_bit_is_rejected
     with_tmp_path do |path|
       wal_path = "#{path}-wal"
@@ -737,6 +752,35 @@ class TrashPandaDBStorageWalFrameValidationTest < TPDBTest
 end
 
 class TrashPandaDBStorageWalSentinelBoundsTest < TPDBTest
+  # Frame writer with v4 CRC (big-endian trailer), mirroring
+  # TrashPandaDBStorageWalFrameValidationTest.frame_bytes.
+  private def sentinel_frame(page_no : UInt32, flags : UInt32, data : Bytes) : Bytes
+    header = Bytes.new(8)
+    IO::ByteFormat::LittleEndian.encode(page_no, header[0, 4])
+    IO::ByteFormat::LittleEndian.encode(flags, header[4, 4])
+    crc = Digest::CRC32.new
+    crc.update(header)
+    crc.update(data)
+    bytes = IO::Memory.new
+    bytes.write(header)
+    bytes.write(data)
+    c = IO::ByteFormat::BigEndian.decode(UInt32, crc.final)
+    cbuf = Bytes.new(4)
+    IO::ByteFormat::LittleEndian.encode(c, cbuf)
+    bytes.write(cbuf)
+    bytes.to_slice
+  end
+
+  private def write_hand_wal(path : String, frames : Array(Bytes)) : Nil
+    File.open(path, "w+b") do |f|
+      h = Bytes.new(TrashPandaDB::Storage::WAL_HEADER_SIZE.to_i)
+      TrashPandaDB::Storage::WAL_MAGIC.to_slice.copy_to(h[0, 8])
+      IO::ByteFormat::LittleEndian.encode(4_u32, h[8, 4])
+      f.write(h)
+      frames.each { |fr| f.write(fr) }
+    end
+  end
+
   def test_commit_without_effective_version_does_not_record_page_count_as_version
     with_tmp_path do |path|
       wal_path = "#{path}-wal"
@@ -774,6 +818,62 @@ class TrashPandaDBStorageWalSentinelBoundsTest < TPDBTest
       assert_raises_matching(DB::Error, /corrupt WAL commit sentinel.*free_list_head/) do
         TrashPandaDB::Storage::WAL.new(wal_path)
       end
+    end
+  end
+
+  # D-08: a sentinel effective_version of 0 or > DB_VERSION is corrupt.
+  # Hand-crafted frames (with valid CRCs) because commit() itself now
+  # refuses to stamp an out-of-range value -- see the write-side test.
+  def test_replay_rejects_sentinel_effective_version_out_of_range
+    [0_u32, TrashPandaDB::Storage::DB_VERSION + 1].each do |bad_eff|
+      with_tmp_path do |path|
+        wal_path = "#{path}-wal"
+        data_frame = sentinel_frame(1_u32, 0_u32, Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i, 0x41_u8))
+        sentinel_data = Bytes.new(TrashPandaDB::Storage::PAGE_SIZE.to_i, 0_u8)
+        IO::ByteFormat::LittleEndian.encode(2_u32, sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE_PAGE_COUNT_OFFSET, 4])
+        IO::ByteFormat::LittleEndian.encode(0_u32, sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE_FREELIST_OFFSET, 4])
+        TrashPandaDB::Storage::WAL_COMMIT_STATE_MAGIC.to_slice.copy_to(sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE_MAGIC_OFFSET, 8])
+        TrashPandaDB::Storage::WAL_COMMIT_STATE2_MAGIC.to_slice.copy_to(sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE2_MAGIC_OFFSET, 32])
+        IO::ByteFormat::LittleEndian.encode(bad_eff, sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE2_EFFECTIVE_VERSION_OFFSET, 4])
+        IO::ByteFormat::LittleEndian.encode(TrashPandaDB::Storage::WAL_COMMIT_STATE2_FLAG_EFFECTIVE, sentinel_data[TrashPandaDB::Storage::WAL_COMMIT_STATE2_FLAGS_OFFSET, 4])
+        sentinel = sentinel_frame(0_u32, TrashPandaDB::Storage::WAL_FRAME_COMMIT, sentinel_data)
+        write_hand_wal(wal_path, [data_frame, sentinel])
+        assert_raises_matching(DB::Error, /corrupt WAL commit sentinel.*effective_version/) do
+          TrashPandaDB::Storage::WAL.new(wal_path)
+        end
+      end
+    end
+  end
+
+  # D-08 (write side): commit() itself refuses to stamp an
+  # out-of-range effective_version, so it can never poison the WAL
+  # for the next open.
+  def test_commit_refuses_out_of_range_effective_version
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      [0_u32, TrashPandaDB::Storage::DB_VERSION + 1].each do |bad_eff|
+        assert_raises_matching(DB::Error, /effective_version .* out of range/) do
+          wal.commit(2_u32, 0_u32, effective_version: bad_eff)
+        end
+      end
+      wal.close
+      # The refused commits wrote nothing a replay would trip on.
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_nil wal2.committed_effective_version
+      wal2.close
+    end
+  end
+
+  def test_replay_accepts_in_range_sentinel_effective_version
+    with_tmp_path do |path|
+      wal_path = "#{path}-wal"
+      wal = TrashPandaDB::Storage::WAL.new(wal_path)
+      wal.commit(2_u32, 0_u32, effective_version: TrashPandaDB::Storage::DB_VERSION)
+      wal.close
+      wal2 = TrashPandaDB::Storage::WAL.new(wal_path)
+      assert_equal TrashPandaDB::Storage::DB_VERSION, wal2.committed_effective_version
+      wal2.close
     end
   end
 

@@ -1,4 +1,19 @@
 module TrashPandaDB::SQL
+  # Q-06: truncate attacker SQL embedded in error messages / the
+  # slow-query log to ~200 chars and strip control characters, so a huge
+  # or ANSI/newline-laden statement cannot flood logs or leak in full to
+  # clients. A trailing "..." marks truncation. Defined here (lexer.cr
+  # is required before database.cr) so both can use it.
+  def self.truncate_sql_for_log(sql : String) : String
+    cleaned = String.build do |io|
+      sql.each_char do |c|
+        io << c unless c.control?
+      end
+    end
+    return cleaned if cleaned.size <= 200
+    "#{cleaned[0, 200]}..."
+  end
+
   enum TokenKind
     # Literals
     IntLit; FloatLit; StrLit; HexBlob
@@ -101,6 +116,18 @@ module TrashPandaDB::SQL
       @pos = 0
     end
 
+    # Q-06: SQL embedded in error messages is truncated to ~200 chars and
+    # stripped of control characters (newlines/ANSI escapes in attacker
+    # SQL must not flood or forge log lines / client errors). Shared with
+    # Database's slow-query log via SQL.truncate_sql_for_log.
+    def self.truncate_for_error(sql : String) : String
+      SQL.truncate_sql_for_log(sql)
+    end
+
+    private def sql_preview : String
+      SQL.truncate_sql_for_log(@sql)
+    end
+
     def tokenize : Array(Token)
       tokens = Array(Token).new
       loop do
@@ -136,7 +163,7 @@ module TrashPandaDB::SQL
             end
             @pos += 1
           end
-          raise DB::Error.new("unterminated block comment at pos #{start} in: #{@sql}") unless closed
+          raise DB::Error.new("unterminated block comment at pos #{start} in: #{sql_preview}") unless closed
         else
           break
         end
@@ -205,7 +232,7 @@ module TrashPandaDB::SQL
       when '~' then @pos += 1; Token.new(TokenKind::Tilde, "~")
       else
         return scan_ident if c.ascii_letter? || c == '_'
-        raise DB::Error.new("unexpected character '#{c}' (#{c.ord}) at pos #{@pos} in: #{@sql}")
+        raise DB::Error.new("unexpected character '#{c}' (#{c.ord}) at pos #{@pos} in: #{sql_preview}")
       end
     end
 
@@ -214,7 +241,7 @@ module TrashPandaDB::SQL
       @pos += 1  # skip "
       buf = String::Builder.new
       loop do
-        raise DB::Error.new("unterminated quoted identifier at pos #{start_pos} in: #{@sql}") if @pos >= @sql.size
+        raise DB::Error.new("unterminated quoted identifier at pos #{start_pos} in: #{sql_preview}") if @pos >= @sql.size
         c = @sql[@pos]
         if c == '"'
           if @pos + 1 < @sql.size && @sql[@pos + 1] == '"'
@@ -240,15 +267,15 @@ module TrashPandaDB::SQL
         @pos += 1
       end
       if @pos >= @sql.size
-        raise DB::Error.new("unterminated blob literal at pos #{start_pos} in: #{@sql}")
+        raise DB::Error.new("unterminated blob literal at pos #{start_pos} in: #{sql_preview}")
       end
       hex = @sql[start...@pos]
       @pos += 1  # skip closing '
-      raise DB::Error.new("odd number of digits in blob literal at pos #{start_pos} in: #{@sql}") if hex.size.odd?
+      raise DB::Error.new("odd number of digits in blob literal at pos #{start_pos} in: #{sql_preview}") if hex.size.odd?
       begin
         bytes = hex.hexbytes
       rescue ArgumentError
-        raise DB::Error.new("invalid hex digit in blob literal at pos #{start_pos} in: #{@sql}")
+        raise DB::Error.new("invalid hex digit in blob literal at pos #{start_pos} in: #{sql_preview}")
       end
       Token.new(TokenKind::HexBlob, String.new(bytes))
     end
@@ -274,7 +301,7 @@ module TrashPandaDB::SQL
           @pos += 1
         end
       end
-      raise DB::Error.new("unterminated string literal at pos #{start_pos} in: #{@sql}") unless closed
+      raise DB::Error.new("unterminated string literal at pos #{start_pos} in: #{sql_preview}") unless closed
       Token.new(TokenKind::StrLit, buf.to_s)
     end
 
