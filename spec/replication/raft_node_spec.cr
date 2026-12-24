@@ -3132,3 +3132,268 @@ class DatabaseReviewFixesRecreatePagerTest < TPDBTest
     end
   end
 end
+
+# R-03 (#210): term-ratchet DoS. A forged term of Int64::MAX (as a member
+# RequestVote, a member AppendEntries, or a bogus RPC reply) must be
+# rejected before adoption/persistence: the persisted term stays put, the
+# node keeps its role, and it can still campaign afterwards. Normal
+# (plausible) term adoption is unaffected. Membership is spoofed because
+# R-01 sender authentication does not exist yet — the bound must hold
+# without it. All traffic is plaintext (no cipher).
+class RaftNodeTermRatchetTest < TPDBTest
+  @setups : Array(NodeSetup) = [] of NodeSetup
+  @dir : String = ""
+
+  def teardown
+    @setups.each { |s| s.node.stop rescue nil }
+    @setups = [] of NodeSetup
+    system("rm -rf #{@dir}") rescue nil if @dir && !@dir.empty?
+  end
+
+  private def send_wire(port : Int32, wire : String) : JSON::Any
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 1.second)
+    sock.puts(wire)
+    line = sock.gets
+    sock.close
+    refute_nil line
+    JSON.parse(line.not_nil!)
+  end
+
+  private def persisted_term(dir : String) : Int64
+    JSON.parse(File.read(File.join(dir, "raft_state.json")))["current_term"].as_i64
+  end
+
+  def test_forged_max_term_vote_and_append_entries_do_not_ratchet_term
+    @dir = File.join(Dir.tempdir, "tpdb_r03_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(@dir)
+    setups = build_cluster(3, [File.join(@dir, "n1"), nil, nil])
+    @setups = setups
+    setups.each { |s| s.node.start }
+
+    leader_setup = wait_for_leader(setups, 6000)
+    refute_nil leader_setup
+    leader = leader_setup.not_nil!
+    term_before = leader.node.current_term
+    last_before = leader.node.log_last_index
+    member_id = setups.map(&.node.node_id).find! { |id| id != leader.node.node_id }
+
+    # Forged RequestVote at Int64::MAX from a (spoofed) member.
+    reply = send_wire(leader.port, RequestVote.new(Int64::MAX, member_id, 0_i64, 0_i64).to_wire)
+    assert_equal term_before, reply["term"].as_i64
+    assert_equal false, reply["vote_granted"].as_bool
+    assert_equal leader.node.current_term, reply["term"].as_i64
+    assert_equal Role::Leader, leader.node.role
+    assert_equal term_before, leader.node.current_term
+
+    # Forged AppendEntries at Int64::MAX from the same spoofed member: must
+    # not step the leader down, recognize a leader, or append anything.
+    reply = send_wire(leader.port, AppendEntries.new(Int64::MAX, member_id, last_before, leader.node.log_term_at(last_before), [] of LogEntry, last_before).to_wire)
+    assert_equal term_before, reply["term"].as_i64
+    assert_equal false, reply["success"].as_bool
+    assert_equal Role::Leader, leader.node.role
+    assert_equal term_before, leader.node.current_term
+    assert_equal last_before, leader.node.log_last_index
+
+    # A generous-but-plausible jump still steps down (normal adoption).
+    plausible_term = term_before + 100
+    reply = send_wire(leader.port, RequestVote.new(plausible_term, member_id, 0_i64, 0_i64).to_wire)
+    assert_equal plausible_term, reply["term"].as_i64
+    assert wait_until(6000) { leader.node.current_term == plausible_term }
+    assert_equal Role::Follower, leader.node.role
+  end
+
+  def test_forged_max_term_is_not_persisted_and_node_can_still_campaign
+    @dir = File.join(Dir.tempdir, "tpdb_r03persist_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(@dir)
+    setups = build_cluster(3, [File.join(@dir, "n1"), nil, nil])
+    @setups = setups
+    setups.each { |s| s.node.start }
+
+    leader_setup = wait_for_leader(setups, 6000)
+    refute_nil leader_setup
+    member_id = setups.map(&.node.node_id).find! { |id| id != "n1" }
+
+    # The victim is n1 (file-backed, a follower here): ratchet it with a
+    # forged MAX-term RequestVote from a spoofed member.
+    victim = setups.find! { |s| s.node.node_id == "n1" }
+    reply = send_wire(victim.port, RequestVote.new(Int64::MAX, member_id, 0_i64, 0_i64).to_wire)
+    assert_equal victim.node.current_term, reply["term"].as_i64
+    assert reply["term"].as_i64 < 1_000_000_i64, "reply leaks a ratcheted term: #{reply["term"]}"
+    assert_equal false, reply["vote_granted"].as_bool
+
+    # Give any (buggy) asynchronous persist a chance to land, then prove the
+    # on-disk term was never ratcheted to MAX.
+    sleep 300.milliseconds
+    assert File.exists?(File.join(@dir, "n1", "raft_state.json")), "expected persisted raft state"
+    on_disk = persisted_term(File.join(@dir, "n1"))
+    refute_equal Int64::MAX, on_disk
+    assert on_disk < 1_000_000_i64, "persisted term ratcheted: #{on_disk}"
+    assert victim.node.current_term < 1_000_000_i64
+
+    # Restart the victim from its persisted state: it must come back at the
+    # un-ratcheted term (not MAX) and be able to campaign again.
+    victim.node.stop
+    term_at_stop = victim.node.current_term
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "n1", "data.db")))
+    restarted = RaftNode.new(
+      node_id: "n1",
+      listen_addr: "127.0.0.1:#{victim.port}",
+      peers: setups.reject { |s| s == victim }.map { |s| "#{s.node.node_id}=127.0.0.1:#{s.port}" },
+      sql_db: db2,
+      data_dir: File.join(@dir, "n1")
+    )
+    @setups = @setups.map { |s| s == victim ? NodeSetup.new(restarted, db2, victim.port) : s }
+    assert_equal term_at_stop, restarted.current_term
+    refute_equal Int64::MAX, restarted.current_term
+    restarted.start
+    assert restarted.current_term < 1_000_000_i64
+  end
+
+  def test_node_at_term_ceiling_campaigns_without_overflowing
+    @dir = File.join(Dir.tempdir, "tpdb_r03ceil_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(@dir)
+    # Pre-seed a persisted state already at Int64::MAX (the pre-fix wedge):
+    # the saturating increment must let the node campaign (single-node =>
+    # become leader) instead of raising OverflowError every election round.
+    state = JSON.build do |j|
+      j.object do
+        j.field "current_term", Int64::MAX
+        j.field "voted_for", nil
+        j.field "commit_index", 0_i64
+        j.field "last_applied", 0_i64
+      end
+    end
+    File.write(File.join(@dir, "raft_state.json"), state)
+
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, data_dir: @dir)
+    @setups = [NodeSetup.new(node, db, 0)]
+    assert_equal Int64::MAX, node.current_term
+    node.start
+    assert wait_role(node, Role::Leader, 8000), "node at term ceiling never campaigned to Leader"
+    assert_equal Int64::MAX, node.current_term
+    assert_equal Int64::MAX, persisted_term(@dir)
+    node.propose("CREATE TABLE ceil_t (x INTEGER)")
+    assert_equal 0_i64, db.execute("SELECT COUNT(*) FROM ceil_t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+  end
+
+  def test_implausible_reply_term_does_not_step_down_leader
+    # Fake-peer harness: a leader replicates to a TCP server that answers
+    # AppendEntries heartbeats with term=Int64::MAX replies. The leader
+    # must not adopt/persist that term nor step down.
+    fake = TCPServer.new("127.0.0.1", 0)
+    fake_port = fake.local_address.port
+    stop_fake = false
+    spawn do
+      until stop_fake
+        begin
+          client = fake.accept
+        rescue
+          break
+        end
+        spawn do
+          while line = client.gets
+            begin
+              parsed = JSON.parse(line)
+              case parsed["type"]?.try(&.as_s?)
+              when "PreVoteRequest"
+                # Plausible grant so the leader can elect in this 2-node
+                # config (majority = 2); only AppendEntries replies lie.
+                client.puts PreVoteReply.new(parsed["term"].as_i64, true).to_wire
+              when "RequestVote"
+                client.puts RequestVoteReply.new(parsed["term"].as_i64, true).to_wire
+              when "AppendEntries"
+                verified = parsed["prev_log_index"].as_i64 + parsed["entries"].as_a.size.to_i64
+                client.puts AppendEntriesReply.new(Int64::MAX, true, verified).to_wire
+              end
+            rescue
+            end
+          end
+          client.close rescue nil
+        end
+      end
+    end
+
+    @dir = File.join(Dir.tempdir, "tpdb_r03reply_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(@dir)
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    leader = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", ["n2=127.0.0.1:#{fake_port}"], sql_db: db, data_dir: @dir)
+    @setups = [NodeSetup.new(leader, db, 0)]
+    leader.start
+
+    assert wait_role(leader, Role::Leader, 8000), "leader never elected"
+    term_before = leader.current_term
+    # No propose here: every AppendEntries reply carries term=MAX and is
+    # (correctly) ignored whole, so nothing ever commits in this 2-node
+    # config — propose would just block to its 30s timeout.
+
+    # Heartbeats/replication to the fake peer have been flowing; give
+    # several heartbeats (50ms interval) a chance to deliver MAX replies.
+    sleep 600.milliseconds
+    assert_equal Role::Leader, leader.role
+    assert_equal term_before, leader.current_term
+    refute_equal Int64::MAX, leader.current_term
+    assert_equal term_before, persisted_term(@dir)
+  ensure
+    stop_fake = true
+    fake.try &.close rescue nil
+  end
+end
+
+# Issue #221 (R-11): a follower-supplied compacted-base hint naming an
+# index far beyond the leader's log must not be stored pre-validation and
+# must not wedge replicate_to — the leader keeps replicating (here, to a
+# peer that always rejects with a poison hint) and stays leader. The peer
+# answers votes via ReviewProtocolPeer so the leader can elect; only its
+# AppendEntries handling is poisoned.
+class RaftNodePoisonHintTest < TPDBTest
+  @dir : String = ""
+  @leader : RaftNode?
+  @peer : ReviewProtocolPeer?
+
+  def teardown
+    @peer.try &.close rescue nil
+    @leader.try &.stop rescue nil
+  end
+
+  def test_poison_compacted_base_hint_does_not_wedge_replication
+    peer = ReviewProtocolPeer.new(false)
+    @peer = peer
+
+    @dir = File.join(Dir.tempdir, "tpdb_r11poison_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(@dir)
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(@dir, "data.db")))
+    leader = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db, data_dir: @dir)
+    @leader = leader
+    leader.start
+    assert wait_role(leader, Role::Leader, 8000), "leader never elected"
+
+    # Establish the leader's log and the peer's match_index with a healthy
+    # peer first, so the assertions below isolate the poison hint's effect
+    # on replicate_to rather than commit quorum.
+    leader.propose("CREATE TABLE poison_t (x INTEGER)")
+    leader.propose("INSERT INTO poison_t VALUES (1)")
+    assert wait_until(5000) { leader.peer_replication["n2"][:match] == leader.log_last_index }
+
+    # Poison on: every AppendEntries is now rejected with a compacted-base
+    # hint at Int64::MAX / term 0. Many heartbeat rounds (50 ms) against it
+    # must leave the leader as leader with next_index still in range — the
+    # old code stored the hint pre-validation and crashed replicate_to on
+    # the unchecked term_at cast every round.
+    peer.poison_hint_on_ae.set(true)
+    sleep 700.milliseconds
+    assert_equal Role::Leader, leader.role
+    state = leader.peer_replication["n2"]
+    assert state[:next] >= 1_i64 && state[:next] <= leader.log_last_index + 1,
+      "poison hint wedged next_index: #{state.inspect}"
+    refute_equal Int64::MAX, state[:next]
+
+    # Poison off again: replication recovers on its own (no restart, no
+    # fiber wedge) and the peer catches up to a fresh proposal.
+    peer.poison_hint_on_ae.set(false)
+    leader.propose("INSERT INTO poison_t VALUES (2)")
+    assert wait_until(5000) { leader.peer_replication["n2"][:match] == leader.log_last_index }, "peer never caught up after poison hint stopped"
+  ensure
+    @peer.try &.poison_hint_on_ae.set(false)
+  end
+end

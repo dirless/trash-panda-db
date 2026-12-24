@@ -87,6 +87,19 @@ module TrashPandaDB::Replication
   # election stuck waiting on already-timed-out RPCs must still return and
   # retry on a fresh timeout instead of freezing the election fiber.
   private VOTE_COLLECT_TIMEOUT_MS       = 1600
+  # R-03 (#210) term-ratchet bound: a peer term may be adopted only if it is
+  # within this far ahead of our own. Legit terms advance one per election
+  # round; at the 2s minimum election timeout a cluster that suffers a
+  # maximally pathological split-brain (a fresh term every timeout around
+  # the clock) still needs ~23 days to accumulate a 1_000_000-term lead, so
+  # a legitimate term cannot plausibly jump by more than this between
+  # contacts — a node down for under a day sees at most ~43k new terms even
+  # if every timeout everywhere forces an election every 2s. Terms beyond
+  # the bound are implausible (forged, corrupt, or from a foreign cluster)
+  # and are rejected *before* adoption/persistence, without R-01 auth.
+  # Saturating election increments (§start_election) are the backstop for
+  # a term already at the Int64 ceiling, so election can never raise.
+  private MAX_TERM_ADOPTION_GAP = 1_000_000_i64
 
   # After a node takes a snapshot at index N, the Raft log is truncated to N
   # and all subsequent restarts load state from the snapshot file.  Entries
@@ -1014,7 +1027,18 @@ module TrashPandaDB::Replication
           nil
         else
           @role = Role::Candidate
-          @current_term += 1
+          # R-03 (#210): saturating increment. At Int64::MAX the term stays
+          # pinned instead of raising OverflowError, so the election fiber
+          # never wedges (its rescue would otherwise swallow the raise every
+          # round and the node could never campaign again). A node can only
+          # reach the ceiling via a corrupt/forged persisted state — term
+          # adoption below refuses to let a peer ratchet it there — but
+          # campaigning at the ceiling must still not crash the fiber.
+          if @current_term == Int64::MAX
+            @log_io.puts "[#{@node_id}] term at Int64::MAX; saturating election increment (cannot advance)"
+          else
+            @current_term += 1
+          end
           @voted_for = @node_id
           @last_heartbeat = Time.instant
           save_persistent_state
@@ -1049,7 +1073,8 @@ module TrashPandaDB::Replication
             if reply
               rv = RequestVoteReply.from_json(reply)
               @mu.synchronize do
-                if rv.term > @current_term
+                # R-03 (#210): never adopt an implausible reply term.
+                if rv.term > @current_term && !implausible_term_locked?(rv.term)
                   step_down_locked(rv.term)
                 elsif rv.vote_granted && @role == Role::Candidate && @current_term == term
                   new_count = votes.add(1) + 1
@@ -1089,7 +1114,30 @@ module TrashPandaDB::Replication
       spawn { replicate_to_all }
     end
 
+    # R-03 (#210): is `peer_term` too far ahead of ours to adopt? Legit
+    # terms advance by one per election round, so a jump beyond
+    # MAX_TERM_ADOPTION_GAP implies a forged/corrupt/foreign term; adopting
+    # and persisting it would permanently wedge this node (every peer
+    # rejects its lower term, and its own election increment would overflow
+    # at the ceiling — see start_election). Computed without subtraction,
+    # so Int64::MAX - current_term cannot itself overflow; true whenever
+    # current_term is negative (corrupt persisted state) and peer_term is
+    # ahead of it by any amount. MUST be called under @mu.
+    private def implausible_term_locked?(peer_term : Int64) : Bool
+      peer_term > @current_term &&
+        (@current_term < 0 || peer_term - @current_term > MAX_TERM_ADOPTION_GAP)
+    end
+
     private def step_down_locked(new_term : Int64)
+      # Defence in depth: every caller should gate on
+      # implausible_term_locked? first (handlers reject the RPC/reply,
+      # reply paths ignore it), but the single adoption+persistence choke
+      # point refuses an implausible jump here too, so no future call site
+      # can persist a ratcheted term even if it forgets to check.
+      if implausible_term_locked?(new_term)
+        @log_io.puts "[#{@node_id}] rejecting implausible term jump: current=#{@current_term} peer=#{new_term} (max gap #{MAX_TERM_ADOPTION_GAP})"
+        return
+      end
       was_leader = @role == Role::Leader
       @current_term = new_term
       @voted_for = nil
@@ -1190,7 +1238,8 @@ module TrashPandaDB::Replication
             if reply
               pv = PreVoteReply.from_json(reply)
               if pv.term > term
-                @mu.synchronize { step_down_locked(pv.term) if pv.term > @current_term }
+                # R-03 (#210): never adopt an implausible reply term.
+                @mu.synchronize { step_down_locked(pv.term) if pv.term > @current_term && !implausible_term_locked?(pv.term) }
               elsif pv.vote_granted
                 votes.add(1)
               end
@@ -1269,6 +1318,9 @@ module TrashPandaDB::Replication
         # ever being able to win an election. Reply with the unchanged term
         # and no vote so the sender gets no signal to ratchet against.
         return RequestVoteReply.new(@current_term, false) unless member_locked?(msg.candidate_id)
+        # R-03 (#210): an implausibly high term is rejected before adoption,
+        # vote, or persistence (reply carries our unchanged term).
+        return RequestVoteReply.new(@current_term, false) if implausible_term_locked?(msg.term)
 
         step_down_locked(msg.term) if msg.term > @current_term
 
@@ -1313,6 +1365,9 @@ module TrashPandaDB::Replication
     private def handle_append_entries(msg : AppendEntries) : AppendEntriesReply
       @mu.synchronize do
         return AppendEntriesReply.new(@current_term, false, @log.last_index) unless member_locked?(msg.leader_id) || joining_config_locked?(msg.leader_id, msg.entries.compact_map { |e| e.members }.first?)
+        # R-03 (#210): reject implausibly high terms before adoption,
+        # heartbeat/leader recognition, log mutation, or persistence.
+        return AppendEntriesReply.new(@current_term, false, @log.last_index) if implausible_term_locked?(msg.term)
         step_down_locked(msg.term) if msg.term > @current_term
 
         if msg.term < @current_term
@@ -1332,7 +1387,7 @@ module TrashPandaDB::Replication
         prev_last_index = @log.last_index
         conflict_from = first_conflict_index(msg.prev_log_index, msg.entries)
         base_index, base_term = @log.base_state
-        unless @log.append_entries(msg.prev_log_index, msg.prev_log_term, msg.entries)
+        unless @log.append_entries(msg.prev_log_index, msg.prev_log_term, msg.entries, msg.term)
           # A probe below a compacted prefix can never succeed no matter how
           # far the leader backs up (RaftLog#append_entries rejects
           # prev_index < base_index). Report that boundary so the leader can
@@ -1501,7 +1556,12 @@ module TrashPandaDB::Replication
       begin
         reply = AppendEntriesReply.from_json(raw)
         @mu.synchronize do
-          if reply.term > @current_term
+          # R-03 (#210): an implausible reply term is ignored entirely —
+          # no step-down, no adoption, no persistence, and the (forged)
+          # reply does not advance match/commit state either.
+          if implausible_term_locked?(reply.term)
+            return
+          elsif reply.term > @current_term
             step_down_locked(reply.term)
             return
           end
@@ -1700,8 +1760,10 @@ module TrashPandaDB::Replication
           next unless raw
           begin
             reply = AppendEntriesReply.from_json(raw)
+            # R-03 (#210): an implausible reply term must not step us down
+            # (step_down_locked also refuses) nor count as an ack.
             if reply.term > term
-              @mu.synchronize { step_down_locked(reply.term) if reply.term > @current_term }
+              @mu.synchronize { step_down_locked(reply.term) if reply.term > @current_term && !implausible_term_locked?(reply.term) }
               done.send(false)
             elsif reply.success
               if acks.add(1) + 1 >= needed
@@ -2257,7 +2319,11 @@ module TrashPandaDB::Replication
 
           @mu.synchronize do
             reply = InstallSnapshotReply.from_json(raw)
-            if reply.term > @current_term
+            # R-03 (#210): an implausible reply term is ignored entirely —
+            # no step-down/adoption/persistence, and no match advance.
+            if implausible_term_locked?(reply.term)
+              return
+            elsif reply.term > @current_term
               step_down_locked(reply.term)
               return
             end
@@ -2364,7 +2430,9 @@ module TrashPandaDB::Replication
 
       # ── Phase 1: validate and update in-memory transfer state (under @mu) ──
       chunk, current_term, reject, discard_partial = @mu.synchronize do
-        if msg.term < @current_term
+        if msg.term < @current_term || implausible_term_locked?(msg.term)
+          # R-03 (#210): stale terms, and implausibly high terms, are both
+          # rejected before any adoption, transfer-state, or persistence.
           {Bytes.empty, @current_term, true, false}
         elsif !member_locked?(msg.leader_id) && !joining_config_locked?(msg.leader_id, msg.members)
           {Bytes.empty, @current_term, true, false}
