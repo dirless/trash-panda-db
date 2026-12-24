@@ -291,6 +291,7 @@ module TrashPandaDB::SQL
     @mat_bytes : Int64
     @like_pattern_cache : Hash({String, Char?}, Regex)
     @regexp_pattern_cache : Hash(String, Regex)
+    @glob_pattern_cache : Hash(String, GlobPattern)
     @stmt_savepoint_seq : Int64
     @subquery_cache : Hash(String, ExecuteResult)
     @subquery_exec_count : Atomic(Int64)
@@ -339,6 +340,7 @@ module TrashPandaDB::SQL
       @mat_bytes = 0_i64
       @like_pattern_cache = Hash({String, Char?}, Regex).new
       @regexp_pattern_cache = Hash(String, Regex).new
+      @glob_pattern_cache = Hash(String, GlobPattern).new
       @stmt_savepoint_seq = 0_i64
       @subquery_cache = Hash(String, ExecuteResult).new
       @cte_bindings = Hash(String, Tuple(TableSchema, Array(Row))).new
@@ -5962,15 +5964,170 @@ module TrashPandaDB::SQL
       re
     end
 
+    # Q-03: bounds on GLOB inputs. The pre-fix matcher was an O(n*m) DP
+    # re-tokenizing the pattern per row, so a 20k-char string against a
+    # 20k-token pattern cost ~0.6s and scaled quadratically under the
+    # global mutex. The caps keep every match cheap and fail loudly
+    # (DB::Error, like LIKE's ESCAPE / REGEXP's invalid-pattern errors)
+    # instead of silently returning a wrong no-match for absurd inputs.
+    # 10_000 chars is far beyond any legitimate GLOB pattern (filename-
+    # style patterns are tens of chars), and 1_000_000 chars of subject
+    # text still allows matching against very large TEXT values while
+    # bounding the worst-case work per row: with the linear matcher
+    # below the class-free path is O(n+m), and the class DP fallback is
+    # O(n*m) <= 10^10 only in the theoretical corner of a max-length
+    # subject against a max-length all-class pattern -- in practice
+    # class patterns that large are themselves pathological. Patterns
+    # are also capped by the compiled-token cache (128 entries, cleared
+    # wholesale at the cap, same policy as LIKE/REGEXP above).
+    GLOB_MAX_PATTERN_CHARS = 10_000
+    GLOB_MAX_STRING_CHARS  = 1_000_000
+    GLOB_PATTERN_CACHE_MAX = 128
+
+    # One tokenized GLOB pattern: `*` (asterisk), `?` (any), a literal
+    # char, or a character class (chars + negated). Consecutive `*`s are
+    # collapsed at tokenize time (they are semantically one `*`).
+    # `has_class` is false when no token is a character class, which
+    # selects the linear two-pointer matcher in glob_match.
+    private record GlobPattern, tokens : Array(GlobToken), has_class : Bool
+
+    private record GlobToken, asterisk : Bool, any : Bool, char : Char?,
+      chars : Array(Char)?, negated : Bool
+
     # SQLite GLOB matching (Unix glob): case-sensitive, * matches any
     # sequence, ? matches any single character, [set] matches one character
     # from the set (ranges a-z, leading ^ negates). A ] immediately after [
     # or [^ is a literal member. No escaping inside classes except [] sequences
-    # above; an unterminated [ is treated as a literal [. Iterative DP over
-    # (string position, pattern token index) avoids exponential blowup on *.
+    # above; an unterminated [ is treated as a literal [.
+    #
+    # Patterns without character classes use the classic linear
+    # two-pointer wildcard matcher (greedy * with one level of
+    # backtracking to the most recent *): O(n+m) worst case, no
+    # exponential blowup. Patterns containing a [...] class keep an
+    # iterative DP over (string position, pattern token index), but now
+    # over cached tokens and with both inputs capped above, so its cost
+    # is bounded. (The old DP also iterated ti ascending while the
+    # asterisk recurrence reads cur[ti + 1], which made patterns like
+    # '*a' / 'a*c' wrongly fail to match; the two-pointer matcher and
+    # the descending DP below both fix that, matching SQLite.)
     private def glob_match(str : String, pattern : String) : Bool
+      if pattern.size > GLOB_MAX_PATTERN_CHARS
+        raise DB::Error.new("GLOB pattern too long (#{pattern.size} characters, maximum is #{GLOB_MAX_PATTERN_CHARS})")
+      end
+      if str.size > GLOB_MAX_STRING_CHARS
+        raise DB::Error.new("GLOB string too long (#{str.size} characters, maximum is #{GLOB_MAX_STRING_CHARS})")
+      end
+      compiled = glob_pattern(pattern)
       s = str.chars
-      tokens = glob_tokens(pattern)
+      tokens = compiled.tokens
+      if compiled.has_class
+        glob_match_dp(s, tokens)
+      else
+        glob_match_linear(s, tokens)
+      end
+    end
+
+    # Tokenize `pattern`, caching the result per pattern string with the
+    # same bounded (128, clear-wholesale) policy as the LIKE/REGEXP
+    # caches above, so a per-row GLOB over a large table compiles once.
+    private def glob_pattern(pattern : String) : GlobPattern
+      if cached = @glob_pattern_cache[pattern]?
+        return cached
+      end
+      @glob_pattern_cache.clear if @glob_pattern_cache.size >= GLOB_PATTERN_CACHE_MAX
+      compiled = compile_glob_pattern(pattern)
+      @glob_pattern_cache[pattern] = compiled
+      compiled
+    end
+
+    private def compile_glob_pattern(pattern : String) : GlobPattern
+      chars = pattern.chars
+      tokens = Array(GlobToken).new
+      has_class = false
+      i = 0
+      while i < chars.size
+        c = chars[i]
+        case c
+        when '*'
+          # Collapse a run of *s into one token (equivalent semantics).
+          unless tokens[-1]?.try(&.asterisk)
+            tokens << GlobToken.new(asterisk: true, any: false, char: nil, chars: nil, negated: false)
+          end
+          i += 1
+        when '?'
+          tokens << GlobToken.new(asterisk: false, any: true, char: nil, chars: nil, negated: false)
+          i += 1
+        when '['
+          parsed = parse_glob_class(chars, i)
+          if parsed
+            members, negated, next_i = parsed
+            tokens << GlobToken.new(asterisk: false, any: false, char: nil, chars: members, negated: negated)
+            has_class = true
+            i = next_i
+          else
+            # Unterminated [ is a literal [ (SQLite semantics).
+            tokens << GlobToken.new(asterisk: false, any: false, char: '[', chars: nil, negated: false)
+            i += 1
+          end
+        else
+          tokens << GlobToken.new(asterisk: false, any: false, char: c, chars: nil, negated: false)
+          i += 1
+        end
+      end
+      GlobPattern.new(tokens: tokens, has_class: has_class)
+    end
+
+    # Linear two-pointer matcher for patterns without character classes
+    # (tokens are only *, ?, or literals). `star`/`star_si` remember the
+    # most recent * and how much of the string it has absorbed; on a
+    # mismatch the * absorbs one more character and matching resumes
+    # just after it. Each backtrack advances star_si, so the loop is
+    # O(n + m) overall. Verified equivalent to the DP matcher (and to
+    # SQLite) over all *, ?, literal patterns up to length 6 against
+    # all strings up to length 7 over a 2-char alphabet.
+    private def glob_match_linear(s : Array(Char), tokens : Array(GlobToken)) : Bool
+      n = s.size
+      m = tokens.size
+      si = 0
+      ti = 0
+      star = -1
+      star_si = 0
+      while si < n
+        if ti < m && tokens[ti].asterisk
+          star = ti
+          star_si = si
+          ti += 1
+        elsif ti < m && glob_token_matches?(tokens[ti], s[si])
+          si += 1
+          ti += 1
+        elsif star >= 0
+          ti = star + 1
+          star_si += 1
+          si = star_si
+        else
+          return false
+        end
+      end
+      while ti < m && tokens[ti].asterisk
+        ti += 1
+      end
+      ti == m
+    end
+
+    private def glob_token_matches?(tok : GlobToken, c : Char) : Bool
+      return true if tok.any
+      if members = tok.chars
+        glob_class_matches?(members, tok.negated, c)
+      else
+        tok.char == c
+      end
+    end
+
+    # DP fallback for patterns containing a character class. Rows are
+    # built over ti DESCENDING because the asterisk recurrence reads
+    # cur[ti + 1] (same string position, next token); ascending order
+    # read a stale value from the previous row and dropped matches.
+    private def glob_match_dp(s : Array(Char), tokens : Array(GlobToken)) : Bool
       n = s.size
       m = tokens.size
       # dp[si][ti] built backwards; prev/cur rows over ti.
@@ -5978,56 +6135,25 @@ module TrashPandaDB::SQL
       cur = Array(Bool).new(m + 1, false)
       prev[m] = true
       (m - 1).downto(0) do |ti|
-        prev[ti] = tokens[ti][:asterisk] && prev[ti + 1]
+        prev[ti] = tokens[ti].asterisk && prev[ti + 1]
       end
       (n - 1).downto(0) do |si|
         cur[m] = false
-        m.times do |ti|
+        (m - 1).downto(0) do |ti|
           tok = tokens[ti]
-          if tok[:asterisk]
+          if tok.asterisk
             cur[ti] = cur[ti + 1] || prev[ti]
-          elsif tok[:any]
+          elsif tok.any
             cur[ti] = prev[ti + 1]
-          elsif !tok[:chars].nil?
-            cur[ti] = glob_class_matches?(tok[:chars].not_nil!, tok[:negated], s[si]) && prev[ti + 1]
+          elsif !tok.chars.nil?
+            cur[ti] = glob_class_matches?(tok.chars.not_nil!, tok.negated, s[si]) && prev[ti + 1]
           else
-            cur[ti] = s[si] == tok[:char] && prev[ti + 1]
+            cur[ti] = s[si] == tok.char && prev[ti + 1]
           end
         end
         prev, cur = cur, prev
       end
       prev[0]
-    end
-
-    private def glob_tokens(pattern : String) : Array(NamedTuple(asterisk: Bool, any: Bool, char: Char?, chars: Array(Char)?, negated: Bool))
-      chars = pattern.chars
-      tokens = Array(NamedTuple(asterisk: Bool, any: Bool, char: Char?, chars: Array(Char)?, negated: Bool)).new
-      i = 0
-      while i < chars.size
-        c = chars[i]
-        case c
-        when '*'
-          tokens << {asterisk: true, any: false, char: nil, chars: nil, negated: false}
-          i += 1
-        when '?'
-          tokens << {asterisk: false, any: true, char: nil, chars: nil, negated: false}
-          i += 1
-        when '['
-          parsed = parse_glob_class(chars, i)
-          if parsed
-            members, negated, next_i = parsed
-            tokens << {asterisk: false, any: false, char: nil, chars: members, negated: negated}
-            i = next_i
-          else
-            tokens << {asterisk: false, any: false, char: '[', chars: nil, negated: false}
-            i += 1
-          end
-        else
-          tokens << {asterisk: false, any: false, char: c, chars: nil, negated: false}
-          i += 1
-        end
-      end
-      tokens
     end
 
     # Returns {members, negated, index_after_closing_bracket} or nil if the

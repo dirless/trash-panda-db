@@ -444,6 +444,105 @@ class SqlStringAndScalarFunctionsLikeTest < TPDBTest
     end
   end
 
+  # Q-03: leading/trailing * must match (the old DP iterated token rows
+  # ascending while the * recurrence reads the current row's next cell,
+  # so '*a' and 'a*c' wrongly failed; SQLite returns 1 for all of these).
+  def test_glob_star_prefix_and_infix_match
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('a'), ('aa'), ('ba'), ('foobar'), ('abc'), ('ac'), ('x')"
+      assert_equal ["a", "aa", "ba"], db.query_all("SELECT s FROM t WHERE s GLOB '*a'", as: String).sort
+      assert_equal ["foobar"], db.query_all("SELECT s FROM t WHERE s GLOB '*bar'", as: String)
+      assert_equal ["abc"], db.query_all("SELECT s FROM t WHERE s GLOB '*abc'", as: String)
+      assert_equal ["abc", "ac"], db.query_all("SELECT s FROM t WHERE s GLOB 'a*c'", as: String).sort
+      assert_equal ["a", "aa", "abc", "ac", "ba", "foobar"], db.query_all("SELECT s FROM t WHERE s GLOB '*a*'", as: String).sort
+      # Consecutive stars collapse to one: any string containing 'a'.
+      assert_equal ["a", "aa", "abc", "ac", "ba", "foobar"], db.query_all("SELECT s FROM t WHERE s GLOB '**a**'", as: String).sort
+      # ? matches exactly one char: any 2-char string ending in 'a'.
+      assert_equal ["aa", "ba"], db.query_all("SELECT s FROM t WHERE s GLOB '?a'", as: String).sort
+      assert_equal ["aa", "ac", "ba"], db.query_all("SELECT s FROM t WHERE s GLOB '??'", as: String).sort
+    end
+  end
+
+  # Character-class patterns keep the DP path; pin its semantics incl.
+  # unterminated [ as a literal, and * interacting with a class.
+  def test_glob_character_class_with_star_and_unterminated
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('ax'), ('bx'), ('cx'), ('a'), ('[a'), ('['), ('ab')"
+      # [ab]* : trailing * absorbs the rest, incl. nothing ('a') / 'b' ('ab').
+      assert_equal ["a", "ab", "ax", "bx"], db.query_all("SELECT s FROM t WHERE s GLOB '[ab]*'", as: String).sort
+      assert_equal ["ax", "bx", "cx"], db.query_all("SELECT s FROM t WHERE s GLOB '*x'", as: String).sort
+      assert_equal ["ax", "bx", "cx"], db.query_all("SELECT s FROM t WHERE s GLOB '[a-c]x'", as: String).sort
+      assert_equal ["cx"], db.query_all("SELECT s FROM t WHERE s GLOB '[^ab]x'", as: String)
+      # '[a' is unterminated, so [ is literal and 'a' follows it.
+      assert_equal ["[a"], db.query_all("SELECT s FROM t WHERE s GLOB '[a'", as: String)
+      assert_equal ["["], db.query_all("SELECT s FROM t WHERE s GLOB '[[]'", as: String)
+    end
+  end
+
+  # Q-03: absurd pattern/string lengths raise DB::Error immediately
+  # instead of running a quadratic match (same error style as LIKE's
+  # ESCAPE check and REGEXP's invalid-pattern error).
+  def test_glob_oversized_pattern_and_string_raise
+    with_mem_db do |db|
+      long_pat = "a" * 10_001
+      assert_raises_matching(DB::Error, /GLOB pattern too long/) do
+        db.query_one("SELECT CAST('abc' GLOB ? AS INTEGER)", long_pat, as: Int64)
+      end
+      long_str = "a" * 1_000_001
+      assert_raises_matching(DB::Error, /GLOB string too long/) do
+        db.query_one("SELECT CAST(? GLOB 'a*' AS INTEGER)", long_str, as: Int64)
+      end
+      # Exactly at the caps still works (pattern is 9,999 literals + '*' = 10,000).
+      assert_equal 1_i64, db.query_one("SELECT CAST(? GLOB ? AS INTEGER)", "a" * 1_000_000, "a" * 9_999 + "*", as: Int64)
+    end
+  end
+
+  # Q-03 pathological case from the review: a 20k-char subject against a
+  # 20k-char pattern. The pattern exceeds the 10k cap, so it errors
+  # immediately; with the linear matcher the in-cap variant (9,999-char
+  # pattern vs 20k-char subject, many backtracking stars) just returns
+  # the correct answer. Completion within the spec's own runtime is the
+  # assertion -- no wall-clock timing.
+  def test_glob_pathological_lengths_complete_or_error_fast
+    with_mem_db do |db|
+      assert_raises_matching(DB::Error, /GLOB pattern too long/) do
+        db.query_one("SELECT CAST(? GLOB ? AS INTEGER)", "a" * 20_000, "a" * 19_999 + "*", as: Int64)
+      end
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t (s) VALUES (?)", "a" * 20_000
+      # 'a' * 9_998 + '*b' can never match (no trailing b): forces the
+      # * backtracking path over the whole 20k subject.
+      backtrack_pat = "a" * 9_998 + "*b"
+      assert_empty db.query_all("SELECT s FROM t WHERE s GLOB ?", backtrack_pat, as: String)
+      # And the matching variant returns the row.
+      assert_equal ["a" * 20_000], db.query_all("SELECT s FROM t WHERE s GLOB ?", "a" * 9_999 + "*", as: String)
+      # Character-class pattern (DP path) at moderate sizes stays correct.
+      assert_equal ["a" * 20_000], db.query_all("SELECT s FROM t WHERE s GLOB ?", "[a]*", as: String)
+    end
+  end
+
+  # Token cache churn: more distinct bound patterns than the 128-entry
+  # cache capacity must stay correct, and a repeated pattern still
+  # resolves after the cache clears (mirrors the LIKE cache spec).
+  def test_glob_many_distinct_bound_patterns_stay_correct
+    with_mem_db do |db|
+      db.exec "CREATE TABLE t (s TEXT)"
+      db.exec "INSERT INTO t VALUES ('needle0'), ('other')"
+      (0...300).each do |i|
+        pat = i.zero? ? "needle*" : "nomatch#{i}*"
+        rows = db.query_all("SELECT s FROM t WHERE s GLOB ?", pat, as: String)
+        assert_equal(i.zero? ? ["needle0"] : [] of String, rows, "pattern #{i}")
+      end
+      rows = db.query_all("SELECT s FROM t WHERE s GLOB ?", "needle*", as: String)
+      assert_equal ["needle0"], rows
+      # Class patterns through the same cache churn.
+      rows = db.query_all("SELECT s FROM t WHERE s GLOB ?", "[no]*", as: String)
+      assert_equal ["needle0", "other"].sort, rows.sort
+    end
+  end
+
   def test_like_escape_escaped_percent_and_underscore
     with_mem_db do |db|
       db.exec "CREATE TABLE t (s TEXT)"
