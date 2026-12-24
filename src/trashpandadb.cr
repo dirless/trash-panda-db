@@ -130,14 +130,31 @@ module RaftNodeServer
   # Rate-limit key for a peer socket: its IP (port excluded, so reconnects
   # from the same host share one counter). Falls back to the full remote
   # address string when it is not an IPAddress.
-  def self.remote_source_key(sock : TCPSocket) : String
-    remote_source_key(sock.remote_address)
+  def self.remote_source_key(sock : IO) : String
+    if sock.responds_to?(:remote_address)
+      addr = sock.remote_address
+      addr ? remote_source_key(addr.as(Socket::Address)) : "unknown"
+    else
+      "unknown"
+    end
+  rescue
+    "unknown"
   end
 
   def self.remote_source_key(addr : Socket::Address) : String
     addr.is_a?(Socket::IPAddress) ? addr.address : addr.to_s
   rescue
     "unknown"
+  end
+
+  # S-02 (#228): remote address of a client socket, or nil when the IO
+  # does not expose one (e.g. an in-process spec double). TCPSocket and
+  # OpenSSL::SSL::Socket both answer remote_address (the SSL socket
+  # delegates to its wrapped IO and may return nil).
+  private def self.client_remote_address(sock : IO) : Socket::Address?
+    sock.responds_to?(:remote_address) ? sock.remote_address.as(Socket::Address?) : nil
+  rescue
+    nil
   end
 
   # Destination for client-connection error logs; the supported seam for specs
@@ -158,9 +175,31 @@ module RaftNodeServer
   # symptom. Log the peer, the action when it was parsed, and the error
   # class/message. Never log the request line: it may carry SQL payloads or
   # the client token.
-  def self.log_connection_error(peer : Socket::Address, action : String?, ex : Exception)
-    message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")
-    @@log_io.puts "client connection error from #{peer} action=#{action || "none"}: #{ex.class}: #{message}"
+  # S-06 (#244): client-supplied strings (the action field) reach log
+  # lines verbatim, so an attacker-chosen action can forge log entries
+  # with embedded newlines. Collapse control characters to spaces and
+  # cap the length, mirroring the message sanitization below. Returns
+  # "none" for a missing action, matching the historical log format.
+  def self.sanitize_for_log(value : String?) : String
+    return "none" if value.nil?
+    cleaned = value.gsub(/[\x00-\x1f\x7f]+/, " ")[0, 64]
+    cleaned.empty? ? "none" : cleaned
+  end
+
+  # S-07 (#245): per-statement wall-clock deadline armed on the
+  # standalone server's Database (see run). 30 s sits inside the 45 s
+  # CLIENT_HANDLING_BUDGET (5 s read + 30 s forward + 10 s reply write)
+  # so a statement that trips it still gets a well-formed error reply
+  # instead of a disconnected client, and a follower forwarding to the
+  # leader still fits its FORWARD_TIMEOUT. The Q-02 materialization
+  # budget (#216) bounds join/CTE memory; this bounds the residual
+  # mutex hold time of long single-table scans (see query_timeout in
+  # sql/database.cr).
+  CLIENT_STATEMENT_TIMEOUT_MS = 30_000_i64
+
+  def self.log_connection_error(peer : Socket::Address?, action : String?, ex : Exception)
+    message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")[0, 512]
+    @@log_io.puts "client connection error from #{peer} action=#{sanitize_for_log(action)}: #{ex.class}: #{message}"
   rescue
     nil
   end
@@ -216,7 +255,7 @@ module RaftNodeServer
       if deadline
         remaining = deadline - Time.instant
         raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
-        io.read_timeout = remaining if io.is_a?(TCPSocket)
+        io.read_timeout = remaining if io.is_a?(TCPSocket) || io.is_a?(OpenSSL::SSL::Socket)
       end
       byte = io.read_byte
       if byte.nil?
@@ -736,7 +775,11 @@ module RaftNodeServer
       read_bounded_line(fwd, MAX_CLIENT_REPLY_SIZE, Time.instant + FORWARD_TIMEOUT) ||
         %({"ok":false,"error":"no reply from leader"})
     rescue ex
-      JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed: #{ex.message}" } }
+      # S-06 (#244): the exception detail stays server-side (logged);
+      # the client only learns that forwarding failed — peer socket/DNS
+      # error text must not leak internal addressing or stack detail.
+      log_connection_error(client_remote_address(fwd.not_nil!), "forward", ex) rescue nil
+      JSON.build { |j| j.object { j.field "ok", false; j.field "error", "forward failed" } }
     ensure
       fwd.try &.close rescue nil
     end
@@ -807,18 +850,22 @@ module RaftNodeServer
     end
   end
 
-  def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
+  def self.handle_client(sock : IO, node : TrashPandaDB::Replication::RaftNode,
                          db : TrashPandaDB::SQL::Database, token : String? = client_token,
                          readonly_token : String? = client_token_readonly,
                          write_timeout : Time::Span = CLIENT_REPLY_WRITE_TIMEOUT)
     action : String? = nil
     begin
-    sock.read_timeout = CLIENT_READ_TIMEOUT
-    sock.write_timeout = write_timeout
+    if sock.responds_to?(:read_timeout=)
+      sock.read_timeout = CLIENT_READ_TIMEOUT
+    end
+    if sock.responds_to?(:write_timeout=)
+      sock.write_timeout = write_timeout
+    end
     line = begin
       read_bounded_line(sock, MAX_CLIENT_LINE_SIZE, Time.instant + CLIENT_LINE_DEADLINE)
     rescue ex : LineTooLong | IO::TimeoutError
-      log_connection_error(sock.remote_address, nil, ex)
+      log_connection_error(client_remote_address(sock), nil, ex)
       return
     end
     unless line
@@ -902,8 +949,8 @@ module RaftNodeServer
 
       when "join"
         # A new node requests admission. node_id, raft_addr, client_addr are required.
-        remote = sock.remote_address
-        remote_host = remote.is_a?(Socket::IPAddress) ? remote.address : nil
+        remote = client_remote_address(sock)
+        remote_host = remote.try { |r| r.is_a?(Socket::IPAddress) ? r.address : nil }
         handle_join(line.strip, req, node, remote_host)
 
       when "propose"
@@ -1015,18 +1062,34 @@ module RaftNodeServer
         end
 
       else
-        JSON.build { |j| j.object { j.field "ok", false; j.field "error", "unknown action: #{action}" } }
+        JSON.build { |j| j.object { j.field "ok", false; j.field "error", "unknown action: #{action.to_s[0, 64]}" } }
       end
     rescue ex : DB::Error
       JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "db error" } }
+    rescue ex : Unauthorized | RateLimited
+      # S-06 (#244): these two carry fixed, client-safe messages
+      # ("unauthorized" / "rate limited") by construction — the only
+      # exceptions whose text may reach the wire from this rescue.
+      log_connection_error(client_remote_address(sock), action, ex)
+      JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message.not_nil! } }
     rescue ex
-      log_connection_error(sock.remote_address, action, ex)
-      JSON.build { |j| j.object { j.field "ok", false; j.field "error", ex.message || "error" } }
+      # S-06 (#244): raw exception text (file paths, peer addresses,
+      # internal class detail) must not reach clients. Log it
+      # server-side and answer with a generic error; DB::Error above
+      # keeps its specific message (SQL errors are the client's own
+      # input echoed back, and specs rely on them).
+      log_connection_error(client_remote_address(sock), action, ex)
+      JSON.build { |j| j.object { j.field "ok", false; j.field "error", "internal error" } }
     end
 
     sock.puts(bounded_reply(response))
+    # S-02 (#228): OpenSSL::SSL::Socket buffers writes (IO::Buffered),
+    # so flush before the ensure-close below tears the connection down;
+    # on a plain TCPSocket this is a no-op in practice. Without it a
+    # TLS client would wait for a reply that sits in the server buffer.
+    sock.flush
     rescue ex
-      log_connection_error(sock.remote_address, action, ex)
+      log_connection_error(client_remote_address(sock), action, ex)
     ensure
       sock.close rescue nil
     end
@@ -1050,6 +1113,26 @@ module RaftNodeServer
   rescue ex : Socket::BindError
     STDERR.puts "Error: could not bind client address #{addr}: #{ex.message}"
     exit 1
+  end
+
+  # S-02 (#228): returns the plain TCPServer when no TLS cert/key pair is
+  # configured, or the same server wrapped in an OpenSSL::SSL::Server.
+  # Kept as its own method (rather than inlined in `run`) so the listener
+  # construction does not disturb typer inference for the rest of `run`.
+  # Bad cert/key material is a fatal startup error, like a bind failure.
+  def self.wrap_client_listener(server : TCPServer, cert : String?, key : String?) : Socket::Server
+    return server unless cert && key
+    begin
+      ctx = TrashPandaDB::ClientTLS.server_context(cert, key)
+    rescue ex
+      STDERR.puts "ERROR: could not load client TLS cert/key (#{cert} / #{key}): #{ex.message}"
+      exit 1
+    end
+    ssl_server = OpenSSL::SSL::Server.new(server, ctx)
+    # Handshake in the handler fiber, not the accept loop: a plaintext
+    # or stalled peer must not block accepting other clients.
+    ssl_server.start_immediately = false
+    ssl_server
   end
 
   def self.env_or(name : String, fallback : String) : String
@@ -1083,7 +1166,9 @@ module RaftNodeServer
     client_peers : Hash(String, String),
     data_dir : String?,
     join_addr : String?,
-    insecure_raft : Bool = false do
+    insecure_raft : Bool = false,
+    client_tls_cert : String? = nil,
+    client_tls_key : String? = nil do
     def joining? : Bool
       !join_addr.nil?
     end
@@ -1093,7 +1178,8 @@ module RaftNodeServer
     "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
     "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
     "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
-    "[--join HOST:PORT] [--data-dir DIR] [--insecure-raft]\n" \
+    "[--join HOST:PORT] [--data-dir DIR] [--insecure-raft] " \
+    "[--client-tls-cert PATH --client-tls-key PATH]\n" \
     "       trashpandadb migrate <path>     Migrate a v1 (JSON) database file to the current format"
   end
 
@@ -1140,6 +1226,10 @@ module RaftNodeServer
     dns_min_cluster_size = env_int("DNS_MINIMUM_CLUSTER_SIZE", 3)
     join_addr       = nil.as(String?)
     insecure_raft   = false
+    # S-02 (#228): optional client-plane TLS. Flags win over the
+    # TPDB_CLIENT_TLS_CERT/KEY env vars; see ClientTLS for scope.
+    client_tls_cert = TrashPandaDB::ClientTLS.env_value(TrashPandaDB::ClientTLS::CERT_ENV)
+    client_tls_key  = TrashPandaDB::ClientTLS.env_value(TrashPandaDB::ClientTLS::KEY_ENV)
 
     OptionParser.parse(argv) do |opts|
       opts.banner = parse_config_banner
@@ -1158,6 +1248,10 @@ module RaftNodeServer
       opts.on("--data-dir DIR",        "Persistent data directory")                           { |v| data_dir = v }
       opts.on("--insecure-raft",       "Allow plaintext Raft RPC on a non-loopback bind " \
                                       "(requires no #{REPLICATION_KEY_ENV}; loopback plaintext is always allowed)") { insecure_raft = true }
+      opts.on("--client-tls-cert PATH", "TLS certificate chain for the client port " \
+                                      "(env #{TrashPandaDB::ClientTLS::CERT_ENV}; needs --client-tls-key)") { |v| client_tls_cert = v }
+      opts.on("--client-tls-key PATH",  "TLS private key for the client port " \
+                                      "(env #{TrashPandaDB::ClientTLS::KEY_ENV}; needs --client-tls-cert)") { |v| client_tls_key = v }
       opts.on("-h", "--help",          "Show help")                                           { puts opts; exit }
     end
 
@@ -1198,7 +1292,15 @@ module RaftNodeServer
       exit 1
     end
 
-    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr, insecure_raft)
+    # S-02 (#228): exactly one of cert/key is a startup error here rather
+    # than a confusing OpenSSL failure later; both or neither.
+    if client_tls_cert.nil? != client_tls_key.nil?
+      STDERR.puts "ERROR: --client-tls-cert and --client-tls-key must be given together " \
+                  "(or set both #{TrashPandaDB::ClientTLS::CERT_ENV} and #{TrashPandaDB::ClientTLS::KEY_ENV})"
+      exit 1
+    end
+
+    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr, insecure_raft, client_tls_cert, client_tls_key)
   end
 
   def self.run(argv : Array(String))
@@ -1268,6 +1370,9 @@ module RaftNodeServer
     else
       TrashPandaDB::SQL::Database.new
     end
+    # S-07 (#245): bound how long one network statement may hold the
+    # execution mutex (see CLIENT_STATEMENT_TIMEOUT_MS).
+    db.statement_timeout_ms = CLIENT_STATEMENT_TIMEOUT_MS
     node = TrashPandaDB::Replication::RaftNode.new(
       node_id:     node_id,
       listen_addr: raft_addr,
@@ -1279,8 +1384,12 @@ module RaftNodeServer
     )
     start_node_or_exit(node, raft_addr)
 
-    # Client API server
-    client_server = bind_client_server(client_addr)
+    # Client API server. S-02 (#228): with --client-tls-cert/--client-tls-key
+    # (or TPDB_CLIENT_TLS_CERT/KEY) the listener is wrapped in TLS; the
+    # token checks above and in handle_client are unchanged, so TLS is
+    # available on non-loopback binds only WITH a configured token, never
+    # instead of one.
+    client_server = wrap_client_listener(bind_client_server(client_addr), config.client_tls_cert, config.client_tls_key)
 
     active_handlers = 0
     handlers_mu = Mutex.new
@@ -1305,7 +1414,24 @@ module RaftNodeServer
           next
         end
         spawn do
-          handle_client(sock, node, db)
+          sock_io : IO = sock
+          # S-02 (#228): on a TLS listener the handshake runs here, in the
+          # handler fiber (start_immediately = false above). A plaintext
+          # or broken handshake raises OpenSSL::SSL::Error, is logged, and
+          # the connection is dropped — no request reaches handle_client.
+          # `next` cannot be used from inside this nested spawn (it targets
+          # the outer accept loop), so a flag gates handle_client instead.
+          handshake_failed = false
+          if ssl_sock = sock_io.as?(OpenSSL::SSL::Socket::Server)
+            begin
+              ssl_sock.accept
+            rescue ex
+              handshake_failed = true
+              log_connection_error(client_remote_address(ssl_sock), nil, ex)
+              ssl_sock.close rescue nil
+            end
+          end
+          handle_client(sock_io, node, db) unless handshake_failed
         ensure
           handlers_mu.synchronize { active_handlers -= 1 if active_handlers > 0 }
         end

@@ -7,6 +7,21 @@ require "http/params"
 #
 # URL format: trashpandaraft://host:port
 #
+# Optional query parameters:
+#   ?token=...   client token. DEPRECATED (S-02/#228): a token in a URI
+#                query parameter leaks wherever the connection string is
+#                logged or stored, so prefer the TPDB_CLIENT_TOKEN env var.
+#                The query param is still honoured when no env token is
+#                set, but only for compatibility with existing
+#                deployments; new deployments should set
+#                TPDB_CLIENT_TOKEN and keep secrets out of URIs. Env wins
+#                when both are set.
+#   ?tls=1       dial the client port over TLS (see TrashPandaDB::ClientTLS;
+#                TPDB_CLIENT_TLS=1 is the env equivalent and ?tls= wins
+#                over it). The server certificate is always verified.
+#   ?tls_ca=PATH trust anchor for TLS verification (TPDB_CLIENT_TLS_CA env
+#                fallback); without it the system trust store is used.
+#
 # Each statement creates a fresh TCP connection (the Raft server is
 # request-per-connection). The DB::Database connection pool holds lightweight
 # connection objects that carry only the URI; there is no persistent socket.
@@ -66,8 +81,16 @@ class TrashPandaDB::RaftDriver < DB::Driver
       host = @uri.host || "localhost"
       port = @uri.port || 9002
 
-      token = HTTP::Params.parse(@uri.query || "")["token"]?
-      token = ENV["TPDB_CLIENT_TOKEN"]? if token.nil? || token.empty?
+      params = HTTP::Params.parse(@uri.query || "")
+      # S-02 (#228): env token now takes precedence over the deprecated
+      # ?token= URI query parameter (which commonly leaks via
+      # connection-string logging). The query param still works when no
+      # env token is set, for compatibility.
+      token = ENV["TPDB_CLIENT_TOKEN"]?
+      if token.nil? || token.empty?
+        token = params["token"]?
+        token = nil if token && token.empty?
+      end
       payload = JSON.build do |j|
         j.object do
           j.field "action", action
@@ -83,15 +106,30 @@ class TrashPandaDB::RaftDriver < DB::Driver
         end
       end
 
-      sock = TCPSocket.new(host, port, connect_timeout: 5.seconds, dns_timeout: 2.seconds)
+      # S-02 (#228): optional TLS dial (?tls=1, or TPDB_CLIENT_TLS=1 env;
+      # the URI param wins when present). ?tls_ca=PATH / TPDB_CLIENT_TLS_CA
+      # pin the trust anchor; the server cert is always verified (see
+      # ClientTLS.client_context) — there is no unverified mode.
+      use_tls = params.has_key?(TrashPandaDB::ClientTLS::TLS_PARAM) ?
+        TrashPandaDB::ClientTLS.enabled?(params[TrashPandaDB::ClientTLS::TLS_PARAM]?) :
+        TrashPandaDB::ClientTLS.env_enabled?
+      tls_ca = params[TrashPandaDB::ClientTLS::TLS_CA_PARAM]?
+      tls_ca = TrashPandaDB::ClientTLS.env_ca if tls_ca.nil? || tls_ca.empty?
+
+      sock = use_tls ?
+        TrashPandaDB::ClientTLS.open_client(host, port, tls_ca) :
+        TCPSocket.new(host, port, connect_timeout: 5.seconds, dns_timeout: 2.seconds)
       # Must outlast the server-side forwarding chain: a request landing on
       # a follower waits for the leader (FORWARD_TIMEOUT, 30s) before its
       # reply comes back. See RaftNodeServer::CLIENT_HANDLING_BUDGET in
       # trashpandadb.cr (CLIENT_READ_TIMEOUT + FORWARD_TIMEOUT +
       # CLIENT_REPLY_WRITE_TIMEOUT = 45s). Keep >= that budget.
-      sock.read_timeout = 45.seconds
-      sock.write_timeout = 5.seconds
+      sock.read_timeout = 45.seconds if sock.responds_to?(:read_timeout=)
+      sock.write_timeout = 5.seconds if sock.responds_to?(:write_timeout=)
       sock.puts(payload)
+      # S-02 (#228): an SSL socket buffers writes; flush before reading
+      # the reply or the request never leaves the client buffer.
+      sock.flush
       raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE, Time.instant + 45.seconds) || %({"ok":false,"error":"no response from Raft node"})
       sock.close
       parsed = JSON.parse(raw)
@@ -115,7 +153,7 @@ class TrashPandaDB::RaftDriver < DB::Driver
         if deadline
           remaining = deadline - Time.instant
           raise IO::TimeoutError.new("line read deadline exceeded") if remaining <= 0.seconds
-          io.read_timeout = remaining if io.is_a?(TCPSocket)
+          io.read_timeout = remaining if io.is_a?(TCPSocket) || io.is_a?(OpenSSL::SSL::Socket)
         end
         byte = io.read_byte
         if byte.nil?

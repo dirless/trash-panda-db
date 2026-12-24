@@ -485,6 +485,27 @@ class RaftDriverJsonDecodingRobustnessTest < TPDBTest
       end
     end
   end
+
+  def test_env_token_takes_precedence_over_uri_token
+    # S-02 (#228): TPDB_CLIENT_TOKEN now wins when both are set; the
+    # ?token= query param remains only as a no-env fallback.
+    previous = ENV["TPDB_CLIENT_TOKEN"]?
+    ENV["TPDB_CLIENT_TOKEN"] = "envtok"
+    server = RaftDriverFakeServer.new(%({"ok":true,"cols":[],"rows":[]}))
+    begin
+      DB.open "trashpandaraft://127.0.0.1:#{server.port}?token=uritok" do |db|
+        db.query("SELECT 1") { |rs| rs.move_next }
+      end
+      assert_equal "envtok", server.recorded.first["token"].as_s
+    ensure
+      server.close
+      if previous
+        ENV["TPDB_CLIENT_TOKEN"] = previous
+      else
+        ENV.delete("TPDB_CLIENT_TOKEN")
+      end
+    end
+  end
 end
 
 class RaftDriverTransactionTest < TPDBTest

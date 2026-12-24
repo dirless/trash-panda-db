@@ -10,8 +10,17 @@ require "./spec_helper"
 module CliE2eHelpers
   def cli_e2e_run(script : String, args : Array(String), timeout : Time::Span = 120.seconds) : {Bool, String, Int32}
     output = IO::Memory.new
-    status = Process.run("crystal", ["run", script, "--no-color", "--"] + args,
-      output: output, error: output)
+    # S-02 (#228): the server entrypoint no-ops under CRYSTAL_SPEC_CONTEXT
+    # (set by spec files that require it in-process); clear it so the
+    # subprocess actually runs. Other scripts ignore the var.
+    saved_ctx = ENV["CRYSTAL_SPEC_CONTEXT"]?
+    ENV.delete("CRYSTAL_SPEC_CONTEXT")
+    begin
+      status = Process.run("crystal", ["run", script, "--no-color", "--"] + args,
+        output: output, error: output)
+    ensure
+      ENV["CRYSTAL_SPEC_CONTEXT"] = saved_ctx if saved_ctx
+    end
     code = status.success? ? 0 : 1
     {status.success?, output.to_s, code}
   end
@@ -193,6 +202,27 @@ class MigrateCliE2eTest < TPDBTest
     ok, output_text, _ = cli_e2e_run(migrate_binary, ["migrate"])
     refute ok
     assert_includes output_text, "Usage: trashpandadb migrate <path>"
+  end
+end
+
+class ClientTlsCliE2eTest < TPDBTest
+  include CliE2eHelpers
+
+  # S-02 (#228): exactly one of --client-tls-cert/--client-tls-key is a fatal
+  # startup error, per the both-or-neither rule in parse_config. Options are
+  # given on an otherwise valid loopback command line (127.0.0.1 client, no
+  # token needed) so the mismatch check is what fires; parse_config exits
+  # before any listener is bound, so this is a fast subprocess run.
+  def test_only_one_of_client_tls_cert_key_is_a_startup_error
+    binary = File.expand_path("../src/trashpandadb.cr", __DIR__)
+    [%w[--client-tls-cert /nonexistent/cert.pem],
+     %w[--client-tls-key /nonexistent/key.pem]].each do |extra|
+      ok, output_text, _ = cli_e2e_run(binary,
+        ["--node-id", "n1", "--raft", "127.0.0.1:#{cli_e2e_free_port}",
+         "--client", "127.0.0.1:#{cli_e2e_free_port}"] + extra)
+      refute ok, "expected exit failure for #{extra.join(' ')}: #{output_text}"
+      assert_includes output_text, "--client-tls-cert and --client-tls-key must be given together"
+    end
   end
 end
 

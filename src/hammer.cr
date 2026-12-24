@@ -39,6 +39,29 @@ OptionParser.parse do |p|
   p.on("--help",               "Show this help")                                       { puts p; exit                 }
 end
 
+# S-04 (#242): --image reaches podman CLI invocations below. Every
+# invocation runs via Process.run with an argv array (no shell), and the
+# image name is additionally validated against a conservative podman
+# reference grammar so a value like "--privileged" (option injection) or
+# "img; rm -rf /" is refused up front rather than passed through. The
+# grammar covers the forms hammer users need: [registry[:port]/]name[:tag]
+# [\@sha256:digest], lowercase name components separated by . _ or -.
+IMAGE_RE = /\A(?:(?:[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\.[a-zA-Z]{2,}|:\d+))?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+|[a-z0-9]+(?:[._-][a-z0-9]+)*)(?::[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?\z/
+
+def valid_image?(image : String) : Bool
+  image.matches?(IMAGE_RE)
+end
+
+# Run a command as an argv array (never through a shell), discarding its
+# stdout/stderr like the old shell calls with output redirected away, and
+# report success like Kernel.system. Kept as a top-level helper so the
+# chaos/teardown call sites stay one-liners.
+def run_quiet(cmd : String, args : Array(String)) : Bool
+  Process.run(cmd, args, output: Process::Redirect::Close, error: Process::Redirect::Close).success?
+rescue
+  false
+end
+
 # ── Constants ─────────────────────────────────────────────────────────────────
 
 RAFT_PORT   = 9001
@@ -171,14 +194,18 @@ hports   = Array(Int32).new(node_count) { find_free_port }
 addrs    = hports.map { |p| "127.0.0.1:#{p}" }
 
 using_podman = connect.empty?
+
+if using_podman && !valid_image?(image)
+  abort "Invalid --image value: #{image.inspect} (expected [registry[:port]/]name[:tag])"
+end
 data_dirs    = Array(String?).new(node_count) { nil }
 
 if using_podman
   if build
     puts "► Building binary..."
-    abort "Build failed" unless system("crystal build src/trashpandadb.cr -o bin/trashpandadb 2>&1")
+    abort "Build failed" unless Process.run("crystal", ["build", "src/trashpandadb.cr", "-o", "bin/trashpandadb"]).success?
     puts "► Building image #{image}..."
-    abort "Image build failed" unless system("podman build -t #{image} -f Containerfile . > /dev/null 2>&1")
+    abort "Image build failed" unless run_quiet("podman", ["build", "-t", image, "-f", "Containerfile", "."])
   end
 
   # The server refuses an unauthenticated client listener on a non-loopback
@@ -201,14 +228,21 @@ if using_podman
   env_entries << "TPDB_REPLICATION_KEY=#{replication_key}" if replication_key
   env_entries << "TPDB_CLIENT_TOKEN=#{client_token}" unless client_token.empty?
 
-  env_file = "/tmp/tpdb-hammer-#{suffix}.env"
+  # S-05 (#243): the env file carries the replication key and client
+  # token. It used to live at a predictable pid-derived path in the
+  # shared tempdir (rm'd if present, then rewritten 0600), so a local attacker could
+  # pre-plant a symlink there and redirect the overwrite, or simply race
+  # to read it between create and delete. File.tempfile creates it with
+  # O_EXCL and a random suffix at 0600; the now-empty tempfile is refilled
+  # below (see env_file_written) and deleted at exit.
+  env_file = File.tempfile("tpdb-hammer-", ".env").tap { |f| f.close }.path
 
   at_exit do
     FileUtils.rm_f(env_file)
     unless keep
       print "\nTearing down cluster... "
-      cnames.each { |n| system("podman rm -f #{n} > /dev/null 2>&1") }
-      system("podman network rm -f #{net_name} > /dev/null 2>&1")
+      cnames.each { |n| run_quiet("podman", ["rm", "-f", n]) }
+      run_quiet("podman", ["network", "rm", "-f", net_name])
       data_dirs.each { |d| FileUtils.rm_rf(d) if d }
       puts "done."
     end
@@ -218,11 +252,12 @@ if using_podman
   env_file_written = false
   unless env_entries.empty?
     puts "  encryption enabled (ChaCha20-Poly1305)" if replication_key
-    FileUtils.rm_f(env_file)
+    # The tempfile already exists (O_EXCL, random name, 0600); truncate
+    # and refill it in place — never delete-and-recreate at a guessed path.
     File.open(env_file, "w", perm: 0o600) { |f| env_entries.each { |entry| f.puts entry } }
     env_file_written = true
   end
-  system("podman network create #{net_name} > /dev/null 2>&1")
+  run_quiet("podman", ["network", "create", net_name])
 
   peer_specs        = (1..node_count).map { |i| "n#{i}=raft-n#{i}-#{suffix}:#{RAFT_PORT}" }
   client_peer_specs = (1..node_count).map { |i| "n#{i}=raft-n#{i}-#{suffix}:#{CLIENT_PORT}" }
@@ -230,8 +265,6 @@ if using_podman
     node_id          = "n#{i + 1}"
     my_peers         = peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
     my_client_peers  = client_peer_specs.reject { |s| s.starts_with?("#{node_id}=") }
-    peer_args        = my_peers.map { |s| "--peer #{s}" }.join(" ")
-    client_peer_args = my_client_peers.map { |s| "--client-peer #{s}" }.join(" ")
     volume_args = ""
     # R-02 (#209): the standalone server refuses plaintext Raft on the
     # non-loopback 0.0.0.0 bind below unless a key is configured or
@@ -244,13 +277,20 @@ if using_podman
       volume_args = "-v #{data_dir}:/data:Z"
       extra_args = "#{extra_args} --data-dir /data".strip
     end
-    env_args = env_file_written ? "--env-file #{env_file}" : ""
-    cmd = "podman run -d --name #{cname} --hostname #{cname} " \
-          "--network #{net_name} -p #{hports[i]}:#{CLIENT_PORT} " \
-          "#{volume_args} #{env_args} #{image} --node-id #{node_id} " \
-          "--raft 0.0.0.0:#{RAFT_PORT} --client 0.0.0.0:#{CLIENT_PORT} " \
-          "#{peer_args} #{client_peer_args} #{extra_args}"
-    abort "Failed to start #{cname}" unless system("#{cmd} > /dev/null 2>&1")
+    # S-04 (#242): argv array, no shell — interpolated values (image,
+    # names, peers) can never break out into a second command. The
+    # "--" separator keeps the image/flags from being read as podman
+    # options even if validation above is ever loosened.
+    run_args = ["run", "-d", "--name", cname, "--hostname", cname,
+                "--network", net_name, "-p", "#{hports[i]}:#{CLIENT_PORT}"]
+    run_args.concat(volume_args.split) unless volume_args.empty?
+    run_args.concat(["--env-file", env_file]) if env_file_written
+    run_args.concat(["--", image, "--node-id", node_id,
+                     "--raft", "0.0.0.0:#{RAFT_PORT}", "--client", "0.0.0.0:#{CLIENT_PORT}"])
+    run_args.concat(my_peers.map { |s| "--peer" }.zip(my_peers).flat_map { |flag, spec| [flag, spec] })
+    run_args.concat(my_client_peers.map { |s| "--client-peer" }.zip(my_client_peers).flat_map { |flag, spec| [flag, spec] })
+    run_args.concat(extra_args.split) unless extra_args.empty?
+    abort "Failed to start #{cname}" unless run_quiet("podman", run_args)
     puts "  #{node_id}  →  127.0.0.1:#{hports[i]}"
   end
 else
@@ -346,13 +386,13 @@ if chaos_mode && using_podman
       if v = victim
         label = node_label(addrs, addrs[cnames.index!(v)])
         STDERR.print "\n  [chaos] killing #{label}... "
-        system("podman kill #{v} > /dev/null 2>&1")
+        run_quiet("podman", ["kill", v])
         chaos_kills.add(1)
         STDERR.print "killed. restarting in #{chaos_recover}s\n"
         sleep chaos_recover.seconds
         break if stop_flag.get != 0  # don't restart after write phase ends
         STDERR.print "  [chaos] restarting #{label}... "
-        system("podman start #{v} > /dev/null 2>&1")
+        run_quiet("podman", ["start", v])
         chaos_restarts.add(1)
         STDERR.print "up.\n"
         dead_mutex.synchronize { dead_nodes.delete(v) }
@@ -375,7 +415,7 @@ if chaos_mode && using_podman
       dead_nodes.each do |cname|
         label = node_label(addrs, addrs[cnames.index!(cname)])
         STDERR.print "  [chaos] restarting #{label} before verify... "
-        system("podman start #{cname} > /dev/null 2>&1")
+        run_quiet("podman", ["start", cname])
         chaos_restarts.add(1)
         STDERR.print "up.\n"
       end

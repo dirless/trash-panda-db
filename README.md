@@ -206,9 +206,24 @@ The token travels in cleartext on the client connection, so treat the client por
 trusted-network-only (or terminate TLS in front of it); it stops unauthenticated
 callers, it does not stop a passive eavesdropper.
 
+For TLS on the client port itself, pass `--client-tls-cert PATH --client-tls-key PATH`
+(or set `TPDB_CLIENT_TLS_CERT` / `TPDB_CLIENT_TLS_KEY` to the same paths). The server
+then requires a TLS handshake before speaking the JSON protocol; the token is still
+required inside the encrypted channel, so TLS is available on non-loopback binds only
+together with `TPDB_CLIENT_TOKEN`, never instead of it. The crystal-db driver dials
+over TLS when the URI carries `?tls=1` (or `TPDB_CLIENT_TLS=1` is set), verifying the
+server certificate against the dialed hostname; add `?tls_ca=PATH` (or
+`TPDB_CLIENT_TLS_CA`) to pin a non-system trust anchor — e.g. a self-signed server
+cert. There is no unverified mode. Note the scope: this is one-way TLS for the
+client plane only. Follower→leader forwarding and the Raft peer plane remain as
+before (the leader re-checks the forwarded token on every hop, but that hop is
+plaintext on the cluster network — per-node mTLS for peers is separate work).
+
 The crystal-db `trashpandaraft://` driver sends `TPDB_CLIENT_TOKEN` from the
-environment, or a per-connection `token` query parameter
-(`trashpandaraft://host:port?token=...`).
+environment; a per-connection `token` query parameter
+(`trashpandaraft://host:port?token=...`) still works when no env token is set, but is
+**deprecated** — a token in a URI leaks wherever the connection string is logged, so
+prefer the env var (it wins when both are present).
 
 Join requests are validated independently of the token: `node_id` must be a plain
 identifier (letters, digits, `.`, `_`, `-`, `:`, `@`) and `raft_addr` / `client_addr`
