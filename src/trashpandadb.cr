@@ -26,7 +26,11 @@ require "./trash_panda_db/replication"
 # Optional client-plane auth: when TPDB_CLIENT_TOKEN is set, every request must
 # carry a matching "token" field; otherwise the reply is
 # {"ok":false,"error":"unauthorized"} and the connection is closed. Unset, the
-# client port stays open, as it always was.
+# client port stays open, as it always was. TPDB_CLIENT_TOKEN_READONLY is a
+# capability-split variant: its token may only use status/metrics/query/
+# local_query, never propose/join. At standalone startup both configured
+# tokens must be at least MIN_CLIENT_TOKEN_LENGTH chars, and repeated auth
+# failures from one source IP are rate limited (all: issue #227 / S-01).
 #
 # Responses:
 #   {"ok":true,"role":"Leader","node_id":"...","leader_id":"...","term":N}
@@ -65,8 +69,76 @@ module RaftNodeServer
     end
   end
 
+  # Raised when a source IP is locked out after repeated auth failures
+  # (S-01). The generic rescue in handle_client turns this into
+  # {"ok":false,"error":"rate limited"}.
+  class RateLimited < Exception
+    def initialize
+      super("rate limited")
+    end
+  end
+
   CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
+  CLIENT_TOKEN_READONLY_ENV = "TPDB_CLIENT_TOKEN_READONLY"
   REPLICATION_KEY_ENV = "TPDB_REPLICATION_KEY"
+
+  # S-01 (#227): floor for a configured client token at standalone startup.
+  # 16 characters is a deliberately low bar — `openssl rand -hex 32` (64
+  # chars) is the documented source — but it stops the classic "test" /
+  # "password" / "secret" brute-force. Enforced ONLY in `run` (the
+  # standalone binary), mirroring validate_replication_key!: in-process
+  # construction (RaftNode/driver/specs calling handle_client directly)
+  # keeps accepting short test tokens, so fixtures need no churn.
+  MIN_CLIENT_TOKEN_LENGTH = 16
+
+  # S-01 auth-failure throttle, per source IP, in handle_client. After
+  # AUTH_MAX_FAILURES failures inside AUTH_FAILURE_WINDOW the source is
+  # locked out (all requests refused with "rate limited") until
+  # AUTH_LOCKOUT after its last failure. A successful auth clears the
+  # counter. State is a small mutex-guarded hash pruned on every update
+  # (entries for unlocked sources idle past the window are evicted, and
+  # the map is capped), so a guessing flood cannot grow memory without
+  # bound. Constants are named so specs can reference the thresholds.
+  AUTH_MAX_FAILURES = 5
+  AUTH_FAILURE_WINDOW = 60.seconds
+  AUTH_LOCKOUT = 60.seconds
+  AUTH_TRACKER_MAX_ENTRIES = 1024
+
+  # Per-source auth-failure state: consecutive-window failure count and
+  # the instant of the most recent failure.
+  record AuthFailureState, count : Int32, last_failure : Time::Instant
+
+  @@auth_failures = Hash(String, AuthFailureState).new
+  @@auth_failures_mu = Mutex.new
+
+  # Test seam / lifecycle hook: forget every tracked auth failure.
+  def self.reset_auth_failures : Nil
+    @@auth_failures_mu.synchronize { @@auth_failures.clear }
+  end
+
+  # Actions a read-only token may use. Everything else (propose, join)
+  # needs the full TPDB_CLIENT_TOKEN. `query` and `local_query` are
+  # already restricted to read-only SQL downstream (RaftNode#query and
+  # the local_query guard in handle_client), so admitting them here
+  # cannot smuggle a write through the action name alone.
+  READONLY_ACTIONS = {"status", "metrics", "query", "local_query"}
+
+  def self.readonly_action?(action : String) : Bool
+    READONLY_ACTIONS.includes?(action)
+  end
+
+  # Rate-limit key for a peer socket: its IP (port excluded, so reconnects
+  # from the same host share one counter). Falls back to the full remote
+  # address string when it is not an IPAddress.
+  def self.remote_source_key(sock : TCPSocket) : String
+    remote_source_key(sock.remote_address)
+  end
+
+  def self.remote_source_key(addr : Socket::Address) : String
+    addr.is_a?(Socket::IPAddress) ? addr.address : addr.to_s
+  rescue
+    "unknown"
+  end
 
   # Destination for client-connection error logs; the supported seam for specs
   # (and embedders) to capture what a dropped connection reported. Production
@@ -202,6 +274,100 @@ module RaftNodeServer
   def self.client_token : String?
     token = ENV[CLIENT_TOKEN_ENV]?
     token.nil? || token.empty? ? nil : token
+  end
+
+  # Read-only counterpart of client_token (S-01 capability split). When
+  # set, a request carrying this token — and not the full token — may use
+  # only READONLY_ACTIONS. Read per request like client_token. If it were
+  # equal to the full token the full token wins (the caller is authorized
+  # for everything anyway), so a misconfigured duplicate is not a
+  # privilege *reduction* surprise.
+  def self.client_token_readonly : String?
+    token = ENV[CLIENT_TOKEN_READONLY_ENV]?
+    token.nil? || token.empty? ? nil : token
+  end
+
+  # Validates configured client tokens before the standalone server
+  # starts. Raises ArgumentError for a too-short full or read-only token.
+  # Unset tokens are valid here (loopback-only unauthenticated binds are
+  # decided by unauthenticated_client_bind? in run). Mirrors
+  # validate_replication_key!; called only from run, never from
+  # handle_client, so in-process specs with short tokens keep working.
+  def self.validate_client_tokens!(token : String?, readonly_token : String? = client_token_readonly) : Nil
+    validate_client_token!(token, CLIENT_TOKEN_ENV)
+    validate_client_token!(readonly_token, CLIENT_TOKEN_READONLY_ENV) if readonly_token
+    nil
+  end
+
+  private def self.validate_client_token!(token : String?, env_name : String) : Nil
+    return if token.nil?
+    if token.size < MIN_CLIENT_TOKEN_LENGTH
+      raise ArgumentError.new(
+        "#{env_name} is too short (#{token.size} chars, minimum #{MIN_CLIENT_TOKEN_LENGTH}); " \
+        "generate a long random token, e.g. `openssl rand -hex 32`"
+      )
+    end
+    nil
+  end
+
+  # --- Auth-failure rate limiting (S-01) -----------------------------------
+  # All helpers key on the source IP string. `now` is injectable so specs
+  # can drive the window/lockout deterministically without sleeping.
+
+  # Evicts unlocked entries idle past the window and caps map size.
+  # Caller must hold @@auth_failures_mu. On overflow the stalest entry goes.
+  private def self.prune_auth_failures_locked(now : Time::Instant) : Nil
+    @@auth_failures.reject! do |_src, st|
+      !(now - st.last_failure < AUTH_FAILURE_WINDOW) && auth_locked_at?(st, now) == 0.seconds
+    end
+    while @@auth_failures.size >= AUTH_TRACKER_MAX_ENTRIES
+      stalest_key, _ = @@auth_failures.min_by { |_k, st| st.last_failure }
+      break unless stalest_key
+      @@auth_failures.delete(stalest_key)
+    end
+    nil
+  end
+
+  # Remaining lockout for a tracked state at `now` (0 = not locked).
+  private def self.auth_locked_at?(st : AuthFailureState, now : Time::Instant) : Time::Span
+    return 0.seconds if st.count < AUTH_MAX_FAILURES
+    remaining = AUTH_LOCKOUT - (now - st.last_failure)
+    remaining > 0.seconds ? remaining : 0.seconds
+  end
+
+  # True (and remaining lockout) when `source` is currently locked out.
+  def self.auth_rate_limited?(source : String, now : Time::Instant = Time.instant) : Bool
+    auth_lockout_remaining(source, now) > 0.seconds
+  end
+
+  def self.auth_lockout_remaining(source : String, now : Time::Instant = Time.instant) : Time::Span
+    @@auth_failures_mu.synchronize do
+      st = @@auth_failures[source]?
+      st ? auth_locked_at?(st, now) : 0.seconds
+    end
+  end
+
+  # Records one auth failure for `source`; resets the count when the
+  # previous failure fell outside the window. Returns remaining lockout.
+  def self.record_auth_failure(source : String, now : Time::Instant = Time.instant) : Time::Span
+    @@auth_failures_mu.synchronize do
+      prune_auth_failures_locked(now)
+      prev = @@auth_failures[source]?
+      count = if prev && (now - prev.last_failure) < AUTH_FAILURE_WINDOW
+                prev.count + 1
+              else
+                1
+              end
+      st = AuthFailureState.new(count, now)
+      @@auth_failures[source] = st
+      auth_locked_at?(st, now)
+    end
+  end
+
+  # A successful auth clears the source's failure history.
+  def self.record_auth_success(source : String) : Nil
+    @@auth_failures_mu.synchronize { @@auth_failures.delete(source) }
+    nil
   end
 
   # Compares the whole token every time: a wrong token must not be cheaper to
@@ -643,6 +809,7 @@ module RaftNodeServer
 
   def self.handle_client(sock : TCPSocket, node : TrashPandaDB::Replication::RaftNode,
                          db : TrashPandaDB::SQL::Database, token : String? = client_token,
+                         readonly_token : String? = client_token_readonly,
                          write_timeout : Time::Span = CLIENT_REPLY_WRITE_TIMEOUT)
     action : String? = nil
     begin
@@ -663,11 +830,29 @@ module RaftNodeServer
       req    = JSON.parse(line.strip)
       action = req["action"]?.try(&.as_s) || "unknown"
 
-      # No action is exempt: status and metrics leak topology, and the rest
-      # mutate data or membership. Read the token off the request object so the
-      # existing {"action":...} shape stays valid for old clients.
-      if expected = token
-        raise Unauthorized.new unless token_matches?(expected, req["token"]?.try(&.as_s?))
+      # S-01 capability split + throttling. No action is exempt from
+      # authentication when a token is configured: status/metrics leak
+      # topology, and the rest mutate data or membership. The full token
+      # (TPDB_CLIENT_TOKEN) authorizes every action; the read-only token
+      # (TPDB_CLIENT_TOKEN_READONLY) authorizes only READONLY_ACTIONS —
+      # propose/join with it are a capability failure, reported like any
+      # other unauthorized request so the wire does not reveal which
+      # token class was presented. A locked-out source (too many recent
+      # failures) is refused before the token is even compared.
+      source = remote_source_key(sock)
+      supplied = req["token"]?.try(&.as_s?)
+      full_ok = !token.nil? && token_matches?(token.not_nil!, supplied)
+      readonly_ok = !readonly_token.nil? && token_matches?(readonly_token.not_nil!, supplied)
+      if token || readonly_token
+        if auth_rate_limited?(source)
+          raise RateLimited.new
+        end
+        authorized = full_ok || (readonly_ok && readonly_action?(action))
+        unless authorized
+          record_auth_failure(source)
+          raise Unauthorized.new
+        end
+        record_auth_success(source) if full_ok || readonly_ok
       end
 
       case action
@@ -1056,7 +1241,18 @@ module RaftNodeServer
                   "or pass --insecure-raft"
       exit 1
     end
-    if unauthenticated_client_bind?(client_addr, client_token)
+    # S-01 (#227): entropy floor for configured client tokens, enforced
+    # only here at standalone startup (like validate_replication_key!
+    # above) — in-process handle_client/spec paths keep accepting short
+    # test tokens. Applies on loopback binds too: a configured token is
+    # the credential, whatever the bind.
+    begin
+      validate_client_tokens!(client_token, client_token_readonly)
+    rescue error : ArgumentError
+      STDERR.puts "ERROR: #{error.message}"
+      exit 1
+    end
+    if unauthenticated_client_bind?(client_addr, client_token) && client_token_readonly.nil?
       STDERR.puts "ERROR: refusing to expose the unauthenticated client API on #{client_addr}; " \
                   "set #{CLIENT_TOKEN_ENV} or bind a loopback --client address"
       exit 1

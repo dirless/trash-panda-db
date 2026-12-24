@@ -188,6 +188,14 @@ if using_podman
   if client_token.nil? || client_token.empty?
     client_token = Random::Secure.hex(32)
     ENV["TPDB_CLIENT_TOKEN"] = client_token
+  elsif client_token.size < 16
+    # Mirror the server's startup floor (MIN_CLIENT_TOKEN_LENGTH in
+    # trashpandadb.cr, issue #227) so hammer fails here with a clear
+    # message instead of every container exiting on a short token.
+    abort "TPDB_CLIENT_TOKEN is too short (minimum 16 chars); unset it to let hammer generate one, or set a long random token"
+  end
+  if (ro = ENV["TPDB_CLIENT_TOKEN_READONLY"]?) && !ro.empty? && ro.size < 16
+    abort "TPDB_CLIENT_TOKEN_READONLY is too short (minimum 16 chars); unset it or set a long random token"
   end
   env_entries = [] of String
   env_entries << "TPDB_REPLICATION_KEY=#{replication_key}" if replication_key

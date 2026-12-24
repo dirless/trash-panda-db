@@ -55,15 +55,25 @@ end
 private def with_client_api(peers : Array(String) = [] of String,
                             client_peers : Hash(String, String) = Hash(String, String).new,
                             token : String? = nil,
+                            readonly_token : String? = nil,
                             write_timeout : Time::Span = RaftNodeServer::CLIENT_REPLY_WRITE_TIMEOUT,
                             done : Channel(Nil)? = nil,
                             & : TrashPandaDB::Replication::RaftNode, Int32, TrashPandaDB::SQL::Database ->)
   previous = ENV["TPDB_CLIENT_TOKEN"]?
+  previous_readonly = ENV["TPDB_CLIENT_TOKEN_READONLY"]?
   if token
     ENV["TPDB_CLIENT_TOKEN"] = token
   else
     ENV.delete("TPDB_CLIENT_TOKEN")
   end
+  if readonly_token
+    ENV["TPDB_CLIENT_TOKEN_READONLY"] = readonly_token
+  else
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+  end
+  # The auth-failure tracker is process-global; start each harness clean
+  # so failures from an earlier spec cannot lock this one out.
+  RaftNodeServer.reset_auth_failures
 
   data_dir = client_api_tmp_dir
   db = TrashPandaDB::SQL::Database.new(
@@ -100,6 +110,12 @@ private def with_client_api(peers : Array(String) = [] of String,
     else
       ENV.delete("TPDB_CLIENT_TOKEN")
     end
+    if previous_readonly
+      ENV["TPDB_CLIENT_TOKEN_READONLY"] = previous_readonly
+    else
+      ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+    end
+    RaftNodeServer.reset_auth_failures
   end
 end
 
@@ -183,6 +199,170 @@ class ClientApiAuthTest < TPDBTest
       reply = client_api_request(port, "status")
       assert_equal true, reply["ok"].as_bool
     end
+  end
+end
+
+# S-01 (#227): capability split — a read-only token authorizes read
+# actions only; propose/join still need the full token.
+class ClientApiReadonlyTokenTest < TPDBTest
+  private FULL = "full-token-for-specs-0123456789"
+  private RO   = "readonly-token-for-specs-012345"
+
+  def setup
+    ENV.delete("TPDB_CLIENT_TOKEN")
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+  end
+
+  def teardown
+    ENV.delete("TPDB_CLIENT_TOKEN")
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+  end
+
+  def test_readonly_token_may_status_metrics_query_and_local_query
+    with_client_api(token: FULL, readonly_token: RO) do |node, port|
+      assert wait_for_client_api_leader(node)
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", "token" => FULL})
+      assert_equal true, reply["ok"].as_bool
+      reply = client_api_request(port, "propose",
+        {"sql" => "INSERT INTO t VALUES (1, 'x')", "token" => FULL})
+      assert_equal true, reply["ok"].as_bool
+
+      assert_equal true, client_api_request(port, "status", {"token" => RO})["ok"].as_bool
+      # metrics replies carry no "ok" field; presence of its counters is success.
+      reply = client_api_request(port, "metrics", {"token" => RO})
+      assert reply["queries_total"]?
+      reply = client_api_request(port, "query",
+        {"sql" => "SELECT v FROM t WHERE id = 1", "token" => RO})
+      assert_equal true, reply["ok"].as_bool
+      assert_equal "x", reply["rows"][0][0].as_s
+      reply = client_api_request(port, "local_query",
+        {"sql" => "SELECT v FROM t WHERE id = 1", "token" => RO})
+      assert_equal true, reply["ok"].as_bool
+      assert_equal "x", reply["rows"][0][0].as_s
+    end
+  end
+
+  def test_readonly_token_may_not_propose_or_join
+    with_client_api(token: FULL, readonly_token: RO) do |node, port|
+      assert wait_for_client_api_leader(node)
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE t (id INTEGER PRIMARY KEY)", "token" => RO})
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "unauthorized", reply["error"].as_s
+
+      reply = client_api_request(port, "join",
+        {"node_id" => "n9", "raft_addr" => "10.0.0.9:9001",
+         "client_addr" => "10.0.0.9:9002", "token" => RO})
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "unauthorized", reply["error"].as_s
+
+      # The full token still does everything, and state is unharmed.
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE t (id INTEGER PRIMARY KEY)", "token" => FULL})
+      assert_equal true, reply["ok"].as_bool
+    end
+  end
+
+  def test_readonly_token_alone_refuses_writes_but_authenticates_reads
+    with_client_api(token: nil, readonly_token: RO) do |_node, port|
+      reply = client_api_request(port, "status", {"token" => RO})
+      assert_equal true, reply["ok"].as_bool
+      reply = client_api_request(port, "propose",
+        {"sql" => "CREATE TABLE t (id INTEGER PRIMARY KEY)", "token" => RO})
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "unauthorized", reply["error"].as_s
+      # No token at all is unauthenticated, not silently allowed.
+      reply = client_api_request(port, "status")
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "unauthorized", reply["error"].as_s
+    end
+  end
+
+  def test_readonly_action_classification
+    assert RaftNodeServer.readonly_action?("status")
+    assert RaftNodeServer.readonly_action?("metrics")
+    assert RaftNodeServer.readonly_action?("query")
+    assert RaftNodeServer.readonly_action?("local_query")
+    refute RaftNodeServer.readonly_action?("propose")
+    refute RaftNodeServer.readonly_action?("join")
+    refute RaftNodeServer.readonly_action?("unknown")
+  end
+end
+
+# S-01 (#227): per-source-IP auth-failure rate limiting in handle_client.
+class ClientApiAuthRateLimitTest < TPDBTest
+  private TOK = "rate-limit-token-for-specs-01234"
+
+  def setup
+    ENV.delete("TPDB_CLIENT_TOKEN")
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+    RaftNodeServer.reset_auth_failures
+  end
+
+  def teardown
+    ENV.delete("TPDB_CLIENT_TOKEN")
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+    RaftNodeServer.reset_auth_failures
+  end
+
+  def test_repeated_failures_lock_the_source_out_even_with_the_right_token
+    with_client_api(token: TOK) do |_node, port|
+      RaftNodeServer::AUTH_MAX_FAILURES.times do |i|
+        reply = client_api_request(port, "status", {"token" => "wrong-#{i}"})
+        assert_equal false, reply["ok"].as_bool
+        assert_equal "unauthorized", reply["error"].as_s
+      end
+      # Locked out: even the correct token is now refused as rate limited.
+      reply = client_api_request(port, "status", {"token" => TOK})
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "rate limited", reply["error"].as_s
+    end
+  end
+
+  def test_a_successful_auth_clears_the_failure_count
+    with_client_api(token: TOK) do |_node, port|
+      2.times do |i|
+        client_api_request(port, "status", {"token" => "wrong-#{i}"})
+      end
+      reply = client_api_request(port, "status", {"token" => TOK})
+      assert_equal true, reply["ok"].as_bool
+      # Counter cleared: MAX-1 fresh failures must not lock out yet.
+      (RaftNodeServer::AUTH_MAX_FAILURES - 1).times do |i|
+        client_api_request(port, "status", {"token" => "again-#{i}"})
+      end
+      reply = client_api_request(port, "status", {"token" => TOK})
+      assert_equal true, reply["ok"].as_bool
+    end
+  end
+
+  def test_lockout_window_helpers_with_injected_time
+    t0 = Time.instant
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.7", t0)
+    (RaftNodeServer::AUTH_MAX_FAILURES - 1).times do
+      RaftNodeServer.record_auth_failure("203.0.113.7", t0)
+    end
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.7", t0)
+    RaftNodeServer.record_auth_failure("203.0.113.7", t0)
+    assert RaftNodeServer.auth_rate_limited?("203.0.113.7", t0)
+    assert RaftNodeServer.auth_lockout_remaining("203.0.113.7", t0) > 0.seconds
+    # Still locked just inside the lockout, free after it.
+    assert RaftNodeServer.auth_rate_limited?("203.0.113.7", t0 + RaftNodeServer::AUTH_LOCKOUT - 1.second)
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.7", t0 + RaftNodeServer::AUTH_LOCKOUT + 1.second)
+    # A stale failure outside the window restarts the count at 1.
+    RaftNodeServer.record_auth_failure("203.0.113.7", t0 + RaftNodeServer::AUTH_FAILURE_WINDOW + 1.second)
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.7", t0 + RaftNodeServer::AUTH_FAILURE_WINDOW + 1.second)
+    # Success clears; a fresh burst re-locks. (Recording at t0 after the
+    # stale entry above would reset the count — the window check — so
+    # drive the re-lock forward in time.)
+    t1 = t0 + RaftNodeServer::AUTH_FAILURE_WINDOW + 2.seconds
+    RaftNodeServer::AUTH_MAX_FAILURES.times do
+      RaftNodeServer.record_auth_failure("203.0.113.7", t1)
+    end
+    assert RaftNodeServer.auth_rate_limited?("203.0.113.7", t1)
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.9", t1)
+    RaftNodeServer.record_auth_success("203.0.113.7")
+    refute RaftNodeServer.auth_rate_limited?("203.0.113.7", t1)
   end
 end
 
@@ -299,6 +479,36 @@ class ClientApiTokenHelpersTest < TPDBTest
     assert_equal "abc123", RaftNodeServer.client_token
     ENV["TPDB_CLIENT_TOKEN"] = ""
     assert_nil RaftNodeServer.client_token
+  end
+
+  def test_client_token_readonly_reads_its_env_var
+    assert_nil RaftNodeServer.client_token_readonly
+    ENV["TPDB_CLIENT_TOKEN_READONLY"] = "ro-token-value"
+    assert_equal "ro-token-value", RaftNodeServer.client_token_readonly
+    ENV["TPDB_CLIENT_TOKEN_READONLY"] = ""
+    assert_nil RaftNodeServer.client_token_readonly
+  ensure
+    ENV.delete("TPDB_CLIENT_TOKEN_READONLY")
+  end
+
+  # S-01 (#227): the entropy floor is validated only at standalone
+  # startup (run calls validate_client_tokens!); client_token itself
+  # still returns short values so in-process paths keep working.
+  def test_validate_client_tokens_enforces_the_length_floor
+    assert RaftNodeServer::MIN_CLIENT_TOKEN_LENGTH >= 16
+    # Unset is valid (loopback unauthenticated bind is gated elsewhere).
+    RaftNodeServer.validate_client_tokens!(nil, nil)
+    RaftNodeServer.validate_client_tokens!("a" * RaftNodeServer::MIN_CLIENT_TOKEN_LENGTH,
+      "b" * RaftNodeServer::MIN_CLIENT_TOKEN_LENGTH)
+    assert_raises_matching(ArgumentError, /TPDB_CLIENT_TOKEN is too short/) do
+      RaftNodeServer.validate_client_tokens!("test", nil)
+    end
+    assert_raises_matching(ArgumentError, /TPDB_CLIENT_TOKEN_READONLY is too short/) do
+      RaftNodeServer.validate_client_tokens!(nil, "short")
+    end
+    assert_raises_matching(ArgumentError, /minimum #{RaftNodeServer::MIN_CLIENT_TOKEN_LENGTH}/) do
+      RaftNodeServer.validate_client_tokens!("a" * 15, nil)
+    end
   end
 
   def test_token_matches_requires_an_exact_match

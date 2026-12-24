@@ -168,8 +168,9 @@ generate and wire up a key automatically via its own `--encrypt` / `--key` flags
 The client port is where the real authority lives: `propose` runs arbitrary SQL and
 `join` changes cluster membership. An unauthenticated client listener may only bind a
 loopback address; exposing the client API on any other address (including the default
-`0.0.0.0:9002`) requires `TPDB_CLIENT_TOKEN` (any non-empty string;
-`openssl rand -hex 32` is a good source):
+`0.0.0.0:9002`) requires `TPDB_CLIENT_TOKEN` (at least 16 characters — the
+server refuses shorter tokens at startup; `openssl rand -hex 32` is a good
+source):
 
 ```bash
 export TPDB_CLIENT_TOKEN=$(openssl rand -hex 32)
@@ -187,6 +188,16 @@ connection is closed. Nothing is exempt — `status` and `metrics` expose cluste
 topology, so they are gated too. Every node in the cluster needs the same value: a
 follower forwards the request line verbatim to the leader, which re-checks the token.
 A loopback-only client address may run without a token for local development.
+Repeated failed attempts from one source address are throttled: after a handful of
+failures the source is locked out briefly (`{"ok":false,"error":"rate limited"}`).
+
+For least-privilege read access, set `TPDB_CLIENT_TOKEN_READONLY` to a second token.
+A request carrying only that token may use `status`, `metrics`, `query`, and
+`local_query` (already restricted to read-only SQL), but `propose` and `join` are
+refused as unauthorized. The full `TPDB_CLIENT_TOKEN` still authorizes every action.
+If only the read-only token is set, the client port is authenticated (no
+unauthenticated non-loopback bind) but every write is refused; a `--join` request
+always presents the full token, never the read-only one.
 
 Set the same variable on joining nodes: they include it in their `--join` request, and
 a node that presents no token cannot join a token-protected cluster.
