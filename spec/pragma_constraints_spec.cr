@@ -270,28 +270,28 @@ end
 class KeywordQuotingRegenTest < TPDBTest
   def test_keyword_column_check_round_trips
     with_mem_db do |db|
-      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0))}
+      db.exec %q(CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0)))
       db.exec "INSERT INTO t VALUES (1, 10)"
       assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (2, -1)" }
-      assert_equal 10_i64, db.scalar(%q{SELECT "union" FROM t WHERE id = 1})
+      assert_equal 10_i64, db.scalar(%q(SELECT "union" FROM t WHERE id = 1))
     end
   end
 
   def test_keyword_column_default_round_trips
     with_mem_db do |db|
-      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "end" INTEGER DEFAULT 7)}
+      db.exec %q(CREATE TABLE t (id INTEGER PRIMARY KEY, "end" INTEGER DEFAULT 7))
       db.exec "INSERT INTO t (id) VALUES (1)"
-      assert_equal 7_i64, db.scalar(%q{SELECT "end" FROM t WHERE id = 1})
+      assert_equal 7_i64, db.scalar(%q(SELECT "end" FROM t WHERE id = 1))
     end
   end
 
   def test_keyword_table_in_check_subquery_round_trips
     with_mem_db do |db|
-      db.exec %q{CREATE TABLE "union" (x INTEGER)}
-      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (EXISTS (SELECT 1 FROM "union")))}
+      db.exec %q(CREATE TABLE "union" (x INTEGER))
+      db.exec %q(CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER CHECK (EXISTS (SELECT 1 FROM "union"))))
       # Table empty: CHECK correctly rejects (regenerated SQL re-parsed).
       assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec "INSERT INTO t VALUES (1, 10)" }
-      db.exec %q{INSERT INTO "union" VALUES (1)}
+      db.exec %q(INSERT INTO "union" VALUES (1))
       db.exec "INSERT INTO t VALUES (1, 10)"
       assert_equal 1_i64, db.scalar("SELECT COUNT(*) FROM t")
     end
@@ -299,9 +299,9 @@ class KeywordQuotingRegenTest < TPDBTest
 
   def test_keyword_table_in_default_subquery_round_trips
     with_mem_db do |db|
-      db.exec %q{CREATE TABLE "select" (x INTEGER)}
-      db.exec %q{INSERT INTO "select" VALUES (42)}
-      db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER DEFAULT ((SELECT x FROM "select")))}
+      db.exec %q(CREATE TABLE "select" (x INTEGER))
+      db.exec %q(INSERT INTO "select" VALUES (42))
+      db.exec %q(CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER DEFAULT ((SELECT x FROM "select"))))
       db.exec "INSERT INTO t (id) VALUES (1)"
       assert_equal 42_i64, db.scalar("SELECT v FROM t WHERE id = 1")
     end
@@ -312,15 +312,15 @@ class KeywordQuotingRegenTest < TPDBTest
     delete_db_files(path)
     begin
       DB.open("trashpanda:#{path}") do |db|
-        db.exec %q{CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0), "end" INTEGER DEFAULT 7)}
-        db.exec %q{INSERT INTO t (id, "union") VALUES (1, 10)}
+        db.exec %q(CREATE TABLE t (id INTEGER PRIMARY KEY, "union" INTEGER CHECK ("union" > 0), "end" INTEGER DEFAULT 7))
+        db.exec %q(INSERT INTO t (id, "union") VALUES (1, 10))
       end
       # Reopen: check_sql/default_sql now come from the catalog and are
       # re-parsed on every insert -- the exact Q-07 failure mode.
       DB.open("trashpanda:#{path}") do |db|
-        db.exec %q{INSERT INTO t (id, "union") VALUES (2, 20)}
-        assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec %q{INSERT INTO t (id, "union") VALUES (3, -1)} }
-        assert_equal 7_i64, db.scalar(%q{SELECT "end" FROM t WHERE id = 1})
+        db.exec %q(INSERT INTO t (id, "union") VALUES (2, 20))
+        assert_raises_matching(DB::Error, /CHECK constraint/) { db.exec %q(INSERT INTO t (id, "union") VALUES (3, -1)) }
+        assert_equal 7_i64, db.scalar(%q(SELECT "end" FROM t WHERE id = 1))
       end
     ensure
       delete_db_files(path)

@@ -5613,7 +5613,7 @@ module TrashPandaDB::SQL
         # list over a large table was quadratic. Non-constant members
         # (params, column refs, subqueries) keep the per-row eval +
         # linear-scan path below, since their values can vary per row.
-        if !expr.subquery && expr.values.size > 16 && expr.values.all? { |e| e.is_a?(AST::Lit) }
+        if !expr.subquery && expr.values.size > 16 && expr.values.all?(AST::Lit)
           # The set is cached on the InExpr node itself (built once, at
           # first evaluation) so repeat evaluations over rows build
           # neither a fresh set nor perform a linear scan.
@@ -5988,13 +5988,11 @@ module TrashPandaDB::SQL
     # configure the PCRE2 match limit, so wrapping is all that is
     # available without a custom match implementation.
     private def like_match(str : String, pattern : String, escape : Char? = nil) : Bool
-      begin
-        like_regex(pattern, escape).matches?(str)
-      rescue ex : DB::Error
-        raise ex
-      rescue ex
-        raise DB::Error.new("LIKE match failed for pattern #{pattern.inspect}: #{ex.message}")
-      end
+      like_regex(pattern, escape).matches?(str)
+    rescue ex : DB::Error
+      raise ex
+    rescue ex
+      raise DB::Error.new("LIKE match failed for pattern #{pattern.inspect}: #{ex.message}")
     end
 
     # SQLite REGEXP: x REGEXP y is regexp(y, x), i.e. the right operand is
@@ -6002,13 +6000,11 @@ module TrashPandaDB::SQL
     # NULL. An invalid pattern is an error, mirroring SQLite's regexp()
     # raising "Error evaluating function regexp:" on a bad pattern.
     private def regexp_match(str : String, pattern : String) : Bool
-      begin
-        regexp_regex(pattern).matches?(str)
-      rescue ex : DB::Error
-        raise ex
-      rescue ex
-        raise DB::Error.new("REGEXP match failed for pattern #{pattern.inspect}: #{ex.message}")
-      end
+      regexp_regex(pattern).matches?(str)
+    rescue ex : DB::Error
+      raise ex
+    rescue ex
+      raise DB::Error.new("REGEXP match failed for pattern #{pattern.inspect}: #{ex.message}")
     end
 
     private def regexp_regex(pattern : String) : Regex

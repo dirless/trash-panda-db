@@ -63,7 +63,7 @@ module TrashPandaDB::Storage
         # Preserve read_v1_payload's specific refusal messages for the
         # common non-v1 cases (bad magic / wrong version / too short):
         # it raises for each of them before reading any page payload.
-        _page_count, payload = read_v1_payload(path)
+        read_v1_payload(path)
       end
       if (sz = File.size(path)) > V1_MAX_FILE_SIZE
         raise DB::Error.new("corrupt v1 file: file size #{sz} exceeds maximum of #{V1_MAX_FILE_SIZE} bytes (1,000,000 pages plus header)")

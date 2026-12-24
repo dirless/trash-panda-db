@@ -287,8 +287,8 @@ if using_podman
     run_args.concat(["--env-file", env_file]) if env_file_written
     run_args.concat(["--", image, "--node-id", node_id,
                      "--raft", "0.0.0.0:#{RAFT_PORT}", "--client", "0.0.0.0:#{CLIENT_PORT}"])
-    run_args.concat(my_peers.map { |s| "--peer" }.zip(my_peers).flat_map { |flag, spec| [flag, spec] })
-    run_args.concat(my_client_peers.map { |s| "--client-peer" }.zip(my_client_peers).flat_map { |flag, spec| [flag, spec] })
+    run_args.concat(my_peers.map { |_| "--peer" }.zip(my_peers).flat_map { |flag, spec| [flag, spec] })
+    run_args.concat(my_client_peers.map { |_| "--client-peer" }.zip(my_client_peers).flat_map { |flag, spec| [flag, spec] })
     run_args.concat(extra_args.split) unless extra_args.empty?
     abort "Failed to start #{cname}" unless run_quiet("podman", run_args)
     puts "  #{node_id}  →  127.0.0.1:#{hports[i]}"

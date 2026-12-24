@@ -2260,7 +2260,7 @@ class RaftNodeSnapshotTransferTest < TPDBTest
 
     final = send_chunk(5_i64, "legit", 10_i64, 5_i64, legit_first.bytesize.to_i64, legit_rest, true)
     assert final.success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # A stale duplicate first chunk at the same index but lower leader term
     # must not overwrite the installed state.
@@ -2279,28 +2279,28 @@ class RaftNodeSnapshotTransferTest < TPDBTest
 
     assert send_chunk(7_i64, "leaderA", 20_i64, 7_i64, 0_i64, first, false).success
     refute send_chunk(7_i64, "leaderB", 20_i64, 7_i64, first.bytesize.to_i64, "XXXX", true).success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
   end
 
   def test_oversize_transfer_is_rejected_before_writing
     # Offset alone already reaches the cap, so no giant payload is needed.
     reply = send_chunk(3_i64, "greedy", 30_i64, 3_i64, MAX_SNAPSHOT_TRANSFER_SIZE, "x", false)
     refute reply.success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # A subsequent well-formed transfer is unaffected by the rejection.
     path = make_db_file("small.db", "small")
     first, rest = chunked(path)
     assert send_chunk(3_i64, "greedy", 30_i64, 3_i64, 0_i64, first, false).success
     assert send_chunk(3_i64, "greedy", 30_i64, 3_i64, first.bytesize.to_i64, rest, true).success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
   end
 
   def test_chunk_crossing_cap_is_rejected_and_cleans_up
     # A first chunk at the cap boundary crosses it once its bytes are counted.
     reply = send_chunk(9_i64, "big", 40_i64, 9_i64, MAX_SNAPSHOT_TRANSFER_SIZE - 1, "ab", false)
     refute reply.success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
   end
 
   # Snapshot decode precheck: a transfer whose assembled bytes are not a
@@ -2313,7 +2313,7 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     reply = send_chunk(3_i64, "legit", 50_i64, 3_i64, 0_i64, garbage, true)
     refute reply.success
     assert_equal before, @node.not_nil!.snapshot_last_index
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # A genuine small snapshot still installs afterwards.
     path = make_db_file("ok.db", "ok")
@@ -2328,7 +2328,7 @@ class RaftNodeSnapshotTransferTest < TPDBTest
   def test_non_database_first_chunk_is_rejected_immediately
     reply = send_chunk(3_i64, "legit", 60_i64, 3_i64, 0_i64, "XXXX-not-a-db", false)
     refute reply.success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
   end
 
   # R-12: a leader that lost a chunk reply restarts at offset 0 with the
@@ -2380,7 +2380,7 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     assert_equal 10_i64, @node.not_nil!.snapshot_last_index
     assert_equal 10_i64, @node.not_nil!.log_last_index
     assert @node.not_nil!.commit_index < Int64::MAX
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # The node still functions: a legitimate snapshot installs afterwards
     # and queries keep working.
@@ -2407,20 +2407,20 @@ class RaftNodeSnapshotTransferTest < TPDBTest
         "snapshot at index #{idx} must be rejected"
       assert_equal 0_i64, @node.not_nil!.snapshot_last_index
       assert_equal 0_i64, @node.not_nil!.log_last_index
-      refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+      refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
     end
 
     # A term the sender does not hold yet: the included entry cannot have
     # been written at a term ahead of the leader's current term.
     refute send_chunk(3_i64, "legit", 42_i64, 4_i64, 0_i64, payload, true).success
     assert_equal 0_i64, @node.not_nil!.snapshot_last_index
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # A multi-chunk transfer claiming an absurd index is rejected on its
     # first chunk, before the .transfer file is ever created.
     first, _rest = chunked(path)
     refute send_chunk(3_i64, "legit", Int64::MAX, 3_i64, 0_i64, first, false).success
-    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).any?
+    refute Dir.glob(File.join(@dir, ".raft_snapshot.*.transfer")).present?
 
     # Just under the ceiling a legitimate (empty-follower catch-up)
     # install still works: index >> own log length is the normal case.
@@ -3688,8 +3688,8 @@ class RaftNodePoisonHintTest < TPDBTest
     sleep 700.milliseconds
     assert_equal Role::Leader, leader.role
     state = leader.peer_replication["n2"]
-    assert state[:next] >= 1_i64 && state[:next] <= leader.log_last_index + 1,
-      "poison hint wedged next_index: #{state.inspect}"
+    assert(state[:next] >= 1_i64 && state[:next] <= leader.log_last_index + 1,
+      "poison hint wedged next_index: #{state.inspect}")
     refute_equal Int64::MAX, state[:next]
 
     # Poison off again: replication recovers on its own (no restart, no
