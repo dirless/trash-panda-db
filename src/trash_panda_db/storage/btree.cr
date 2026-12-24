@@ -6,6 +6,15 @@ module TrashPandaDB::Storage
   class DuplicateKeyError < Exception; end
 
   class BTree
+    # Real B+ trees here are ~10 levels deep (a 4 KiB page fans out by
+    # hundreds, so even a billion keys needs only ~4 internal levels).
+    # 512 leaves huge headroom for any legitimate tree while guaranteeing
+    # that a hostile chain of internal pages — built at ~4 KiB per level
+    # in a crafted file — raises DB::Error instead of recursing until the
+    # process aborts with a stack overflow (D-01).  Every recursive
+    # traversal threads a depth counter and enforces this bound.
+    MAX_DEPTH = 512
+
     getter root_page : UInt32
     setter root_page : UInt32
 
@@ -133,17 +142,18 @@ module TrashPandaDB::Storage
     def update(key : Bytes, value : Bytes) : Nil
       raise DB::Error.new("key too large: #{key.size} bytes (maximum #{MAX_KEY_SIZE})") if key.size > MAX_KEY_SIZE
       raise DB::Error.new("value too large: #{value.size} bytes (maximum #{MAX_OVERFLOW_VALUE_SIZE})") if value.size > MAX_OVERFLOW_VALUE_SIZE
-      insert(key, value) unless update_recursive_geo(@root_page, key, value)
+      insert(key, value) unless update_recursive_geo(@root_page, key, value, 0)
     end
 
     # Split-aware update (M-12): grow path uses delete+insert semantics but
     # prepares the new overflow chain first and only frees the old chain
     # after the new cell is placed, preserving the old safety property.
-    private def update_recursive_geo(page_no : UInt32, key : Bytes, value : Bytes) : Bool
+    private def update_recursive_geo(page_no : UInt32, key : Bytes, value : Bytes, depth : Int32) : Bool
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       page = read_page(page_no)
       raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}") unless page[0] == BTREE_PAGE_LEAF || page[0] == BTREE_PAGE_INTERNAL
       return true if update_in_leaf_split_aware(page_no, page, key, value) if page[0] == BTREE_PAGE_LEAF
-      return update_recursive_geo(find_child(page, key), key, value) if page[0] == BTREE_PAGE_INTERNAL
+      return update_recursive_geo(find_child(page, key), key, value, depth + 1) if page[0] == BTREE_PAGE_INTERNAL
       false
     end
 
@@ -197,7 +207,8 @@ module TrashPandaDB::Storage
 
     # ── Private: Search ───────────────────────────────────────────────
 
-    private def search_page(page_no : UInt32, key : Bytes, seen : Set(UInt32) = Set(UInt32).new) : Bytes?
+    private def search_page(page_no : UInt32, key : Bytes, seen : Set(UInt32) = Set(UInt32).new, depth : Int32 = 0) : Bytes?
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       raise DB::Error.new("corrupt btree: cycle in internal links at page #{page_no}") if seen.includes?(page_no)
       seen << page_no
       page = read_page(page_no)
@@ -206,7 +217,7 @@ module TrashPandaDB::Storage
         search_leaf(page, key)
       when BTREE_PAGE_INTERNAL
         child_no = find_child(page, key)
-        search_page(child_no, key, seen)
+        search_page(child_no, key, seen, depth + 1)
       else
         raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no} (expected leaf #{BTREE_PAGE_LEAF} or internal #{BTREE_PAGE_INTERNAL})")
       end
@@ -273,7 +284,10 @@ module TrashPandaDB::Storage
     private def leftmost_leaf(page_no : UInt32) : UInt32
       seen = Set(UInt32).new
       cur = page_no
+      depth = 0
       loop do
+        raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{cur}") if depth > MAX_DEPTH
+        depth += 1
         raise DB::Error.new("corrupt btree: cycle in internal links at page #{cur}") if seen.includes?(cur)
         seen << cur
         page = read_page(cur)
@@ -295,7 +309,10 @@ module TrashPandaDB::Storage
     private def find_leaf_ge(page_no : UInt32, key : Bytes) : UInt32
       seen = Set(UInt32).new
       cur = page_no
+      depth = 0
       loop do
+        raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{cur}") if depth > MAX_DEPTH
+        depth += 1
         raise DB::Error.new("corrupt btree: cycle in internal links at page #{cur}") if seen.includes?(cur)
         seen << cur
         page = read_page(cur)
@@ -311,7 +328,8 @@ module TrashPandaDB::Storage
       end
     end
 
-    private def free_subtree(page_no : UInt32, seen : Set(UInt32) = Set(UInt32).new) : Nil
+    private def free_subtree(page_no : UInt32, seen : Set(UInt32) = Set(UInt32).new, depth : Int32 = 0) : Nil
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       raise DB::Error.new("corrupt btree: subtree page #{page_no} exceeds page_count #{@pager.page_count}") if page_no == 0 || page_no > @pager.page_count
       raise DB::Error.new("corrupt btree: cycle in subtree links at page #{page_no}") if seen.includes?(page_no)
       seen << page_no
@@ -321,10 +339,10 @@ module TrashPandaDB::Storage
         cc = PageLayout.internal_cell_count(page).to_i
         cc.times do |i|
           left, _ = PageLayout.read_internal_cell(page, PageLayout.cell_ptr(page, i).to_i)
-          free_subtree(left, seen)
+          free_subtree(left, seen, depth + 1)
         end
         rightmost = PageLayout.internal_rightmost(page)
-        free_subtree(rightmost, seen) if rightmost != 0
+        free_subtree(rightmost, seen, depth + 1) if rightmost != 0
         @pager.free_page(page_no)
       when BTREE_PAGE_LEAF
         cc = PageLayout.leaf_cell_count(page).to_i
@@ -363,13 +381,14 @@ module TrashPandaDB::Storage
     # this fixes is the unbounded case: delete-heavy workloads no longer
     # accumulate empty leaves (or the internal pages that only pointed
     # at them) that scans must walk and that never reach the free list.
-    private def delete_recursive(page_no : UInt32, key : Bytes) : UInt32
+    private def delete_recursive(page_no : UInt32, key : Bytes, depth : Int32 = 0) : UInt32
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_LEAF
         delete_from_leaf(page_no, page, key)
       when BTREE_PAGE_INTERNAL
-        delete_from_internal(page_no, page, key)
+        delete_from_internal(page_no, page, key, depth)
       else
         raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
@@ -388,7 +407,7 @@ module TrashPandaDB::Storage
       PageLayout.leaf_cell_count(page) == 0 ? 0_u32 : page_no
     end
 
-    private def delete_from_internal(page_no : UInt32, page : Bytes, key : Bytes) : UInt32
+    private def delete_from_internal(page_no : UInt32, page : Bytes, key : Bytes, depth : Int32 = 0) : UInt32
       cc = PageLayout.internal_cell_count(page).to_i
       # Snapshot the child list before recursing: the separator layout is
       # the same structure find_child reads, and rebuild_internal below
@@ -406,7 +425,7 @@ module TrashPandaDB::Storage
       target = find_child(page, key)
       idx = children.index(target) || cc
       target_is_leaf = read_page(target)[0] == BTREE_PAGE_LEAF
-      replacement = delete_recursive(target, key)
+      replacement = delete_recursive(target, key, depth + 1)
       return page_no if replacement == target
 
       # The targeted child emptied out. Unlinking it from the sibling
@@ -511,13 +530,14 @@ module TrashPandaDB::Storage
     # Find the target leaf and replace its cell in place. Returns true when
     # the key existed (and was replaced); false when absent, in which case
     # nothing was written and the caller may fall back to insert.
-    private def update_recursive(page_no : UInt32, key : Bytes, value : Bytes) : Bool
+    private def update_recursive(page_no : UInt32, key : Bytes, value : Bytes, depth : Int32 = 0) : Bool
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_LEAF
         update_in_leaf(page_no, page, key, value)
       when BTREE_PAGE_INTERNAL
-        update_recursive(find_child(page, key), key, value)
+        update_recursive(find_child(page, key), key, value, depth + 1)
       else
         raise DB::Error.new("corrupt btree: unexpected page type #{page[0]} at page #{page_no}")
       end
@@ -594,14 +614,15 @@ module TrashPandaDB::Storage
     # ── Private: Insert with splits ─────────────────────────────────
     # Returns nil if no split occurred.
     # Returns {promoted_key, new_right_page_no} if this page was split.
-    private def insert_recursive(page_no : UInt32, key : Bytes, value : Bytes) : Tuple(Bytes, UInt32)?
+    private def insert_recursive(page_no : UInt32, key : Bytes, value : Bytes, depth : Int32 = 0) : Tuple(Bytes, UInt32)?
+      raise DB::Error.new("corrupt btree: maximum depth #{MAX_DEPTH} exceeded at page #{page_no}") if depth > MAX_DEPTH
       page = read_page(page_no)
       case page[0]
       when BTREE_PAGE_LEAF
         insert_into_leaf(page_no, page, key, value)
       when BTREE_PAGE_INTERNAL
         child_no = find_child(page, key)
-        result = insert_recursive(child_no, key, value)
+        result = insert_recursive(child_no, key, value, depth + 1)
         return nil unless result
 
         promoted_key, new_right = result
