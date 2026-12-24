@@ -69,6 +69,60 @@ module TrashPandaDB::Replication
     #       than guessing), so upgrading is a one-way door for the log file.
     LOG_FORMAT = 3
 
+    # R-08 (#218): receive-path bounds on AppendEntries, applied in
+    # append_entries before any mutation. The sender-side caps in
+    # raft_node.cr (MAX_ENTRIES_PER_RPC=200, MAX_BATCH_BYTES=3 MiB of
+    # entry JSON per RPC) bound only an honest leader; without a bound
+    # here a spoofed leader streams entries forever and the retained
+    # log (in memory and raft_log.jsonl on disk) grows without limit.
+    #
+    # Per-entry sql: 3 MiB, deliberately mirroring the sender's
+    # MAX_BATCH_BYTES and the apply-side MAX_REPLICATED_SQL_BYTES
+    # (raft_node.cr) so the three bounds agree. A legitimate entry is a
+    # single client statement with args inlined; the 1 MiB client line
+    # is NOT the right ceiling — it caps the whole JSON envelope
+    # (sql + args), and inlining a blob arg hex-expands it 2x (X'…'),
+    # so legitimate inlined SQL can exceed 1 MiB. No legitimate entry
+    # can exceed 3 MiB: the sender breaks an empty batch rather than
+    # emit one larger than MAX_BATCH_BYTES of entry JSON, so an entry
+    # over this cap is one no honest leader ever sent.
+    #
+    # Retained log: 100_000 entries / 256 MiB of sql (see
+    # retained_sql_bytes). Compaction flow: ONLY the leader compacts
+    # locally — apply_committed_unlocked calls take_snapshot once
+    # @last_applied - @snapshot_last_index >= SNAPSHOT_INTERVAL (256),
+    # which compact_to's everything up to the snapshot (or the leader
+    # forces a snapshot to serve a lagging follower). A follower never
+    # compacts on its own: its log shrinks only when the leader sends
+    # InstallSnapshot (install_snapshot). So a follower legitimately
+    # accumulates every entry since its last installed snapshot, and a
+    # long-lived follower that never falls behind the leader's base
+    # never compacts at all — retained growth is structural, not a
+    # sign of attack. The bounds are therefore set orders of magnitude
+    # above the leader's ~256-entry snapshot window (~400x / ~1000x
+    # the interval) and well above any catch-up burst (sender batches
+    # of 200 entries), while still capping the damage: an attacker
+    # must stop at 256 MiB / 100k entries instead of filling the disk.
+    # 256 MiB is also 256x the per-entry cap, so it binds only on
+    # entry COUNT (many small entries), and 100k entries at the 3 MiB
+    # per-entry max would be 300 GiB — in practice the byte cap binds
+    # first for large entries, the count cap for floods of tiny ones.
+    #
+    # Exceeding a bound rejects the whole batch (returns false, no
+    # mutation) — the same contract as the other append_entries
+    # rejections, which the leader reads as "back up / resend", and
+    # handle_append_entries reports it via the usual conflict hint.
+    # The conciliation path is a snapshot: once the real leader's
+    # InstallSnapshot lands (install_snapshot replaces the prefix),
+    # retained drops back under the bound and replication resumes.
+    # The bound is computed on the NET effect of the batch (see
+    # append_entries): heartbeats, idempotent resends, and batches
+    # that truncate a conflicting suffix on an already-full log stay
+    # admissible, since they do not grow the retained log.
+    MAX_ENTRY_SQL_BYTES   = 3 * 1024 * 1024
+    MAX_RETAINED_ENTRIES  = 100_000
+    MAX_RETAINED_SQL_BYTES = 256 * 1024 * 1024
+
     @base_index : Int64
     @base_term : Int64
     @path : String?
@@ -264,6 +318,29 @@ module TrashPandaDB::Replication
           return false if entry.index != prev_index + 1 + i.to_i64
         end
 
+        # R-08 (#218): per-entry sql bound (see MAX_ENTRY_SQL_BYTES).
+        # Judged on bytesize, not size: sql is UTF-8 and the disk/Lex
+        # cost scales with bytes. Checked for every entry in the
+        # batch even one that would be an idempotent skip below — an
+        # oversize entry must not enter (or be reported as already
+        # held in) the log, and rejecting the whole batch keeps the
+        # no-partial-mutation contract.
+        return false if new_entries.any? { |e| e.sql.bytesize > MAX_ENTRY_SQL_BYTES }
+
+        # R-08 (#218): retained-log bound (see MAX_RETAINED_*). Computed
+        # on the batch's NET effect, mirroring the conflict-truncation
+        # walk below: slots at/after the first term conflict are
+        # dropped and replaced, slots that already match this leader's
+        # term are skipped. Only the entries this batch would actually
+        # leave behind count, so heartbeats (empty batch), idempotent
+        # resends, and a truncation that SHRINKS an at-bound log all
+        # pass; a batch that would push the retained log over the
+        # bound is rejected whole (no mutation), and the leader must
+        # reconcile via InstallSnapshot to shrink below the bound.
+        unless batch_within_retained_bounds?(prev_index, new_entries)
+          return false
+        end
+
         needs_sync = false
         original_entries = @entries.dup
         begin
@@ -292,6 +369,73 @@ module TrashPandaDB::Replication
         end
         true
       end
+    end
+
+    # R-08 (#218): total bytesize of the `sql` field over the retained
+    # entries (everything after the base sentinel). The sentinel's sql
+    # is "" by construction. Summed live from @entries so there is no
+    # second counter to keep in sync across append/truncate/compact/
+    # install_snapshot; the walk is the same O(retained) shape as
+    # entries_from's slice and append_entries already holds @mu.
+    private def retained_sql_bytes : Int64
+      total = 0_i64
+      @entries.each_with_index do |e, i|
+        next if i == 0
+        total += e.sql.bytesize.to_i64
+      end
+      total
+    end
+
+    # R-08 (#218): would appending `new_entries` after a verified
+    # prev_index (prev_index <= last_index, contiguous indices — both
+    # already checked by the caller) leave the retained log within
+    # MAX_RETAINED_ENTRIES / MAX_RETAINED_SQL_BYTES? Walks the batch
+    # the way append_entries below will: a slot whose existing term
+    # differs truncates the suffix (those bytes stop counting) and
+    # the incoming entry counts instead; a slot whose term matches is
+    # an idempotent resend and counts nothing new; slots past the
+    # current end count in full. An already-over-bound log (written
+    # before this bound, or grown via the local append path) therefore
+    # still admits heartbeats, resends, and shrinking truncations,
+    # and rejects only net growth — it recovers as soon as a snapshot
+    # (install_snapshot / compact_to) brings it back under the bound,
+    # with no operator intervention.
+    private def batch_within_retained_bounds?(prev_index : Int64, new_entries : Array(LogEntry)) : Bool
+      return true if new_entries.empty?
+      base_slot = slot_at(prev_index).not_nil!
+      before_bytes = retained_sql_bytes
+
+      # Slots [base_slot+1, first_conflict) already hold this leader's
+      # entries (matching term): idempotent resends, no growth. The
+      # first conflicting slot truncates the suffix (truncate_from):
+      # every pre-batch entry from there on is dropped, and every
+      # incoming entry from there on is newly appended. Entries past
+      # the old end are all newly appended.
+      first_new = new_entries.size # index into new_entries
+      new_entries.each_with_index do |entry, i|
+        slot = base_slot + 1 + i
+        if slot >= @entries.size
+          first_new = i
+          break
+        end
+        if @entries[slot].term != entry.term
+          first_new = i
+          break
+        end
+      end
+      return true if first_new == new_entries.size
+
+      added = new_entries[first_new..]
+      trunc_slot = base_slot + 1 + first_new
+      dropped_count = trunc_slot < @entries.size ? @entries.size - trunc_slot : 0
+      dropped_bytes = 0_i64
+      (trunc_slot...@entries.size).each { |s| dropped_bytes += @entries[s].sql.bytesize.to_i64 } if dropped_count > 0
+      added_bytes = 0_i64
+      added.each { |e| added_bytes += e.sql.bytesize.to_i64 }
+
+      return false if (@entries.size - 1) - dropped_count + added.size > MAX_RETAINED_ENTRIES
+      return false if before_bytes - dropped_bytes + added_bytes > MAX_RETAINED_SQL_BYTES
+      true
     end
 
     # Entries from (start+1) to last_index, inclusive.

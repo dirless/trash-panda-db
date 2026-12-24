@@ -172,6 +172,111 @@ class RaftLogInMemoryTest < TPDBTest
     assert log.append_entries(1_i64, 1_i64, [LogEntry.new(2_i64, 2_i64, "B")], 2_i64)
     assert_equal 2, log.last_index
   end
+
+  # Issue #218 (R-08): a spoofed leader must not be able to grow the
+  # retained log without bound. Per-entry sql is capped (mirroring the
+  # sender's MAX_BATCH_BYTES / apply-side MAX_REPLICATED_SQL_BYTES),
+  # and the retained log is capped on entries and sql bytes; either
+  # breach rejects the whole batch with no mutation.
+  def test_append_entries_rejects_oversize_sql_entry_without_mutation
+    log = RaftLog.new
+    log.append(1_i64, "A")
+
+    oversize = "x" * (RaftLog::MAX_ENTRY_SQL_BYTES + 1)
+    batch = [LogEntry.new(1_i64, 2_i64, "ok"), LogEntry.new(1_i64, 3_i64, oversize)]
+    refute log.append_entries(1_i64, 1_i64, batch)
+    # No partial append: even the legitimate first entry is rolled back.
+    assert_equal 1, log.last_index
+    assert_nil log.entry_at(2)
+    assert_nil log.entry_at(3)
+
+    # Exactly at the cap is a legitimate entry (single-statement bound).
+    at_cap = "y" * RaftLog::MAX_ENTRY_SQL_BYTES
+    assert log.append_entries(1_i64, 1_i64, [LogEntry.new(1_i64, 2_i64, at_cap)])
+    assert_equal 2, log.last_index
+    assert_equal RaftLog::MAX_ENTRY_SQL_BYTES, log.entry_at(2).not_nil!.sql.bytesize
+  end
+
+  def test_append_entries_rejects_oversize_sql_on_idempotent_resend
+    log = RaftLog.new
+    log.append(1_i64, "A")
+    oversize = "x" * (RaftLog::MAX_ENTRY_SQL_BYTES + 1)
+    # Same term/index as a held entry would be an idempotent skip in
+    # the apply walk, but the oversize entry is rejected before that.
+    log.append(1_i64, oversize)
+    refute log.append_entries(1_i64, 1_i64, [LogEntry.new(1_i64, 2_i64, oversize)])
+    assert_equal oversize.bytesize, log.entry_at(2).not_nil!.sql.bytesize
+  end
+
+  def test_append_entries_enforces_retained_entry_bound
+    log = RaftLog.new
+    # Fill to exactly the retained-entry bound through the receive path.
+    batch = (1..RaftLog::MAX_RETAINED_ENTRIES).map { |i| LogEntry.new(1_i64, i.to_i64, "x") }
+    assert log.append_entries(0_i64, 0_i64, batch)
+    assert_equal RaftLog::MAX_RETAINED_ENTRIES, log.last_index
+
+    # One more entry is net growth past the bound: rejected whole.
+    refute log.append_entries(RaftLog::MAX_RETAINED_ENTRIES.to_i64, 1_i64,
+      [LogEntry.new(1_i64, RaftLog::MAX_RETAINED_ENTRIES.to_i64 + 1, "x")])
+    assert_equal RaftLog::MAX_RETAINED_ENTRIES, log.last_index
+
+    # Heartbeats and idempotent resends do not grow the log: admitted.
+    assert log.append_entries(RaftLog::MAX_RETAINED_ENTRIES.to_i64, 1_i64, [] of LogEntry)
+    assert log.append_entries(RaftLog::MAX_RETAINED_ENTRIES.to_i64 - 1, 1_i64,
+      [LogEntry.new(1_i64, RaftLog::MAX_RETAINED_ENTRIES.to_i64, "x")])
+    assert_equal RaftLog::MAX_RETAINED_ENTRIES, log.last_index
+  end
+
+  def test_append_entries_enforces_retained_byte_bound
+    log = RaftLog.new
+    # Entries at the per-entry cap: retained bytes bind long before
+    # the entry-count bound (256 MiB / 3 MiB = 85 entries + change).
+    per = RaftLog::MAX_ENTRY_SQL_BYTES
+    n_full = RaftLog::MAX_RETAINED_SQL_BYTES // per         # 85
+    remainder = RaftLog::MAX_RETAINED_SQL_BYTES % per       # 1 MiB left
+    entries = (1..n_full).map { |i| LogEntry.new(1_i64, i.to_i64, "x" * per) }
+    entries << LogEntry.new(1_i64, (n_full + 1).to_i64, "x" * remainder)
+    assert log.append_entries(0_i64, 0_i64, entries)
+    assert_equal n_full + 1, log.last_index
+
+    # Any further entry — even 1 byte — exceeds retained bytes.
+    refute log.append_entries((n_full + 1).to_i64, 1_i64,
+      [LogEntry.new(1_i64, (n_full + 2).to_i64, "x")])
+    assert_equal n_full + 1, log.last_index
+  end
+
+  def test_append_entries_truncation_can_shrink_an_at_bound_log
+    log = RaftLog.new
+    batch = (1..RaftLog::MAX_RETAINED_ENTRIES).map { |i| LogEntry.new(1_i64, i.to_i64, "x") }
+    assert log.append_entries(0_i64, 0_i64, batch)
+
+    # A conflicting suffix (term 2) truncates 50k entries and replaces
+    # them with 1: net shrink, so admitted even though the log is full.
+    assert log.append_entries(49_999_i64, 1_i64,
+      [LogEntry.new(2_i64, 50_000_i64, "replacement")])
+    assert_equal 50_000, log.last_index
+    assert_equal 2, log.term_at(50_000)
+
+    # And ordinary growth is admitted again below the bound.
+    assert log.append_entries(50_000_i64, 2_i64, [LogEntry.new(2_i64, 50_001_i64, "next")])
+    assert_equal 50_001, log.last_index
+  end
+
+  def test_legitimate_entries_unaffected_by_bounds
+    log = RaftLog.new
+    log.append(1_i64, "CREATE TABLE t (id INTEGER)")
+    # A realistic mixed batch: small statements plus a 3000-byte value
+    # (the largest entry shape the node specs propose).
+    big = "x" * 3000
+    batch = [
+      LogEntry.new(1_i64, 2_i64, "INSERT INTO t VALUES (1)"),
+      LogEntry.new(1_i64, 3_i64, "INSERT INTO t VALUES ('#{big}')"),
+      LogEntry.new(1_i64, 4_i64, ""),
+    ]
+    assert log.append_entries(1_i64, 1_i64, batch)
+    assert_equal 4, log.last_index
+    assert_equal big.bytesize + "INSERT INTO t VALUES ('')".bytesize, log.entry_at(3).not_nil!.sql.bytesize
+  end
 end
 
 class RaftLogEdgeCasesTest < TPDBTest
