@@ -19,6 +19,31 @@ module TrashPandaDB::Replication
   # hostile leader could fill the follower's disk with endless chunks that
   # are never applied. Both sender and receiver enforce the same cap.
   private MAX_SNAPSHOT_TRANSFER_SIZE = 1_i64 << 30
+  # R-05 (#212) sanity ceiling for InstallSnapshot.last_included_index.
+  # A legitimate leader snapshot's index is bounded by entries it actually
+  # appended and committed, so it cannot plausibly approach the Int64
+  # ceiling: at MAX_ENTRIES_PER_RPC (200) entries per 50 ms heartbeat the
+  # cluster would need >70_000 years of continuous appends to reach
+  # 2^62. Values above this ceiling are only reachable by forgery/corruption,
+  # and even "merely huge" ones brick the follower: base_index is pinned
+  # past the real leader's log (every legitimate probe then fails), and
+  # index+1 / next_index / log append arithmetic overflows at Int64::MAX.
+  # The slack below 2^62-1 keeps every +1 in the install path safely inside
+  # Int64 while leaving ~4.6e18 entries of legitimate headroom.
+  #
+  # Why an absolute ceiling rather than "index <= my last_index + slack":
+  # the NORMAL InstallSnapshot case is an empty or far-behind follower
+  # whose log is *shorter* than the snapshot index by an arbitrary amount
+  # (it was offline, or its log was compacted away) -- a log-relative bound
+  # would reject exactly the catch-up installs snapshots exist to serve
+  # and wedge laggards permanently. A follower that already has commits at
+  # or past the snapshot index is covered by the existing
+  # `<= @commit_index && <= @log.last_index` stale check. The remaining
+  # exposure -- an (authenticated, per R-01/R-02) leader claiming a huge
+  # but sub-ceiling index -- is inherent to Raft snapshot install: the
+  # follower cannot distinguish "leader has 10^12 entries I never saw"
+  # from a lie without faking a log it does not have.
+  private MAX_SNAPSHOT_INDEX = (Int64::MAX >> 2) - 1
   # Peer RPC timeouts must expire well before ELECTION_TIMEOUT_MIN (2s):
   # a stalled peer otherwise pins its @replicating fiber (replicate_to,
   # InstallSnapshot) or blocks request_pre_votes' done.receive for the
@@ -2465,6 +2490,23 @@ module TrashPandaDB::Replication
           {Bytes.empty, @current_term, true, false}
         elsif msg.last_included_index < 0 || msg.last_included_term < 0 || msg.offset < 0
           {Bytes.empty, @current_term, true, true}
+        elsif msg.last_included_index > MAX_SNAPSHOT_INDEX ||
+              msg.last_included_term > msg.term ||
+              msg.offset > MAX_SNAPSHOT_TRANSFER_SIZE
+          # R-05 (#212): sanity-bound the snapshot boundary *before* any
+          # adoption, transfer state, heartbeat, or persistence. The
+          # index ceiling (see MAX_SNAPSHOT_INDEX) rejects the
+          # overflow-class values that bricked followers: index+1 at
+          # Int64::MAX overflowed in Phase 3 *after* replace_pager_from_file
+          # and the generation pointer were already committed, pinning
+          # @last_applied/@commit_index at MAX across restarts so nothing
+          # ever applied again. A last_included_term ahead of the sending
+          # term is likewise impossible for a legitimate leader (the
+          # included entry was written at a term <= the leader's current
+          # term). The offset ceiling rejects chunks that can never be
+          # accepted up front, instead of after base64 decode. All three
+          # discard any partial transfer file, like the negative checks.
+          {Bytes.empty, @current_term, true, true}
         elsif msg.last_included_index <= @commit_index && msg.last_included_index <= @log.last_index
           # Already covered by committed state (including an exact-duplicate
           # snapshot): reject before touching the transfer file so a delayed
@@ -2527,7 +2569,15 @@ module TrashPandaDB::Replication
             rescue
               accepted = false
             end
-            if accepted && msg.offset + decoded.size.to_i64 > MAX_SNAPSHOT_TRANSFER_SIZE
+            # Checked form: msg.offset is sender-controlled, so compute
+            # the remaining budget instead of offset + size, which could
+            # overflow before the comparison (R-05, #212). The Phase 1
+            # ceiling already bounds offset <= MAX_SNAPSHOT_TRANSFER_SIZE,
+            # but the subtraction form stays correct on its own. (The
+            # accepted-branch `@xfer_offset = msg.offset + decoded.size`
+            # below is likewise safe: it is only reached when this check
+            # passed, so the sum is <= MAX_SNAPSHOT_TRANSFER_SIZE.)
+            if accepted && decoded.size.to_i64 > MAX_SNAPSHOT_TRANSFER_SIZE - msg.offset
               accepted = false
             end
           end
@@ -2588,6 +2638,13 @@ module TrashPandaDB::Replication
         return InstallSnapshotReply.new(current_term, false)
       end
       begin
+        # R-05 (#212): every overflow-prone computation on the
+        # sender-supplied boundary happens *before* any side effect.
+        # The Phase 1 ceiling (MAX_SNAPSHOT_INDEX) already guarantees
+        # this +1 cannot overflow; computing it once, up front, means no
+        # failure below can surface as a mid-commit OverflowError after
+        # the pager/pointer are swapped (the old Int64::MAX brick).
+        next_index = msg.last_included_index + 1
         # Full pre-validation before anything live is touched: the
         # assembled transfer must be a structurally plausible DB file
         # (magic, known version, page-aligned size). Without this, the
@@ -2601,23 +2658,57 @@ module TrashPandaDB::Replication
           return InstallSnapshotReply.new(current_term, false)
         end
         File.open(tmp_path, "r") { |f| f.fsync }
+        # Commit ordering (R-05, #212), mirroring take_snapshot's commit
+        # block so a crash or exception at any step leaves a restartable
+        # node instead of pointer/meta describing uncommitted state:
+        #   1. stage the new generation's files (unreachable: no pointer
+        #      names them yet) and swap the live pager. A failure here
+        #      leaves the published pointer, the Raft log, and the
+        #      persisted markers describing the *old* snapshot, and
+        #      apply_snapshot_if_present restores that old generation
+        #      over the pager file on restart.
+        #   2. under one @mu hold: publish the pointer (the durable
+        #      commit point naming the staged generation), install the
+        #      log boundary, then persist the advanced markers. A crash
+        #      between publish and install restarts from the new
+        #      snapshot with the old log (meta index >= log base);
+        #      between install and persist it restarts from the new
+        #      snapshot with the new log base and the old markers,
+        #      which apply_snapshot_if_present reconciles. There is no
+        #      window where the log base has advanced past a stale
+        #      pointer (which boot would reject as corrupt).
+        #   3. export canonical names / clean old generations after the
+        #      lock (best-effort; resolve_snapshot uses the pointer).
         generation = 0_i64
+        gen_db_path : String? = nil
+        gen_meta_path : String? = nil
+        pointer : SnapshotPointer? = nil
         if snap_path = @snapshot_path
           generation = @mu.synchronize do
+            # Checked +1: a generation counter at the ceiling must fail
+            # here, before staging, not wrap mid-commit (R-05).
+            raise "snapshot generation counter exhausted" if @snapshot_generation == Int64::MAX
             @snapshot_generation += 1
             @snapshot_generation
           end
-          gen_db_path, gen_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term, msg.members) do |staged_tmp_path|
+          staged_db_path, staged_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term, msg.members) do |staged_tmp_path|
             File.copy(tmp_path, staged_tmp_path)
             File.open(staged_tmp_path, "r") { |f| f.fsync }
           end
-          pointer = SnapshotPointer.new(generation, msg.last_included_index, msg.last_included_term, File.basename(gen_db_path), db_bytes, db_sha256)
-          publish_snapshot_generation(snap_path, gen_db_path, gen_meta_path, generation, pointer)
+          gen_db_path = staged_db_path
+          gen_meta_path = staged_meta_path
+          pointer = SnapshotPointer.new(generation, msg.last_included_index, msg.last_included_term, File.basename(staged_db_path), db_bytes, db_sha256)
         end
         @sql_db.replace_pager_from_file(tmp_path)
         @mu.synchronize do
           reset_xfer_locked
-          fail_pending_from_locked(msg.last_included_index + 1, "log overwritten by installed snapshot at index #{msg.last_included_index + 1}")
+          fail_pending_from_locked(next_index, "log overwritten by installed snapshot at index #{next_index}")
+          # Pointer publish precedes the log install inside this hold
+          # (see ordering note above); the staged generation is already
+          # durable, so publishing only renames the pointer file.
+          if (snap = @snapshot_path) && (ptr = pointer)
+            publish_snapshot_generation(snap, ptr)
+          end
           preserved = if msg.last_included_index >= @log.base_index &&
                          msg.last_included_index <= @log.last_index &&
                          @log.term_at(msg.last_included_index) == msg.last_included_term
@@ -2635,6 +2726,15 @@ module TrashPandaDB::Replication
           @snapshot_generation = generation if generation > 0
           @apply_reset = true if @last_applied > @log.last_index
           save_persistent_state
+        end
+        # Step 3 (ordering note above): refresh the canonical
+        # raft_snapshot.db/.json names and drop superseded generations
+        # now that the install is committed. Both helpers are
+        # best-effort/rescue-internal, so a failure here cannot fail the
+        # install; resolve_snapshot reads through the pointer either way.
+        if (snap = @snapshot_path) && generation > 0 && (gdb = gen_db_path) && (gmeta = gen_meta_path)
+          export_canonical_snapshot(snap, gdb, gmeta)
+          cleanup_old_snapshot_generations(snap, generation)
         end
         notify_applied_progress
         InstallSnapshotReply.new(current_term, true)
@@ -3135,8 +3235,20 @@ module TrashPandaDB::Replication
     # tools and backups that read the legacy names directly; if a crash
     # interrupts that best-effort refresh, resolve_snapshot still finds the
     # committed generation through the pointer.
-    private def publish_snapshot_generation(snap_path : String, gen_db_path : String, gen_meta_path : String, generation : Int64, pointer : SnapshotPointer) : Nil
+    #
+    # R-05 (#212): publishing the pointer is now separate from the
+    # export/cleanup, so InstallSnapshot can place the pointer rename at
+    # its durable commit point (inside the @mu hold, before the log
+    # boundary moves) and defer the best-effort canonical refresh until
+    # after the install is committed. The generation's DB/meta paths are
+    # derived from the pointer, which stage_snapshot_generation created
+    # under exactly these names.
+    private def publish_snapshot_generation(snap_path : String, pointer : SnapshotPointer) : Nil
       write_json_atomic(snapshot_pointer_path(snap_path), pointer.to_json)
+    end
+
+    private def publish_snapshot_generation(snap_path : String, gen_db_path : String, gen_meta_path : String, generation : Int64, pointer : SnapshotPointer) : Nil
+      publish_snapshot_generation(snap_path, pointer)
       export_canonical_snapshot(snap_path, gen_db_path, gen_meta_path)
       cleanup_old_snapshot_generations(snap_path, generation)
     end

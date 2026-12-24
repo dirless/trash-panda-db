@@ -2351,6 +2351,80 @@ class RaftNodeSnapshotTransferTest < TPDBTest
     result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
     assert_equal "first", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
   end
+
+  # R-05 (#212): a snapshot claiming last_included_index == Int64::MAX must
+  # be rejected in Phase 1, before transfer state, term/heartbeat adoption,
+  # or any file write -- the old code validated only >= 0, swapped the
+  # pager, and only then overflowed on index+1, pinning @last_applied at
+  # MAX across restarts so nothing ever applied again. The DB, the Raft
+  # log, and the snapshot marker must be untouched, no generation pointer
+  # may be published, and the node must still accept a legitimate snapshot
+  # and serve queries afterwards.
+  def test_snapshot_at_int64_max_is_rejected_without_touching_state
+    # Seed known-good state: one legitimate install.
+    good_path = make_db_file("good.db", "good")
+    assert send_chunk(3_i64, "legit", 10_i64, 3_i64, 0_i64, File.read(good_path), true).success
+    assert_equal 10_i64, @node.not_nil!.snapshot_last_index
+
+    evil_path = make_db_file("evil.db", "evil")
+    refute send_chunk(3_i64, "legit", Int64::MAX, 3_i64, 0_i64, File.read(evil_path), true).success
+
+    # DB contents, log, and snapshot marker untouched; no partial transfer
+    # file and no published pointer advance.
+    result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
+    assert_equal "good", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 10_i64, @node.not_nil!.snapshot_last_index
+    assert_equal 10_i64, @node.not_nil!.log_last_index
+    assert @node.not_nil!.commit_index < Int64::MAX
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # The node still functions: a legitimate snapshot installs afterwards
+    # and queries keep working.
+    later_path = make_db_file("later.db", "later")
+    assert send_chunk(3_i64, "legit", 11_i64, 3_i64, 0_i64, File.read(later_path), true).success
+    assert_equal 11_i64, @node.not_nil!.snapshot_last_index
+    result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
+    assert_equal "later", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+  end
+
+  # R-05 (#212): the overflow class is broader than Int64::MAX itself --
+  # any index above the sanity ceiling (boundary-adjacent values whose
+  # +1/next_index would overflow or pin the log base past the real
+  # leader's) and a last_included_term ahead of the sender's term are
+  # rejected before any side effect. Just under the ceiling remains
+  # installable (the legitimate empty-follower catch-up case: snapshot
+  # index far past the follower's own log).
+  def test_snapshot_index_above_ceiling_and_future_term_are_rejected
+    path = make_db_file("ceil.db", "ceil")
+    payload = File.read(path)
+
+    [Int64::MAX, Int64::MAX - 1, (Int64::MAX >> 2)].each do |idx|
+      refute send_chunk(3_i64, "legit", idx, 3_i64, 0_i64, payload, true).success,
+        "snapshot at index #{idx} must be rejected"
+      assert_equal 0_i64, @node.not_nil!.snapshot_last_index
+      assert_equal 0_i64, @node.not_nil!.log_last_index
+      refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+    end
+
+    # A term the sender does not hold yet: the included entry cannot have
+    # been written at a term ahead of the leader's current term.
+    refute send_chunk(3_i64, "legit", 42_i64, 4_i64, 0_i64, payload, true).success
+    assert_equal 0_i64, @node.not_nil!.snapshot_last_index
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # A multi-chunk transfer claiming an absurd index is rejected on its
+    # first chunk, before the .transfer file is ever created.
+    first, _rest = chunked(path)
+    refute send_chunk(3_i64, "legit", Int64::MAX, 3_i64, 0_i64, first, false).success
+    refute File.exists?(File.join(@dir, "raft_snapshot.db.transfer"))
+
+    # Just under the ceiling a legitimate (empty-follower catch-up)
+    # install still works: index >> own log length is the normal case.
+    assert send_chunk(3_i64, "legit", (Int64::MAX >> 2) - 2, 3_i64, 0_i64, payload, true).success
+    assert_equal (Int64::MAX >> 2) - 2, @node.not_nil!.snapshot_last_index
+    result = @db.not_nil!.execute("SELECT s FROM t WHERE n = 1", [] of TrashPandaDB::SQL::Value)
+    assert_equal "ceil", result.as(TrashPandaDB::SQL::QueryResult).rows.first.first
+  end
 end
 
 # C-01 residual: dial_peer must never resolve a hostname synchronously.
