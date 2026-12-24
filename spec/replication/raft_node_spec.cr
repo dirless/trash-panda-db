@@ -2587,6 +2587,9 @@ private class ReviewProtocolPeer
   getter framed_connections = Atomic(Int32).new(0)
   getter line_connections = Atomic(Int32).new(0)
   getter higher_term_on_line_ae = Atomic(Bool).new(false)
+  # Issue #221 (R-11): when set, AppendEntries is rejected carrying a
+  # compacted-base hint at Int64::MAX with term 0.
+  getter poison_hint_on_ae = Atomic(Bool).new(false)
 
   def initialize(@close_framed_after_reply : Bool)
     @port = find_free_port
@@ -2647,7 +2650,9 @@ private class ReviewProtocolPeer
     when PreVoteRequest
       PreVoteReply.new(msg.term, true)
     when AppendEntries
-      if !framed && @higher_term_on_line_ae.get
+      if @poison_hint_on_ae.get
+        AppendEntriesReply.new(msg.term, false, 0_i64, nil, nil, Int64::MAX, 0_i64)
+      elsif !framed && @higher_term_on_line_ae.get
         AppendEntriesReply.new(msg.term + 50_i64, false, 0_i64)
       else
         AppendEntriesReply.new(msg.term, true, msg.prev_log_index + msg.entries.size.to_i64)

@@ -116,6 +116,62 @@ class RaftLogInMemoryTest < TPDBTest
     assert_equal 2, log.term_at(2)
     assert_equal "B2", log.entry_at(2).not_nil!.sql
   end
+
+  # Issue #221 (R-11): hostile indices must never raise OverflowError from
+  # an unchecked to_i32, and out-of-range slices must never wrap to the
+  # array tail (wrong entries). Every accessor answers its documented
+  # empty result instead.
+  def test_hostile_indices_do_not_raise_or_wrap
+    log = RaftLog.new
+    log.append(1_i64, "A")
+    log.append(1_i64, "B")
+    log.append(2_i64, "C")
+    huge = Int64::MAX
+
+    # term_at / entry_at: 0 / nil at and beyond both ends.
+    assert_equal 0_i64, log.term_at(huge)
+    assert_equal 0_i64, log.term_at(Int64::MIN)
+    assert_nil log.entry_at(huge)
+    assert_nil log.entry_at(Int64::MIN)
+
+    # entries_from / entries_after: huge -> empty; below base -> the
+    # retained suffix from base+1, never the tail entries alone.
+    assert_empty log.entries_from(huge)
+    below = log.entries_from(-5_i64)
+    assert_equal ["A", "B", "C"], below.map(&.sql)
+    after_below = log.entries_after(-5_i64)
+    assert_equal ["A", "B", "C"], after_below.map(&.sql)
+    assert_empty log.entries_after(huge)
+    assert_empty log.entries_after(Int64::MAX - 1)
+
+    # append_entries: huge prev_index rejected (even with prev_term 0,
+    # which term_at's out-of-range answer would otherwise satisfy);
+    # negative prev_term / mismatched huge entry.index rejected too.
+    refute log.append_entries(huge, 0_i64, [] of LogEntry)
+    refute log.append_entries(Int64::MIN, 0_i64, [] of LogEntry)
+    refute log.append_entries(1_i64, 1_i64, [LogEntry.new(1_i64, huge, "X")])
+
+    # compact_to: huge index is a clean false, log untouched.
+    refute log.compact_to(huge, 1_i64)
+    refute log.compact_to(Int64::MIN, 1_i64)
+    assert_equal 3, log.last_index
+    assert_equal "C", log.entry_at(3).not_nil!.sql
+  end
+
+  def test_append_entries_rejects_entry_term_above_leader_term
+    log = RaftLog.new
+    log.append(1_i64, "A")
+
+    # Entry from a future term than the leader's RPC term: rejected, and
+    # the batch leaves no partial append behind.
+    future = [LogEntry.new(9_i64, 2_i64, "B")]
+    refute log.append_entries(1_i64, 1_i64, future, 2_i64)
+    assert_equal 1, log.last_index
+
+    # Same entry accepted once the leader term covers it.
+    assert log.append_entries(1_i64, 1_i64, [LogEntry.new(2_i64, 2_i64, "B")], 2_i64)
+    assert_equal 2, log.last_index
+  end
 end
 
 class RaftLogEdgeCasesTest < TPDBTest

@@ -133,10 +133,25 @@ module TrashPandaDB::Replication
       @mu.synchronize { term_at_unlocked(index) }
     end
 
+    # Slot of log `index` in @entries, or nil when the index names no slot:
+    # below the base, beyond the last entry, or so far beyond the base that
+    # the offset cannot fit the Int32 slot arithmetic (R-11, issue #221).
+    # Every hostile-index entry point goes through here so an attacker-
+    # supplied index can never raise OverflowError from an unchecked
+    # `to_i32` mid-handler; callers translate nil into their documented
+    # out-of-range result (0 / nil / false / empty). The bounds are
+    # compared in Int64 before any narrowing: @base_index >= 0 and
+    # @entries.size fits Int32, so `index - @base_index` cannot overflow
+    # once `index <= last_index_unlocked` is established.
+    private def slot_at(index : Int64) : Int32?
+      return nil if index < @base_index
+      return nil if index > last_index_unlocked
+      (index - @base_index).to_i32
+    end
+
     private def term_at_unlocked(index : Int64) : Int64
-      return 0_i64 if index < @base_index
-      slot = (index - @base_index).to_i32
-      return 0_i64 if slot >= @entries.size
+      slot = slot_at(index)
+      return 0_i64 if slot.nil?
       @entries[slot].term
     end
 
@@ -171,9 +186,8 @@ module TrashPandaDB::Replication
     end
 
     private def entry_at_unlocked(index : Int64) : LogEntry?
-      return nil if index < @base_index
-      slot = (index - @base_index).to_i32
-      return nil if slot >= @entries.size
+      slot = slot_at(index)
+      return nil if slot.nil?
       @entries[slot]
     end
 
@@ -228,10 +242,23 @@ module TrashPandaDB::Replication
     # Append entries from a leader, truncating any conflicting suffix.
     # One fsync covers the entire batch rather than one per entry.
     # Returns true if any entries were newly appended.
-    def append_entries(prev_index : Int64, prev_term : Int64, new_entries : Array(LogEntry)) : Bool
+    def append_entries(prev_index : Int64, prev_term : Int64, new_entries : Array(LogEntry), leader_term : Int64? = nil) : Bool
       @mu.synchronize do
         return false if prev_index < @base_index
         return false if term_at_unlocked(prev_index) != prev_term
+        # prev_index beyond the last entry has no slot: term_at_unlocked
+        # returns 0 there, so a hostile prev_term of 0 would otherwise
+        # pass the check above and then fail (or wrap) at the slot cast
+        # below. The sentinel at base_index is the lowest valid prev.
+        return false if prev_index > last_index_unlocked
+        # R-11/R-04 defense in depth: a leader may only append entries
+        # from its own term or earlier, never from a future term it does
+        # not hold. Callers that know the RPC term pass it; nil (direct
+        # log/test callers) skips the check, leaving prev_term as the
+        # only gate.
+        if lt = leader_term
+          return false if new_entries.any? { |e| e.term > lt }
+        end
 
         new_entries.each_with_index do |entry, i|
           return false if entry.index != prev_index + 1 + i.to_i64
@@ -240,7 +267,7 @@ module TrashPandaDB::Replication
         needs_sync = false
         original_entries = @entries.dup
         begin
-        base_slot = (prev_index - @base_index).to_i32
+        base_slot = slot_at(prev_index).not_nil!
         new_entries.each_with_index do |entry, i|
           slot = (base_slot + 1 + i).to_i32
           if slot < @entries.size
@@ -271,9 +298,16 @@ module TrashPandaDB::Replication
     # Optional limit caps the slice so AppendEntries messages stay small.
     def entries_from(start : Int64, limit : Int32 = Int32::MAX) : Array(LogEntry)
       @mu.synchronize do
-        first = (start + 1 - @base_index).to_i32
-        return [] of LogEntry if first >= @entries.size
-        slice = @entries[first..]
+        # start below the base names entries already compacted away:
+        # clamp to the base sentinel so the slice starts at base+1
+        # instead of wrapping a negative slot to the array tail (wrong
+        # entries, R-11). start at/after last_index has nothing to send.
+        return [] of LogEntry if start >= last_index_unlocked
+        first_index = (start < @base_index ? @base_index : start) + 1
+        slot = slot_at(first_index)
+        return [] of LogEntry if slot.nil?
+        return [] of LogEntry if limit <= 0
+        slice = @entries[slot..]
         limit < slice.size ? slice[0, limit] : slice
       end
     end
@@ -281,8 +315,14 @@ module TrashPandaDB::Replication
     # Returns all entries strictly after the given index.
     def entries_after(index : Int64) : Array(LogEntry)
       @mu.synchronize do
-        slot = (index + 1 - @base_index).to_i32
-        return [] of LogEntry if slot >= @entries.size
+        # Same lower-bound clamp as entries_from: an index below (or far
+        # below) the base yields the retained suffix from base+1, never a
+        # negative slot wrapping to the tail, and an index at/after the
+        # last entry yields nothing instead of raising on the cast.
+        return [] of LogEntry if index >= last_index_unlocked
+        first_index = (index < @base_index ? @base_index : index) + 1
+        slot = slot_at(first_index)
+        return [] of LogEntry if slot.nil?
         @entries[slot..]
       end
     end
@@ -316,8 +356,8 @@ module TrashPandaDB::Replication
     def compact_to(snapshot_index : Int64, snapshot_term : Int64) : Bool
       @mu.synchronize do
         return false if snapshot_index < @base_index
-        slot = (snapshot_index - @base_index).to_i32
-        return false if slot >= @entries.size
+        slot = slot_at(snapshot_index)
+        return false if slot.nil?
         return false unless @entries[slot].term == snapshot_term
 
         remaining = @entries[(slot + 1)..]

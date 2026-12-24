@@ -1488,6 +1488,16 @@ module TrashPandaDB::Replication
     end
 
     private def replicate_to(peer_id : String)
+      replicate_to_inner(peer_id)
+    rescue ex
+      # R-11 (#221): a hostile/corrupt index reaching this fiber every
+      # heartbeat (50 ms) must not crash it silently forever — log once
+      # per failed attempt and return; the next heartbeat retries with
+      # the (now bounds-checked) log arithmetic instead of raising.
+      @log_io.puts "[#{@node_id}] replicate_to(#{peer_id}) failed: #{ex.class}: #{ex.message}"
+    end
+
+    private def replicate_to_inner(peer_id : String)
       addr = @mu.synchronize { @peers[peer_id]? } || return
 
       # Check if follower needs a snapshot (its next_index is at or behind
@@ -1510,7 +1520,15 @@ module TrashPandaDB::Replication
       if hint = @mu.synchronize { @peer_compacted_base[peer_id]? }
         follower_base, follower_base_term = hint
         leader_base = @log.base_index
-        if leader_base > follower_base || @log.term_at(follower_base) != follower_base_term
+        # R-11 (#221): a stored hint must name a slot in this leader's log
+        # before term_at is trusted — term_at answers 0 out of range, so
+        # `hinted_base` beyond last_index with term 0 would false-match.
+        # A hint outside [base_index, last_index] (poisoned before this
+        # fix, or from a stale leadership) is dropped and replication
+        # proceeds on the normal next_index path instead of wedging.
+        if follower_base < leader_base || follower_base > @log.last_index
+          @mu.synchronize { @peer_compacted_base.delete(peer_id) }
+        elsif leader_base > follower_base || @log.term_at(follower_base) != follower_base_term
           if @mu.synchronize { @snapshot_last_index == 0 }
             # Leader has no snapshot file to send (e.g. it restarted and
             # never snapshotted, yet its log was compacted on disk). Force
@@ -1616,8 +1634,17 @@ module TrashPandaDB::Replication
             hinted_base = reply.compacted_base_index
             hinted_term = reply.compacted_base_term
             if hinted_base && hinted_term && hinted_base > 0 && next_idx - 1 < hinted_base
-              @peer_compacted_base[peer_id] = {hinted_base, hinted_term}
-              if @log.base_index <= hinted_base && @log.term_at(hinted_base) == hinted_term
+              # Validate before storing (R-11, issue #221): a poison hint
+              # must never be remembered. `@log.term_at` answers 0 for any
+              # out-of-range index, so a hint beyond this leader's log
+              # matches only when hinted_term is 0 *and* the base really is
+              # in range — require the range explicitly so a huge hint
+              # with term 0 cannot slip through as a false sentinel match.
+              # An unusable hint (leader compacted beyond it, or terms
+              # diverge) falls through to the snapshot path at the top of
+              # replicate_to, which needs no stored hint.
+              if @log.base_index <= hinted_base && hinted_base <= @log.last_index && @log.term_at(hinted_base) == hinted_term
+                @peer_compacted_base[peer_id] = {hinted_base, hinted_term}
                 @next_index[peer_id] = hinted_base + 1
                 # The follower's sentinel now anchors our view of its prefix:
                 # cap match at the base (this rejection verified nothing, so
