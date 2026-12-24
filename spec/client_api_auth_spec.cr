@@ -794,4 +794,22 @@ class ClientApiExposurePolicyTest < TPDBTest
     RaftNodeServer.validate_replication_key!(nil)
     RaftNodeServer.validate_replication_key!("cd" * 32)
   end
+
+  # R-12 (#231): the previous (rotating-out) key validates the same way --
+  # unset fine, set-but-empty/malformed an error naming
+  # TPDB_REPLICATION_KEY_PREVIOUS -- and must differ from the current key.
+  def test_validate_replication_key_previous_rejects_empty_malformed_and_identical_keys
+    assert_raises_matching(ArgumentError, /TPDB_REPLICATION_KEY_PREVIOUS is set but empty/) do
+      RaftNodeServer.validate_replication_key_previous!("")
+    end
+    assert_raises(ArgumentError) { RaftNodeServer.validate_replication_key_previous!("short") }
+    assert_raises(ArgumentError) { RaftNodeServer.validate_replication_key_previous!("zz" * 32) }
+    assert_raises_matching(ArgumentError, /must differ/) do
+      RaftNodeServer.validate_replication_key_previous!("cd" * 32, "cd" * 32)
+    end
+    # Unset and a distinct valid key pass.
+    RaftNodeServer.validate_replication_key_previous!(nil)
+    RaftNodeServer.validate_replication_key_previous!("cd" * 32, "ab" * 32)
+    RaftNodeServer.validate_replication_key_previous!("CD" * 32, "ab" * 32)
+  end
 end

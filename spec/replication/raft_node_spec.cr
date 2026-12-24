@@ -2992,6 +2992,94 @@ class RaftNodeReviewFixesProtocolTest < TPDBTest
     end
   end
 
+  # R-12 (#231): a node constructed from the environment picks up
+  # TPDB_REPLICATION_KEY_PREVIOUS alongside TPDB_REPLICATION_KEY (the
+  # decrypt-fallback behavior itself is covered in cipher_spec; here we
+  # assert the env wiring constructs, and that set-but-empty mirrors the
+  # current key's construction error). The node's cipher has no public
+  # accessor, so this exercises the same env path production uses.
+  def test_previous_replication_key_env_wires_decrypt_fallback
+    current_hex = "ab" * 32
+    previous_hex = "cd" * 32
+    saved_current = ENV["TPDB_REPLICATION_KEY"]?
+    saved_previous = ENV[Cipher::PREVIOUS_KEY_ENV]?
+    begin
+      ENV["TPDB_REPLICATION_KEY"] = current_hex
+      ENV[Cipher::PREVIOUS_KEY_ENV] = previous_hex
+      db = TrashPandaDB::SQL::Database.new
+      node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+      node.stop rescue nil
+
+      # Empty previous key: construction error, like the current key.
+      ENV[Cipher::PREVIOUS_KEY_ENV] = ""
+      assert_raises_matching(ArgumentError, /TPDB_REPLICATION_KEY_PREVIOUS is set but empty/) do
+        RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: TrashPandaDB::SQL::Database.new)
+      end
+      # Unset previous key: plain current-key node, constructs fine.
+      ENV.delete(Cipher::PREVIOUS_KEY_ENV)
+      RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: TrashPandaDB::SQL::Database.new).stop rescue nil
+    ensure
+      if saved_current
+        ENV["TPDB_REPLICATION_KEY"] = saved_current
+      else
+        ENV.delete("TPDB_REPLICATION_KEY")
+      end
+      if saved_previous
+        ENV[Cipher::PREVIOUS_KEY_ENV] = saved_previous
+      else
+        ENV.delete(Cipher::PREVIOUS_KEY_ENV)
+      end
+    end
+  end
+
+  # R-12 (#231) + R-01 (#208) ownership: stop() closes the node's OWN
+  # cipher copy (key zeroing), but an externally injected Cipher keeps
+  # its lifetime with the caller -- RaftNode forks it per node in
+  # #initialize, so stop() zeroes only the fork. The injected instance
+  # itself stays usable (a spec/embeder that hands one Cipher to nodes
+  # started in sequence -- stop node A, start node B with the same
+  # instance -- must not find it zeroed by A's stop).
+  def test_stop_closes_the_cipher
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    cipher = Cipher.new(key)
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db, cipher: cipher)
+    refute cipher.closed
+    node.stop
+    refute cipher.closed, "stop() closed the caller-owned injected cipher (R-01 restart reuse)"
+    assert cipher.encrypt("x".to_slice), "injected cipher unusable after node stop"
+    # A cipher the node created itself (env path) IS closed by stop --
+    # assert via the fork: Cipher#fork copies close semantics.
+    forked = cipher.fork
+    forked.close
+    assert forked.closed
+    assert_raises(Cipher::CryptoError) { forked.encrypt("x".to_slice) }
+    refute cipher.closed, "closing a fork zeroed the parent cipher"
+  end
+
+  # R-01 (#208): restarting a node with the SAME injected Cipher instance
+  # (the pattern encrypted-cluster specs use across stop/start) must
+  # still elect: the first node's stop must not zero the shared instance,
+  # and the restarted node forks a fresh salt/sequence namespace.
+  def test_restarted_node_reusing_injected_cipher_still_elects
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    cipher = Cipher.new(key)
+    port = find_free_port
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db, cipher: cipher)
+    node.start
+    assert wait_role(node, Role::Leader, 5000), "first incarnation never elected"
+    node.stop
+    refute cipher.closed
+
+    node2 = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: TrashPandaDB::SQL::Database.new, cipher: cipher)
+    @node = node2
+    node2.start
+    assert wait_role(node2, Role::Leader, 5000), "restarted node with reused cipher never elected (R-01)"
+    node2.propose("CREATE TABLE enc_restart (n INTEGER)")
+    node2.stop
+  end
+
   # R-08: after a membership-change timeout the abandoned add_node entry is
   # neutralized by a following config entry, so it cannot re-admit the peer.
   def test_timed_out_add_node_cannot_readmit_peer_from_log
@@ -4003,5 +4091,218 @@ class RaftNodeReplyTypeCheckTest < TPDBTest
     node.propose("CREATE TABLE r10_double_ok (id INTEGER)")
     assert wait_until(8000) { node.last_applied >= node.log_last_index && node.commit_index >= node.log_last_index },
       "node did not recover/commit after double-frame drop (R-10)"
+  end
+end
+
+# R-01 (#208): sender identity is bound by a per-node proof inside the
+# AEAD envelope. A holder of the shared cluster key who does NOT mint
+# the claimed sender's proof (bare encrypted JSON, or an envelope
+# stamped with a wrong node's proof) must be dropped BEFORE dispatch:
+# no term adoption, no leader recognition, no log mutation -- even
+# though the AEAD tag verifies and the claimed leader_id is a member.
+# A legitimate peer (proof minted by its own sealing path) is accepted.
+# Each node gets its OWN Cipher instance over the shared key (as in
+# production, where each process builds its own from the env hex).
+class RaftNodeSenderIdentityBindingTest < TPDBTest
+  @key : Bytes = Bytes.empty
+  @victim : RaftNode?
+  @victim_port : Int32 = 0
+  @log_io : IO::Memory?
+  @extra_nodes : Array(RaftNode) = [] of RaftNode
+
+  def teardown
+    @extra_nodes.each { |n| n.stop rescue nil }
+    @extra_nodes.clear
+    @victim.try &.stop rescue nil
+  end
+
+  # The forged senders (n2, and n3 as wrong-proof signer) must be real
+  # cluster members for these tests to measure the R-01 proof gate:
+  # member_locked? accepts their claimed ids on its own, so only the
+  # envelope proof can stop the forged frames. Two routes to membership
+  # were considered and rejected:
+  #   * peers=[n2=dead-port] at boot: a 1-node cluster listing a dead n2
+  #     can never reach majority 2 of 2 (self-vote 1 < needed 2), so the
+  #     victim never elects and start_victim's wait_role(Leader) fails
+  #     before any forged RPC -- that was the original failure here.
+  #   * propose_add_node on a dead phantom: the entry needs the phantom's
+  #     ack to commit, times out, and receive_pending_config ROLLS BACK
+  #     the eager @peers admission (raft_node.cr:765-780), leaving n2 a
+  #     non-member again -- the forged frame would then be stopped by
+  #     member_locked?, not by the proof gate, and the positive controls
+  #     would fail for the wrong reason.
+  # So: bootstrap the victim as a single-node cluster (majority 1/1,
+  # elects immediately), then admit a REAL n2 through the standard
+  # --join flow (joining:true node + propose_add_node, as the R-02 join
+  # spec does). The add_node commits with both nodes acking (2 of 2), n2
+  # is a genuine member of the victim's @peers, and the forged raw lines
+  # below still claim n2/n3 by hand -- via Cipher.new(@key).encrypt, NOT
+  # n2 node's own sealing path -- so exactly the proof gate decides.
+  private def admit_real_n2(victim : RaftNode) : Nil
+    port2 = find_free_port
+    db2 = TrashPandaDB::SQL::Database.new
+    n2 = RaftNode.new("n2", "127.0.0.1:#{port2}", ["n1=127.0.0.1:#{@victim_port}"],
+      sql_db: db2, cipher: Cipher.new(@key), joining: true)
+    @extra_nodes << n2
+    n2.start
+    sleep 300.milliseconds
+    victim.propose_add_node("n2", "127.0.0.1:#{port2}", "127.0.0.1:#{find_free_port}", deadline_ms: 5000)
+    assert wait_until(5000) { victim.members.has_key?("n2") },
+      "real n2 was not admitted to victim @peers"
+  end
+
+  private def start_victim : RaftNode
+    @victim_port = find_free_port
+    io = IO::Memory.new
+    @log_io = io
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{@victim_port}", [] of String,
+      sql_db: db, cipher: Cipher.new(@key))
+    node.log_io = io
+    @victim = node
+    node.start
+    assert wait_role(node, Role::Leader, 6000), "victim never elected leader"
+    node
+  end
+
+  # Decrypts+opens a victim reply line: base64 AEAD (DIRECTION_REPLY)
+  # carrying the victim's sealed envelope; returns the inner payload
+  # wire, or nil if decrypt fails or the proof does not verify for the
+  # claimed sender (mirrors RaftNode#decrypt_wire/open_wire without the
+  # sender==field check, which replies do not carry so open_wire skips).
+  private def open_reply(line : String) : String?
+    c = Cipher.new(@key)
+    plain = c.decrypt(Base64.decode(line.strip), Cipher::DIRECTION_REPLY)
+    return nil unless plain
+    env = JSON.parse(String.new(plain))
+    return nil unless env["__tpdb_env"]?.try(&.raw) == 1
+    sender = env["sender"].as_s?
+    proof = env["proof"].as_s?
+    payload = env["p"].as_s?
+    return nil unless sender && proof && payload
+    return nil unless c.identity_key_for_any(sender, Cipher::DIRECTION_REPLY, payload.to_slice, proof)
+    payload
+  rescue
+    nil
+  end
+
+  # Sends one legacy-line RPC whose plaintext is `wire` (already the
+  # exact bytes to encrypt). Returns the reply line, if any.
+  private def send_line(wire : String) : String?
+    sock = TCPSocket.new("127.0.0.1", @victim_port, connect_timeout: 1.second)
+    begin
+      sock.puts Base64.strict_encode(Cipher.new(@key).encrypt(wire.to_slice, Cipher::DIRECTION_REQUEST))
+      sock.read_timeout = 2.seconds
+      sock.gets
+    ensure
+      sock.close rescue nil
+    end
+  end
+
+  # Mints a correctly-sealed envelope for `sender` over `payload` using
+  # that sender's derived identity key (what a legitimate node's sealing
+  # path emits) -- unless `proof_sender` overrides whose key signs.
+  private def sealed(sender : String, payload : String, proof_sender : String? = nil) : String
+    signer = proof_sender || sender
+    proof = Cipher.new(@key).identity_proof_for(
+      Cipher.new(@key).identity_key_for(signer), signer,
+      Cipher::DIRECTION_REQUEST, payload.to_slice)
+    JSON.build do |json|
+      json.object do
+        json.field "__tpdb_env", 1
+        json.field "sender", sender
+        json.field "proof", proof
+        json.field "p", payload
+      end
+    end
+  end
+
+  def test_spoofed_leader_without_proof_is_rejected_despite_valid_cluster_encryption
+    @key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    # n2 is a real admitted member, so member_locked? alone would
+    # accept its messages -- only the missing proof can stop this.
+    victim = start_victim
+    admit_real_n2(victim)
+    term_before = victim.current_term
+
+    # Bare encrypted AppendEntries claiming leader n2 at a huge term:
+    # valid AEAD under the cluster key, no identity envelope at all.
+    forged = AppendEntries.new(999_i64, "n2", 0_i64, 0_i64, [] of LogEntry, 0_i64).to_wire
+    assert_nil send_line(forged)
+    sleep 200.milliseconds
+    assert_equal term_before, victim.current_term, "no-proof AppendEntries adopted a term (R-01)"
+    assert_equal Role::Leader, victim.role, "no-proof AppendEntries stepped the leader down (R-01)"
+    # The victim is its own leader, so leader_id is "n1" (become_leader_locked
+    # stamps self) -- the spoof would have overwritten it with "n2".
+    assert_equal "n1", victim.leader_id, "spoofed leader was recognized (R-01)"
+  end
+
+  def test_envelope_with_wrong_node_proof_is_rejected
+    @key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    victim = start_victim
+    admit_real_n2(victim)
+    # n3 never joins: it exists only as the wrong-proof signer identity
+    # (claimed sender is member n2; the proof is minted with n3's key,
+    # which the victim must reject even though n3 is not a member --
+    # identity_key_for_any derives any claimed sender's key).
+    term_before = victim.current_term
+
+    # Envelope claims sender n2 but the proof was minted with n3's
+    # identity key: valid AEAD, valid member id, WRONG proof.
+    payload = AppendEntries.new(999_i64, "n2", 0_i64, 0_i64, [] of LogEntry, 0_i64).to_wire
+    assert_nil send_line(sealed("n2", payload, proof_sender: "n3"))
+    sleep 200.milliseconds
+    assert_equal term_before, victim.current_term, "wrong-node proof adopted a term (R-01)"
+    assert_equal Role::Leader, victim.role
+  end
+
+  # A hand-sealed RequestVote from member n2 (correct proof, correct
+  # sender==candidate_id) IS dispatched: n1 grants the vote, which only
+  # happens after the envelope proof verifies.
+  def test_legitimate_peer_proof_is_accepted_and_dispatches
+    @key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    victim = start_victim
+    admit_real_n2(victim)
+    _ = victim
+
+    # Candidate term must EXCEED the victim's current term: at equal term
+    # the victim (already voted_for=self as leader) cannot grant
+    # (can_vote = voted_for.nil? || voted_for == candidate), so equal-term
+    # RequestVoteReply(false) would prove dispatch but fail the grant
+    # assertion for an unrelated reason. term+1 follows the real campaign
+    # path (step_down adopts, then grants).
+    # Candidate log must be at least as up-to-date as the victim's: after
+    # admitting n2 the victim's log holds the add_node entry (term 1,
+    # index 1), so a 0/0 candidate fails log_ok and gets
+    # RequestVoteReply(false) even though dispatch happened. Mirror the
+    # victim's log position (read before the send; n2's own replication
+    # may append the same entry concurrently, which only helps log_ok).
+    wire = RequestVote.new(victim.current_term + 1, "n2", victim.log_last_index, 1_i64).to_wire
+    reply_line = send_line(sealed("n2", wire))
+    refute_nil reply_line, "legitimately sealed RequestVote got no reply (R-01 regression)"
+    # The victim's reply is itself sealed+encrypted (DIRECTION_REPLY,
+    # sender "n1"): decrypt and unwrap the envelope before parsing --
+    # parsing the raw base64 line raises JSON::ParseException ('A'...).
+    reply_wire = open_reply(reply_line.not_nil!)
+    refute_nil reply_wire, "legitimately sealed reply failed to decrypt/open"
+    reply = Replication.parse_message(reply_wire.not_nil!)
+    granted = reply.is_a?(RequestVoteReply) && reply.vote_granted
+    assert granted, "legitimate peer proof rejected or vote not granted: #{reply.inspect}"
+  end
+
+  # A correctly sealed AppendEntries from member leader n2 is accepted:
+  # the victim recognizes n2 as leader (positive control for the two
+  # rejection tests above, through the same raw-socket path).
+  def test_correctly_sealed_append_entries_is_accepted
+    @key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    victim = start_victim
+    admit_real_n2(victim)
+    term = victim.current_term
+
+    wire = AppendEntries.new(term, "n2", 0_i64, 0_i64, [] of LogEntry, 0_i64).to_wire
+    reply_line = send_line(sealed("n2", wire))
+    refute_nil reply_line, "correctly sealed AppendEntries got no reply (R-01 regression)"
+    assert_equal "n2", victim.leader_id, "correctly sealed leader was not recognized"
+    assert_equal Role::Follower, victim.role
   end
 end

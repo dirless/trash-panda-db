@@ -150,7 +150,10 @@ with a per-sender replay window). Frames from older builds (pre-v3: version 2 wi
 **rejected by default** — a captured legacy frame could otherwise be replayed forever.
 For a rolling upgrade only, set `TPDB_ALLOW_LEGACY_FRAMES=1` on the receiving node to
 accept pre-v3 frames, and remove it as soon as every peer emits v3; the v2/legacy
-decrypt paths are scheduled for removal once no supported peer needs them. (The replay
+decrypt paths are scheduled for removal once no supported peer needs them. (With that
+opt-in, a legacy frame whose random nonce happens to start with `0x02`/`0x03` is misread
+as v2/v3 and dropped — probability 1/128 combined per message; Raft retries the RPC.
+With the default gate closed the misparse cannot occur.) (The replay
 windows are in memory: after a node restarts, one captured v3 frame per previous sender
 incarnation can be replayed once — a documented residual.) If the key is unset, RPC
 traffic is sent unencrypted. The standalone server refuses to start with a plaintext
@@ -159,6 +162,30 @@ Raft listener on a non-loopback address (the default `0.0.0.0:9001` included) un
 may run plaintext without a key. An empty `TPDB_REPLICATION_KEY` is a startup error,
 not a silent plaintext fallback. Running plaintext is fine on a trusted private
 network but not over the public internet.
+
+**Key rotation.** To roll to a new key without downtime, set
+`TPDB_REPLICATION_KEY_PREVIOUS=<old key, 64 hex chars>` alongside the new
+`TPDB_REPLICATION_KEY` on every node: outgoing frames always use the current
+key, incoming frames are tried against the current key first and then the
+previous key, so peers that have not rotated yet keep working (replay
+protection still treats a sender's old- and new-key frames as one sequence
+space). Once every node runs the new key, restart without
+`TPDB_REPLICATION_KEY_PREVIOUS` — while it is set, anyone holding the old key
+can still produce acceptable frames, so remove it promptly. An empty or
+malformed previous key (or one identical to the current key) is a startup
+error, like the current key. Per-node keys (so one node's compromise does not
+expose the cluster) are a separate, larger change (#208).
+
+**Protecting the key at rest.** The replication key is a shared secret: anyone
+who learns it can forge Raft RPCs. Supply it via an environment file with mode
+`0600` owned by root or the service user (e.g. systemd `EnvironmentFile=`)
+rather than exporting it in shell history or world-readable config. Note the
+limits of what the process itself can do: the key remains in the process
+environment (readable via `/proc/<pid>/environ` by processes running as the
+same user) and in any core dump. Internally the node zeroes its own key copies
+when it stops (best-effort: Crystal's GC has no deterministic destructor, and
+OpenSSL may hold further copies), but scrubbing every other copy — env files,
+container config, shell history — is the operator's responsibility.
 
 `hammer.cr` (the load-test harness — see [Testing § Load Testing](#load-testing)) can
 generate and wire up a key automatically via its own `--encrypt` / `--key` flags.

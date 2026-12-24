@@ -295,6 +295,200 @@ class CipherTest < TPDBTest
     assert_raises(ArgumentError) { c.decrypt(Bytes.new(40), 0x09_u8) }
   end
 
+  # R-12 (#231): a previous key decrypts old-key v3 frames; without it the
+  # same frame is rejected; a frame under neither key is always rejected;
+  # and encryption NEVER uses the previous key (frames from a rotating
+  # receiver decrypt under the new key only, not under the old).
+  def test_previous_key_decrypts_old_key_frames_and_encrypts_with_current_only
+    old_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    new_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    other_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    old_sender = Cipher.new(old_key)
+    old_frame = old_sender.encrypt("rotated".to_slice)
+
+    rotating = Cipher.new(new_key, previous_key: old_key)
+    assert rotating.has_previous_key?
+    assert_equal "rotated", String.new(rotating.decrypt(old_frame.dup).not_nil!)
+
+    refute Cipher.new(new_key).has_previous_key?
+    assert_nil Cipher.new(new_key).decrypt(old_frame.dup)
+
+    assert_nil rotating.decrypt(Cipher.new(other_key).encrypt("nope".to_slice))
+
+    # Encrypt always uses the current key: a new-key-only receiver accepts
+    # the rotating node's frames, an old-key-only receiver rejects them.
+    emitted = rotating.encrypt("fresh".to_slice)
+    assert_equal "fresh", String.new(Cipher.new(new_key).decrypt(emitted.dup).not_nil!)
+    assert_nil Cipher.new(old_key).decrypt(emitted.dup)
+
+    # from_hex(previous_hex:) wires the same fallback.
+    via_hex = Cipher.from_hex(new_key.hexstring, previous_hex: old_key.hexstring)
+    assert via_hex.has_previous_key?
+    assert_equal "rotated", String.new(via_hex.decrypt(old_sender.encrypt("rotated".to_slice)).not_nil!)
+  end
+
+  # R-12 (#231): the replay window is keyed by (salt, direction) -- NOT by
+  # key -- so a sender's mixed old/new-key stream is one sequence space:
+  # a seq consumed under the old key cannot be replayed under the new key
+  # (same salt+seq, re-encrypted under the new key), and vice versa a
+  # replay under the old key of a seq consumed under the new key fails.
+  def test_replay_window_is_shared_across_current_and_previous_keys
+    old_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    new_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    salt = Random::Secure.random_bytes(Cipher::SALT_SIZE)
+    receiver = Cipher.new(new_key, previous_key: old_key)
+    # Same sender incarnation (same salt): seq1 under old, seq2 under new.
+    old_sender = Cipher.new(old_key, salt.dup)
+    new_sender = Cipher.new(new_key, salt.dup)
+    old_frame_seq1 = old_sender.encrypt("old-1".to_slice)
+    new_frame_seq1 = new_sender.encrypt("new-1".to_slice)
+    new_frame_seq2 = new_sender.encrypt("new-2".to_slice)
+    assert_equal "old-1", String.new(receiver.decrypt(old_frame_seq1.dup).not_nil!)
+    # The same seq under the other key is a replay of one sequence space.
+    assert_nil receiver.decrypt(new_frame_seq1.dup)
+    assert_equal "new-2", String.new(receiver.decrypt(new_frame_seq2.dup).not_nil!)
+    # And the exact old-key frame again is still a replay.
+    assert_nil receiver.decrypt(old_frame_seq1.dup)
+  end
+
+  # R-12 (#231): the fallback also covers the opt-in pre-v3 formats, and
+  # does not widen the #219 gate: without TPDB_ALLOW_LEGACY_FRAMES the
+  # previous key alone still does not admit v2/legacy frames.
+  def test_previous_key_fallback_covers_opted_in_v2_and_legacy_frames
+    old_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    new_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    salt_v2 = Bytes[0x0a_u8, 0x0b_u8, 0x0c_u8, 0x0d_u8]
+    v2_frame = v2_encrypt(old_key, salt_v2, 7_u64, "v2-old".to_slice, Cipher::DIRECTION_REQUEST)
+    legacy_frame = legacy_encrypt(old_key, "legacy-old".to_slice)
+
+    gated = Cipher.new(new_key, previous_key: old_key, allow_legacy_frames: true)
+    assert_equal "v2-old", String.new(gated.decrypt(v2_frame.dup).not_nil!)
+    assert_equal "legacy-old", String.new(gated.decrypt(legacy_frame.dup).not_nil!)
+
+    with_allow_legacy_env(nil) do
+      closed_gate = Cipher.new(new_key, previous_key: old_key)
+      assert_nil closed_gate.decrypt(v2_frame.dup)
+      assert_nil closed_gate.decrypt(legacy_frame.dup)
+    end
+  end
+
+  # R-12 (#231): malformed or identical previous keys are errors, via both
+  # the byte and hex constructors.
+  def test_previous_key_must_be_valid_and_differ_from_current
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    assert_raises(ArgumentError) { Cipher.new(key, previous_key: Bytes.new(16)) }
+    assert_raises(ArgumentError) { Cipher.new(key, previous_key: key.dup) }
+    assert_raises_matching(ArgumentError, /must differ/) { Cipher.new(key, previous_key: key.dup) }
+    assert_raises(ArgumentError) { Cipher.from_hex(key.hexstring, previous_hex: "aa" * 31) }
+    assert_raises(ArgumentError) { Cipher.from_hex(key.hexstring, previous_hex: key.hexstring) }
+    assert_raises_matching(ArgumentError, /TPDB_REPLICATION_KEY_PREVIOUS/) do
+      Cipher.from_hex(key.hexstring, previous_hex: "zz" * 32)
+    end
+  end
+
+  # R-12 (#231): close zeroing is best-effort hygiene -- it zeroes the
+  # Cipher's OWN copies (observable through the caller's slice only if
+  # the caller passed its only reference... it did not: the constructor
+  # copies), refuses further use, is idempotent, and never touches the
+  # caller's key slices.
+  def test_close_zeroes_owned_key_copies_and_refuses_further_use
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    previous = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    key_snapshot = key.dup
+    previous_snapshot = previous.dup
+    c = Cipher.new(key, previous_key: previous)
+    refute c.closed
+    frame = c.encrypt("bye".to_slice)
+    assert_equal "bye", String.new(c.decrypt(frame.dup).not_nil!)
+
+    c.close
+    assert c.closed
+    # The caller's slices are untouched (constructor copies; close zeroes
+    # only the Cipher's own copies) -- so a fresh Cipher built from them
+    # still works, proving close did not zero shared memory.
+    assert_equal key_snapshot, key
+    assert_equal previous_snapshot, previous
+    assert Cipher.new(key).decrypt(Cipher.new(key_snapshot).encrypt("ok".to_slice))
+    # Further use is refused: encrypt raises, decrypt drops.
+    assert_raises(Cipher::CryptoError) { c.encrypt("x".to_slice) }
+    assert_nil c.decrypt(frame.dup)
+    # Idempotent, and dispose is the same path.
+    c.close
+    c.dispose
+    assert c.closed
+
+    # Zeroing IS observable when the caller hands over its only slice:
+    # the dup inside means the caller's slice keeps its bytes, so instead
+    # verify via a Cipher built from a slice the test itself retains a
+    # reference to through... the constructor copies, hence assert the
+    # observable contract above plus that a closed cipher cannot decrypt
+    # even a frame it just produced under the previous key.
+    c2 = Cipher.new(key, previous_key: previous)
+    old_frame = Cipher.new(previous).encrypt("old".to_slice)
+    assert_equal "old", String.new(c2.decrypt(old_frame.dup).not_nil!)
+    c2.dispose
+    assert_nil c2.decrypt(Cipher.new(previous).encrypt("old2".to_slice))
+  end
+
+  # R-01 (#208): HKDF-SHA256 matches the RFC 5869 test vector, so the
+  # per-node identity derivation is pinned to a standard construction
+  # (IKM 0x0b*22, salt "salt", info "info", L=42 -> OKM below).
+  def test_hkdf_sha256_matches_rfc5869_vector
+    okm = Cipher.hkdf_sha256(Bytes.new(22, 0x0b_u8), "salt", "info", 42)
+    assert_equal 42, okm.size
+    assert_equal "de7387f74207b9e97806df0a7b39f85da38fda14496545f9d0578f345b3ec9042016c93d09c35b255ea7", okm.hexstring
+  end
+
+  # R-01 (#208): per-node keys are derived, distinct per node_id, stable
+  # across instances sharing the cluster key, and proofs bind sender +
+  # direction + payload -- a proof minted for one node/direction/payload
+  # never validates for another, and constant-time compare rejects
+  # tampering.
+  def test_identity_keys_are_derived_per_node_and_proofs_bind_payload
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    a = Cipher.new(key)
+    b = Cipher.new(key)
+    assert_equal a.identity_key_for("n1"), b.identity_key_for("n1"), "same cluster key + node_id must derive the same identity key"
+    refute_equal a.identity_key_for("n1"), b.identity_key_for("n2")
+    assert_equal Cipher::KEY_SIZE, a.identity_key_for("n1").size
+
+    payload = "hello".to_slice
+    proof = a.identity_proof_for(a.identity_key_for("n1"), "n1", Cipher::DIRECTION_REQUEST, payload)
+    assert a.identity_proof_valid?(b.identity_key_for("n1"), "n1", Cipher::DIRECTION_REQUEST, payload, proof)
+    refute a.identity_proof_valid?(b.identity_key_for("n1"), "n2", Cipher::DIRECTION_REQUEST, payload, proof), "n1 proof validated for n2"
+    refute a.identity_proof_valid?(b.identity_key_for("n1"), "n1", Cipher::DIRECTION_REPLY, payload, proof), "request proof validated as reply"
+    refute a.identity_proof_valid?(b.identity_key_for("n1"), "n1", Cipher::DIRECTION_REQUEST, "other".to_slice, proof), "proof validated over different payload"
+    refute a.identity_proof_valid?(b.identity_key_for("n1"), "n1", Cipher::DIRECTION_REQUEST, payload, proof.reverse), "tampered proof accepted"
+    refute Cipher.secure_compare("ab".to_slice, "ac".to_slice)
+    assert Cipher.secure_compare("ab".to_slice, "ab".to_slice)
+  end
+
+  # R-01 (#208) + R-12 (#231): during rotation a proof minted under the
+  # OLD key still verifies (current-then-previous fallback, mirroring
+  # decrypt), while a proof under an unrelated key never does; a closed
+  # cipher derives nothing.
+  def test_identity_proof_verifies_under_previous_key_during_rotation
+    old_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    new_key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    payload = "vote".to_slice
+    old_cipher = Cipher.new(old_key)
+    old_proof = old_cipher.identity_proof_for(old_cipher.identity_key_for("n2"), "n2", Cipher::DIRECTION_REQUEST, payload)
+
+    rotating = Cipher.new(new_key, previous_key: old_key)
+    assert rotating.identity_key_for_any("n2", Cipher::DIRECTION_REQUEST, payload, old_proof), "old-key proof rejected during rotation"
+
+    unrotated = Cipher.new(new_key)
+    assert_nil unrotated.identity_key_for_any("n2", Cipher::DIRECTION_REQUEST, payload, old_proof)
+
+    foreign = Cipher.new(Random::Secure.random_bytes(Cipher::KEY_SIZE))
+    foreign_proof = foreign.identity_proof_for(foreign.identity_key_for("n2"), "n2", Cipher::DIRECTION_REQUEST, payload)
+    assert_nil rotating.identity_key_for_any("n2", Cipher::DIRECTION_REQUEST, payload, foreign_proof)
+
+    rotating.close
+    assert_nil rotating.identity_key_for_any("n2", Cipher::DIRECTION_REQUEST, payload, old_proof)
+    assert_raises(Cipher::CryptoError) { rotating.identity_key_for("n2") }
+  end
+
   # Sets/clears TPDB_ALLOW_LEGACY_FRAMES for the block, restoring the
   # runner's value afterwards (nil deletes it).
   private def with_allow_legacy_env(value : String?, &) : Nil

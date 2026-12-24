@@ -81,6 +81,8 @@ module RaftNodeServer
   CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
   CLIENT_TOKEN_READONLY_ENV = "TPDB_CLIENT_TOKEN_READONLY"
   REPLICATION_KEY_ENV = "TPDB_REPLICATION_KEY"
+  # Previous (rotating-out) key, accepted on decrypt only (R-12 / #231).
+  REPLICATION_KEY_PREVIOUS_ENV = "TPDB_REPLICATION_KEY_PREVIOUS"
 
   # S-01 (#227): floor for a configured client token at standalone startup.
   # 16 characters is a deliberately low bar — `openssl rand -hex 32` (64
@@ -496,20 +498,46 @@ module RaftNodeServer
   # is valid here; whether plaintext is then allowed depends on the bind
   # address and --insecure-raft (see raft_bind_requires_encryption?).
   def self.validate_replication_key!(replication_key : String?) : Nil
-    return if replication_key.nil?
-    if replication_key.empty?
+    validate_replication_key_hex!(replication_key, REPLICATION_KEY_ENV,
+      "unset it to run plaintext (loopback or --insecure-raft only) or set a 64-char hex key")
+  end
+
+  # Validates the previous (rotating-out) key the same way: unset (nil) is
+  # valid (no rotation), set-but-empty is an error, and anything else must
+  # be 64-char hex. The previous key is never accepted on its own -- it
+  # only widens decrypt for a node that already has a current key. When
+  # both are given they must differ (a rotation to the same key is an
+  # operator error; Cipher.from_hex enforces it too, but failing here
+  # names the standalone env vars).
+  def self.validate_replication_key_previous!(previous_key : String?, replication_key : String? = nil) : Nil
+    validate_replication_key_hex!(previous_key, REPLICATION_KEY_PREVIOUS_ENV,
+      "unset it to run without key rotation or set a 64-char hex key")
+    if previous_key && replication_key && !previous_key.empty? && !replication_key.empty? &&
+       previous_key.downcase == replication_key.downcase
       raise ArgumentError.new(
-        "#{REPLICATION_KEY_ENV} is set but empty; unset it to run plaintext " \
-        "(loopback or --insecure-raft only) or set a 64-char hex key"
+        "#{REPLICATION_KEY_PREVIOUS_ENV} must differ from #{REPLICATION_KEY_ENV}; " \
+        "a rotation to the same key is a no-op (unset the previous key)"
       )
     end
+    nil
+  end
+
+  private def self.validate_replication_key_hex!(value : String?, env_name : String, empty_hint : String) : Nil
+    return if value.nil?
+    if value.empty?
+      raise ArgumentError.new("#{env_name} is set but empty; #{empty_hint}")
+    end
     # Cipher.from_hex raises ArgumentError on wrong length / non-hex input.
-    TrashPandaDB::Replication::Cipher.from_hex(replication_key)
+    TrashPandaDB::Replication::Cipher.from_hex(value)
     nil
   end
 
   def self.replication_key : String?
     ENV[REPLICATION_KEY_ENV]?
+  end
+
+  def self.replication_key_previous : String?
+    ENV[REPLICATION_KEY_PREVIOUS_ENV]?
   end
 
   # Parses HOST:PORT, accepting a bracketed IPv6 literal ([::1]:9001).
@@ -1329,9 +1357,14 @@ module RaftNodeServer
       # --insecure-raft is the explicit opt-in to plaintext; an empty key
       # left in the environment must not then crash RaftNode.new.
       ENV.delete(REPLICATION_KEY_ENV) if replication_key.try(&.empty?)
+      ENV.delete(REPLICATION_KEY_PREVIOUS_ENV) if replication_key_previous.try(&.empty?)
     else
       begin
         validate_replication_key!(replication_key)
+        # R-12 (#231): the previous (rotating-out) key is validated the
+        # same way -- unset is fine, set-but-empty/malformed is a startup
+        # error, and it must differ from the current key.
+        validate_replication_key_previous!(replication_key_previous, replication_key)
       rescue error : ArgumentError
         STDERR.puts "ERROR: #{error.message}"
         exit 1

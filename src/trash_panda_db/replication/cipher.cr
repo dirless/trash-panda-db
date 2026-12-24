@@ -1,4 +1,5 @@
 require "openssl"
+require "openssl/hmac"
 require "base64"
 require "random/secure"
 
@@ -102,6 +103,49 @@ module TrashPandaDB::Replication
   # uninitialized ciphertext. Encryption raises on failure (the caller
   # retries the RPC); decryption returns nil (frame dropped) on failure.
   #
+  # Key rotation (issue #231 / R-12): an optional previous key may be
+  # configured alongside the current key (`previous_key:` keyword, or
+  # TPDB_REPLICATION_KEY_PREVIOUS in the environment; see RaftNode and
+  # RaftNodeServer). Decryption then tries the current key first and, if
+  # the tag does not verify, falls back to the previous key -- for every
+  # frame version (v3 normally; v2/legacy when the #219 opt-in admits
+  # them). Encryption ALWAYS uses the current key only, so a rotated
+  # node stops emitting old-key frames as soon as it restarts with the
+  # new key, while still accepting old-key frames from peers that have
+  # not rotated yet (the same sender keeps its salt/sequence space across
+  # the rotation, so its frames must share ONE replay window: windows
+  # are keyed by (salt, direction) -- deliberately NOT by key -- and the
+  # window is marked only after some key verifies the tag, so a
+  # mixed-key stream from one sender is replay-protected as a single
+  # sequence space and a forged frame under neither key cannot poison
+  # it). Rolling rotation therefore needs no frame-version or salt
+  # change: upgrade every node with TPDB_REPLICATION_KEY=<new> and
+  # TPDB_REPLICATION_KEY_PREVIOUS=<old>, let the cluster converge, then
+  # start nodes again without the previous key. The fallback still
+  # accepts frames from anyone holding the old key, so the previous key
+  # costs the same exposure as the current key did -- remove it promptly
+  # once all peers have rotated. Per-node keys (#208) would remove the
+  # shared-secret blast radius entirely; rotation does not.
+  #
+  # Key lifetime (issue #231 / R-12): the constructor takes ownership of
+  # private copies of the key bytes (copied, so the caller's slice is
+  # never touched -- including by #close). #close zeroes those copies in
+  # place and drops the references, after which encrypt/decrypt fail.
+  # Crystal objects have no deterministic destructor (the GC finalizes
+  # on its own schedule, if ever), so zeroing on Cipher destruction is
+  # best-effort only: RaftNode#stop calls #close, but a Cipher that is
+  # merely abandoned is reclaimed with its key bytes still in heap
+  # memory until the GC reuses the page, and the compiler/OpenSSL may
+  # also have copied key material (into EVP contexts, registers, the
+  # hex-decoded temporary). #close is a hygiene measure, not a secrecy
+  # guarantee. The environment variable itself is never scrubbed by this
+  # code: the hex key remains in the process environment (readable via
+  # /proc/<pid>/environ by same-UID processes and in core dumps), and
+  # any copy the operator made (shell history, env files, container
+  # config) is the operator's responsibility -- prefer an env file with
+  # mode 0600 owned by root/the service user over exporting the key in
+  # shell history or world-readable config (see README).
+  #
   # This is a class (not a struct) because the send counter and receive
   # windows are shared mutable state: RaftNode holds one Cipher and calls
   # it from many fibers. All mutable state is serialized by one mutex.
@@ -119,6 +163,11 @@ module TrashPandaDB::Replication
     # Environment variable that opts this receiver into decrypting
     # pre-v3 (v2 and legacy) frames, for rolling upgrades only.
     ALLOW_LEGACY_FRAMES_ENV = "TPDB_ALLOW_LEGACY_FRAMES"
+    # Environment variable holding the previous (rotating-out) key,
+    # accepted on decrypt only. Read by RaftNode and validated by
+    # RaftNodeServer (trashpandadb.cr); Cipher itself only takes the
+    # parsed bytes (previous_key:) / hex (from_hex(previous_hex:)).
+    PREVIOUS_KEY_ENV = "TPDB_REPLICATION_KEY_PREVIOUS"
     SALT_SIZE_V2      = 4
     SEQ_SIZE_V2       = 8
     HEADER_SIZE       = 1 + SALT_SIZE + SEQ_SIZE
@@ -180,10 +229,27 @@ module TrashPandaDB::Replication
 
     getter salt : Bytes
     getter allow_legacy_frames : Bool
+    # True after #close has zeroed the key material (diagnostics/tests).
+    getter closed : Bool
 
-    def self.from_hex(hex : String, allow_legacy_frames : Bool? = nil) : Cipher
-      raise ArgumentError.new("TPDB_REPLICATION_KEY must be 64 hex chars (32 bytes), got #{hex.size} chars") unless hex.size == 64
-      new(hex.hexbytes, allow_legacy_frames: allow_legacy_frames)
+    # Byte size of either the current or the previous key.
+    def self.validate_key_bytes!(key : Bytes, label : String) : Nil
+      raise ArgumentError.new("#{label} must be #{KEY_SIZE} bytes, got #{key.size}") unless key.size == KEY_SIZE
+      nil
+    end
+
+    # Parses a 64-char hex key. `label` names the key in error messages
+    # so a malformed previous key is not mis-reported as the current one.
+    def self.key_from_hex(hex : String, label : String) : Bytes
+      raise ArgumentError.new("#{label} must be 64 hex chars (32 bytes), got #{hex.size} chars") unless hex.size == 64
+      hex.hexbytes
+    rescue ex : ArgumentError
+      raise ArgumentError.new("#{label}: #{ex.message}")
+    end
+
+    def self.from_hex(hex : String, previous_hex : String? = nil, allow_legacy_frames : Bool? = nil) : Cipher
+      previous = previous_hex.nil? ? nil : key_from_hex(previous_hex, PREVIOUS_KEY_ENV)
+      new(key_from_hex(hex, "TPDB_REPLICATION_KEY"), previous_key: previous, allow_legacy_frames: allow_legacy_frames)
     end
 
     # True iff the operator explicitly opted this process into accepting
@@ -197,23 +263,85 @@ module TrashPandaDB::Replication
     # docs). nil (the default) reads TPDB_ALLOW_LEGACY_FRAMES from the
     # environment; false rejects pre-v3 frames outright; true accepts
     # them (v2 with replay windows, legacy with none -- hence the opt-in).
-    def initialize(@key : Bytes, @salt : Bytes = Random::Secure.random_bytes(SALT_SIZE), allow_legacy_frames : Bool? = nil)
-      raise ArgumentError.new("cipher key must be #{KEY_SIZE} bytes, got #{@key.size}") unless @key.size == KEY_SIZE
+    #
+    # previous_key, when given, is accepted on decrypt only (current key
+    # tried first); encryption always uses `key`. Both keys are copied
+    # (the caller's slices are neither retained nor zeroed by #close).
+    # The previous key must differ from the current key: an identical
+    # pair is always an operator error (a rotation that rotates nothing)
+    # and would be noticed only as a silently doubled decrypt attempt.
+    @key : Bytes
+    @previous_key : Bytes?
+
+    def initialize(key : Bytes, @salt : Bytes = Random::Secure.random_bytes(SALT_SIZE), previous_key : Bytes? = nil, allow_legacy_frames : Bool? = nil)
+      self.class.validate_key_bytes!(key, "cipher key")
+      @key = key.dup
+      if prev = previous_key
+        self.class.validate_key_bytes!(prev, "previous key")
+        raise ArgumentError.new("previous key must differ from the current key") if prev == @key
+        @previous_key = prev.dup
+      end
       raise ArgumentError.new("cipher salt must be #{SALT_SIZE} bytes, got #{@salt.size}") unless @salt.size == SALT_SIZE
       @salt = @salt.dup
       @allow_legacy_frames = allow_legacy_frames.nil? ? self.class.allow_legacy_frames_from_env : allow_legacy_frames
+      @closed = false
       @send_seq = 0_u64
       @windows = Hash({Bytes, UInt8}, Window).new
       @activity = 0_u64
       @mu = Mutex.new
     end
 
-    # Encrypts for delivery in `direction` as a version-3 frame. A fresh
-    # (salt, seq) nonce is used for every message from one shared sequence
-    # namespace. Raises OverflowError once the instance has sent 2^32-1
-    # messages (restart with a fresh salt) and CryptoError if OpenSSL
-    # fails.
+    # True when a previous (rotating-out) key is configured for decrypt.
+    def has_previous_key? : Bool
+      !@previous_key.nil?
+    end
+
+    # A fresh, independent Cipher over the same key material (current and
+    # previous), with its OWN random salt, send sequence, and replay
+    # windows. RaftNode forks an injected Cipher this way so several
+    # nodes sharing one key never share a salt/sequence namespace (a
+    # shared instance makes every node's reply decrypt under every
+    # other node's receiver window -- see RaftNode#initialize) and so
+    # stopping one node cannot zero a Cipher its peers still use.
+    # Raises CryptoError when this Cipher is closed (key material gone).
+    def fork : Cipher
+      raise CryptoError.new("cipher is closed (keys zeroed)") if @closed
+      Cipher.new(@key, previous_key: @previous_key, allow_legacy_frames: @allow_legacy_frames)
+    end
+
+    # Zeroes the current and previous key copies in place and drops the
+    # references, then refuses further use (encrypt raises, decrypt
+    # returns nil). Idempotent; this is the inspectable key-disposal path
+    # for callers that own the Cipher's lifetime (RaftNode#stop). Crystal
+    # has no deterministic destructor, so an abandoned Cipher's key bytes
+    # survive until the GC reuses the page -- #close is best-effort
+    # hygiene, NOT a secrecy guarantee (see the class docs for the full
+    # limits, including the un-scrubbable environment copy).
+    def close : Nil
+      @mu.synchronize do
+        unless @closed
+          @key.fill(0_u8)
+          @previous_key.try(&.fill(0_u8))
+          @closed = true
+        end
+      end
+      nil
+    end
+
+    # Alias for #close, for callers that prefer dispose terminology.
+    def dispose : Nil
+      close
+    end
+
+    # Encrypts for delivery in `direction` as a version-3 frame, ALWAYS
+    # under the current key (never the previous key -- rotation means new
+    # frames stop using the old key immediately). A fresh (salt, seq)
+    # nonce is used for every message from one shared sequence namespace.
+    # Raises OverflowError once the instance has sent 2^32-1 messages
+    # (restart with a fresh salt), CryptoError if OpenSSL fails, and
+    # CryptoError after #close.
     def encrypt(plaintext : Bytes, direction : UInt8 = DIRECTION_REQUEST) : Bytes
+      raise CryptoError.new("cipher is closed (keys zeroed)") if @closed
       validate_direction(direction)
       seq = next_send_seq
       nonce = build_nonce(@salt, seq)
@@ -224,13 +352,19 @@ module TrashPandaDB::Replication
     # Decrypts a frame expected in `direction`. Returns nil when the tag
     # does not verify (wrong key, tampering, wrong direction), when the
     # frame is a replay or older than the replay window, or when the
-    # frame is malformed. Pre-v3 frames (v2 routed here, and any frame
-    # not starting 0x02/0x03 treated as legacy) are rejected outright
-    # unless this receiver opted in via allow_legacy_frames /
-    # TPDB_ALLOW_LEGACY_FRAMES=1 (R-09 / issue #219; see class docs).
-    # Opted-in legacy frames carry no direction, so they are accepted
-    # regardless of `direction` when their tag verifies.
+    # frame is malformed. When a previous key is configured (rotation,
+    # issue #231 / R-12) the current key is tried first and the previous
+    # key second; a frame verifying under neither is dropped. The replay
+    # window is shared across both keys (keyed by salt+direction only),
+    # so a sender's mixed-key stream is one sequence space. Pre-v3 frames
+    # (v2 routed here, and any frame not starting 0x02/0x03 treated as
+    # legacy) are rejected outright unless this receiver opted in via
+    # allow_legacy_frames / TPDB_ALLOW_LEGACY_FRAMES=1 (R-09 / issue
+    # #219; see class docs) -- the previous-key fallback does not widen
+    # that gate. Opted-in legacy frames carry no direction, so they are
+    # accepted regardless of `direction` when their tag verifies.
     def decrypt(data : Bytes, direction : UInt8 = DIRECTION_REQUEST) : Bytes?
+      return nil if @closed
       validate_direction(direction)
       return nil if data.empty?
       return decrypt_v3(data, direction) if data[0] == VERSION_V3
@@ -250,6 +384,125 @@ module TrashPandaDB::Replication
       @mu.synchronize { @windows.size }
     end
 
+    # ── R-01 (#208) per-node identity binding ──────────────────────────────
+    #
+    # The cluster key authenticates the GROUP: any holder can encrypt a
+    # frame claiming any leader_id/candidate_id, so member_locked?'s
+    # string check alone is self-asserted (the R-01 evidence). To bind the
+    # claimed sender into the authenticated payload WITHOUT per-node key
+    # provisioning, each node_id gets a derived MAC key:
+    #
+    #   identity_key(node_id) = HKDF-SHA256(cluster_key,
+    #             salt = "tpdb-node-identity-v1", info = "node:" + node_id)
+    #
+    # and every outbound Raft message carries, inside the AEAD envelope,
+    #   proof = HMAC-SHA256(identity_key(sender),
+    #             "tpdb-node-proof-v1" || 0x00 || sender || 0x00 ||
+    #             direction || 0x00 || payload)
+    # The receiver re-derives the claimed sender's key, recomputes the
+    # MAC over the exact payload bytes, and compares in constant time
+    # BEFORE dispatch_rpc; only a verified sender id may then drive the
+    # membership gate. See RaftNode#seal_wire/#open_wire for the envelope.
+    #
+    # HONEST LIMIT: the per-node key is DERIVED from the shared cluster
+    # key, so any holder of that key can still derive every node key and
+    # mint any proof -- this is NOT per-node authentication against a
+    # compromised key holder (that needs per-node provisioning or mTLS,
+    # rejected for now -- see design note in RaftNode). What it DOES bind:
+    #   * a captured frame cannot be re-attributed -- editing sender or
+    #     payload (or reflecting request<->reply, via the direction byte)
+    #     breaks the MAC, so "no proof" and "wrong node's proof" frames
+    #     are dropped even though their AEAD tag verifies;
+    #   * compromised/stale/foreign-key traffic that is not produced by
+    #     the node's own sealing path fails closed.
+    # The win vs. bare group auth is exactly this binding plus the seam:
+    # replacing the HKDF input with a provisioned per-node secret later
+    # needs no wire change. Evicting a compromised key holder still means
+    # rotating the cluster key (#231).
+    #
+    # Rotation (#231): the proof is computed under the CURRENT key only
+    # (encrypt-side), and verified under current-then-previous, mirroring
+    # Cipher#decrypt's fallback order, so a peer that has not rotated yet
+    # still proves identity under the old key during the rotation window.
+    IDENTITY_SALT   = "tpdb-node-identity-v1"
+    IDENTITY_INFO   = "node:"
+    PROOF_DOMAIN    = "tpdb-node-proof-v1"
+    IDENTITY_KEY_SIZE = KEY_SIZE
+
+    # HKDF-SHA256 (RFC 5869) extract+expand, single 32-byte block. Key
+    # separation comes from `info`; the salt is a fixed protocol label
+    # (the IKM is the 32-byte cluster key, already high-entropy).
+    def self.hkdf_sha256(ikm : Bytes, salt : String, info : String, size : Int32) : Bytes
+      prk = OpenSSL::HMAC.digest(OpenSSL::Algorithm::SHA256, salt.to_slice, ikm)
+      output = Bytes.new(size)
+      prev = Bytes.empty
+      offset = 0
+      counter = 1_u8
+      while offset < size
+        data = IO::Memory.new
+        data.write(prev) if prev.size > 0
+        data.write(info.to_slice)
+        data.write_byte(counter)
+        prev = OpenSSL::HMAC.digest(OpenSSL::Algorithm::SHA256, prk, data.to_slice)
+        take = {prev.size, size - offset}.min
+        prev[0, take].copy_to(output[offset, take])
+        offset += take
+        counter += 1_u8
+      end
+      output
+    end
+
+    # Per-node identity MAC key derived from the CURRENT cluster key.
+    # Raises CryptoError after #close (key material zeroed).
+    def identity_key_for(node_id : String) : Bytes
+      raise CryptoError.new("cipher is closed (keys zeroed)") if @closed
+      self.class.hkdf_sha256(@key, IDENTITY_SALT, IDENTITY_INFO + node_id, IDENTITY_KEY_SIZE)
+    end
+
+    # Identity key of `node_id` under either the current key (first) or,
+    # during rotation, the previous key -- the same fallback order as
+    # #decrypt. Returns nil when closed or under neither key.
+    def identity_key_for_any(node_id : String, direction : UInt8, payload : Bytes, proof : String) : Bytes?
+      return nil if @closed
+      current = self.class.hkdf_sha256(@key, IDENTITY_SALT, IDENTITY_INFO + node_id, IDENTITY_KEY_SIZE)
+      return current if identity_proof_valid?(current, node_id, direction, payload, proof)
+      prev = @previous_key
+      return nil unless prev
+      previous = self.class.hkdf_sha256(prev, IDENTITY_SALT, IDENTITY_INFO + node_id, IDENTITY_KEY_SIZE)
+      return previous if identity_proof_valid?(previous, node_id, direction, payload, proof)
+      nil
+    end
+
+    # Constant-time byte equality (no early exit on mismatch position;
+    # length is not secret here -- proofs are fixed-size hex).
+    def self.secure_compare(a : Bytes, b : Bytes) : Bool
+      return false unless a.size == b.size
+      diff = 0_u8
+      a.size.times { |i| diff |= a[i] ^ b[i] }
+      diff == 0_u8
+    end
+
+    # Proof that `sender` (== the node whose identity key is used) sent
+    # `payload` in `direction`. Hex-encoded for the JSON envelope.
+    def identity_proof_for(identity_key : Bytes, sender : String, direction : UInt8, payload : Bytes) : String
+      message = IO::Memory.new
+      message.write(PROOF_DOMAIN.to_slice)
+      message.write_byte(0_u8)
+      message.write(sender.to_slice)
+      message.write_byte(0_u8)
+      message.write_byte(direction)
+      message.write_byte(0_u8)
+      message.write(payload)
+      OpenSSL::HMAC.digest(OpenSSL::Algorithm::SHA256, identity_key, message.to_slice).hexstring
+    end
+
+    # Recomputes the proof for the claimed sender and compares in
+    # constant time. `proof` is the hex string carried on the wire.
+    def identity_proof_valid?(identity_key : Bytes, sender : String, direction : UInt8, payload : Bytes, proof : String) : Bool
+      expected = identity_proof_for(identity_key, sender, direction, payload)
+      self.class.secure_compare(expected.to_slice, proof.to_slice)
+    end
+
     private def decrypt_v3(data : Bytes, direction : UInt8) : Bytes?
       return nil if data.size < HEADER_SIZE + TAG_SIZE
 
@@ -258,7 +511,13 @@ module TrashPandaDB::Replication
       return nil if seq == 0
       nonce = build_nonce(salt, seq)
       aad = build_aad(VERSION_V3, direction, salt, seq)
-      plain = decrypt_aead(data[HEADER_SIZE..], nonce, aad)
+      body = data[HEADER_SIZE..]
+      # Rotation (R-12 / #231): current key first, previous key second.
+      # Both attempts share the ONE (salt, direction) replay window --
+      # mark_received is called only after a tag verifies (under either
+      # key), so a sender that rotated mid-stream keeps a single
+      # sequence space and a frame under neither key cannot poison it.
+      plain = decrypt_aead(body, nonce, aad, @key) || decrypt_with_previous(body, nonce, aad)
       return nil unless plain
       return nil unless mark_received(salt, direction, seq)
       plain
@@ -266,7 +525,9 @@ module TrashPandaDB::Replication
 
     # Version-2 frame (32-bit salt, 64-bit seq) from a not-yet-upgraded
     # peer. Only reached when the operator opted in (see #decrypt). Same
-    # window/replay discipline as v3, keyed by its 4-byte salt.
+    # window/replay discipline as v3, keyed by its 4-byte salt, and the
+    # same current-then-previous key fallback as v3 (R-12 / #231): a peer
+    # rotating its key while still on the old build decrypts either way.
     private def decrypt_v2(data : Bytes, direction : UInt8) : Bytes?
       return nil if data.size < HEADER_SIZE_V2 + TAG_SIZE
 
@@ -275,10 +536,20 @@ module TrashPandaDB::Replication
       return nil if seq == 0
       nonce = build_nonce_v2(salt, seq)
       aad = build_aad(VERSION_V2, direction, salt, seq)
-      plain = decrypt_aead(data[HEADER_SIZE_V2..], nonce, aad)
+      body = data[HEADER_SIZE_V2..]
+      plain = decrypt_aead(body, nonce, aad, @key) || decrypt_with_previous(body, nonce, aad)
       return nil unless plain
       return nil unless mark_received(salt, direction, seq)
       plain
+    end
+
+    # Second decrypt attempt under the previous (rotating-out) key, or
+    # nil when none is configured. Only reached after the current key's
+    # tag failed, so the common (unrotated) path costs one AEAD attempt.
+    private def decrypt_with_previous(body : Bytes, nonce : Bytes, aad : Bytes) : Bytes?
+      prev = @previous_key
+      return nil unless prev
+      decrypt_aead(body, nonce, aad, prev)
     end
 
     private def validate_direction(direction : UInt8) : Nil
@@ -431,14 +702,16 @@ module TrashPandaDB::Replication
     end
 
     # body is ciphertext || tag, with the version header already stripped.
-    private def decrypt_aead(body : Bytes, nonce : Bytes, aad : Bytes) : Bytes?
+    # `key` is the current key on the first attempt and the previous key
+    # on the rotation fallback (see decrypt_with_previous).
+    private def decrypt_aead(body : Bytes, nonce : Bytes, aad : Bytes, key : Bytes) : Bytes?
       ciphertext_len = body.size - TAG_SIZE
       ciphertext = body[0, ciphertext_len]
       tag = body[ciphertext_len, TAG_SIZE].dup
 
       ctx = cipher_ctx
       begin
-        cipher_init(ctx, @key, nonce, 0)
+        cipher_init(ctx, key, nonce, 0)
         feed_aad(ctx, aad)
 
         outbuf = Bytes.new(ciphertext_len)
@@ -464,8 +737,20 @@ module TrashPandaDB::Replication
     # Legacy pre-#97 format: random nonce, no AAD, no replay protection.
     # Accepted on decrypt only, for rolling upgrades, and only behind the
     # explicit opt-in (#decrypt); never emitted. Scheduled for removal
-    # once no supported peer emits it (see class docs).
+    # once no supported peer emits it (see class docs). Like v2/v3, the
+    # current key is tried first and the previous key second (R-12 /
+    # #231), so a rotating peer still on the legacy build decrypts.
     private def decrypt_legacy(data : Bytes) : Bytes?
+      decrypt_legacy_with(data, @key) || decrypt_legacy_with_previous(data)
+    end
+
+    private def decrypt_legacy_with_previous(data : Bytes) : Bytes?
+      prev = @previous_key
+      return nil unless prev
+      decrypt_legacy_with(data, prev)
+    end
+
+    private def decrypt_legacy_with(data : Bytes, key : Bytes) : Bytes?
       return nil if data.size < NONCE_SIZE + TAG_SIZE
 
       nonce = data[0, NONCE_SIZE]
@@ -475,7 +760,7 @@ module TrashPandaDB::Replication
 
       ctx = cipher_ctx
       begin
-        cipher_init(ctx, @key, nonce, 0)
+        cipher_init(ctx, key, nonce, 0)
 
         outbuf = Bytes.new(ciphertext_len)
         outlen = 0

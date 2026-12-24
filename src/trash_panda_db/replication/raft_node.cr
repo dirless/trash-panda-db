@@ -347,6 +347,13 @@ module TrashPandaDB::Replication
     @peers : Hash(String, String)         # node_id => raft_addr
     @client_peers : Hash(String, String)  # node_id => client_addr
     @cipher : Cipher?
+    # Cipher ownership for #stop's key zeroing (R-12 / #231): true only
+    # when this node created its Cipher from the environment. An
+    # externally injected Cipher is forked per node (see #initialize)
+    # and closing the fork on stop is this node's business -- but #stop
+    # must never close a Cipher that another owner still holds (e.g. a
+    # spec's shared instance handed to nodes that outlive a sibling).
+    @owns_cipher : Bool = false
     @last_heartbeat : Time::Instant
     @election_start_not_before : Time::Instant
     @tcp_server : TCPServer?
@@ -429,6 +436,13 @@ module TrashPandaDB::Replication
     # peers:        Array of "node_id=host:raft_port"
     # client_peers: Hash of node_id => "host:client_port" (for write forwarding)
     # joining:      When true, suppress elections until finish_joining is called.
+    # previous_replication_key: explicit previous (rotating-out) hex key
+    #   for decrypt fallback (R-12 / #231); empty string is an error, nil
+    #   (the default) reads TPDB_REPLICATION_KEY_PREVIOUS from the
+    #   environment. Ignored when an explicit `cipher:` is passed (the
+    #   Cipher already carries whatever previous key it was built with)
+    #   and when no current key is configured (plaintext has nothing to
+    #   rotate).
     def initialize(
       @node_id : String,
       @listen_addr : String,
@@ -438,10 +452,23 @@ module TrashPandaDB::Replication
       data_dir : String? = nil,
       joining : Bool = false,
       cipher : Cipher? = nil,
-      connection_total_timeout : Time::Span = CONNECTION_TOTAL_TIMEOUT
+      connection_total_timeout : Time::Span = CONNECTION_TOTAL_TIMEOUT,
+      previous_replication_key : String? = nil,
+      previous_replication_key_set : Bool = false
     )
+      # An injected Cipher is forked per node (Cipher#fork): the node gets
+      # its own salt/sequence/replay windows over the same keys. Sharing
+      # one Cipher object across nodes collapses every sender into ONE
+      # (salt, direction) replay window on that shared receiver, so a
+      # reply encrypted by node A is rejected as a replay by node B once
+      # B has seen any frame from A's salt -- and the first node's #stop
+      # (close) would zero keys the others still need. Forking makes the
+      # injected form behave exactly like the env form, where every
+      # process builds its own Cipher. The caller keeps ownership of the
+      # injected instance (#stop closes only the fork -- see @owns_cipher).
+      @owns_cipher = cipher.nil?
       @cipher = if c = cipher
-        c
+        c.fork
       elsif key = ENV["TPDB_REPLICATION_KEY"]?
         if key.empty?
           # R-02 (issue #209): an empty key must not silently mean plaintext.
@@ -456,7 +483,25 @@ module TrashPandaDB::Replication
             "or set a 64-char hex key"
           )
         end
-        Cipher.from_hex(key)
+        # Rotation (R-12 / #231): resolve the previous key the same way
+        # the current key is resolved -- explicit argument (with the
+        # _set flag distinguishing "explicitly none" from "not given")
+        # wins, otherwise TPDB_REPLICATION_KEY_PREVIOUS from the
+        # environment. Unset/none means no fallback; empty is an error
+        # (mirrors the current key: a set-but-empty variable must not
+        # silently mean "no previous key" during a rotation).
+        previous_hex = if previous_replication_key_set
+                         previous_replication_key
+                       else
+                         ENV[Cipher::PREVIOUS_KEY_ENV]?
+                       end
+        if !previous_hex.nil? && previous_hex.empty?
+          raise ArgumentError.new(
+            "#{Cipher::PREVIOUS_KEY_ENV} is set but empty; unset it to run " \
+            "without key rotation or set a 64-char hex key"
+          )
+        end
+        Cipher.from_hex(key, previous_hex: previous_hex)
       end
       @peers = parse_peers(peers)
       @client_peers = client_peers.dup
@@ -651,6 +696,16 @@ module TrashPandaDB::Replication
         @applied_waiters.each { |_, ch| ch.send(nil) rescue nil }
         @applied_waiters.clear
       end
+      # R-12 (#231): zero the cipher's key copies on the stop path --
+      # only when this node owns the Cipher (created it from the env, or
+      # forked it from an injected instance in #initialize; either way
+      # @cipher is this node's private copy). The node is stopped: its
+      # accept loop only just closed above and any in-flight handler
+      # fiber will fail its next encrypt/decrypt (raise/nil) and drop
+      # the connection rather than use a zeroed key. Best-effort only --
+      # the env copy and any heap survivors are the operator's/GC's
+      # business (see Cipher class docs).
+      @cipher.try(&.close) if @owns_cipher
     end
 
     # Submit a write command. Blocks until committed (or raises if not leader).
@@ -1057,7 +1112,7 @@ module TrashPandaDB::Replication
         raw_frame = read_frame(sock, first_byte, deadline)
         first_byte = nil
         return unless raw_frame
-        wire = decrypt_frame_bytes(raw_frame, Cipher::DIRECTION_REQUEST)
+        wire = decrypt_frame_bytes(raw_frame, Cipher::DIRECTION_REQUEST, expect_sender: true)
         return unless wire
         msg = Replication.parse_message(wire)
         msg_type = msg.class.to_s
@@ -1076,7 +1131,7 @@ module TrashPandaDB::Replication
     private def handle_line_request(sock : TCPSocket, line : String, peer_addr : Socket::Address?)
       msg_type : String? = nil
       begin
-        decrypted = decrypt_wire(line.strip, Cipher::DIRECTION_REQUEST)
+        decrypted = decrypt_wire(line.strip, Cipher::DIRECTION_REQUEST, expect_sender: true)
         return unless decrypted
         msg = Replication.parse_message(decrypted)
         msg_type = msg.class.to_s
@@ -3312,7 +3367,7 @@ module TrashPandaDB::Replication
       write_framed(sock, payload)
       raw = read_frame_from_socket(sock, nil)
       return nil unless raw
-      return decrypt_frame_bytes(raw, Cipher::DIRECTION_REPLY) unless extra_frame_queued?(sock)
+      return decrypt_frame_bytes(raw, Cipher::DIRECTION_REPLY, expect_sender: false) unless extra_frame_queued?(sock)
       @log_io.puts "[#{@node_id}] R-10: peer sent extra framed reply (strict one-reply-per-request); dropping connection"
       raise "peer sent extra framed reply (protocol error)"
     end
@@ -3418,20 +3473,113 @@ module TrashPandaDB::Replication
       total
     end
 
-    # Framed payloads are raw ciphertext when encrypted (no base64), raw
-    # JSON otherwise. The legacy line protocol keeps its base64 form.
-    private def encrypt_frame_bytes(s : String, direction : UInt8) : Bytes
-      if c = @cipher
-        c.encrypt(s.to_slice, direction)
-      else
-        s.to_slice
+    # ── R-01 (#208) sender-identity envelope ───────────────────────────────
+    #
+    # Design (smallest correct mechanism above Cipher, no cipher wire
+    # change and no signing lib): when a cluster key is configured, every
+    # OUTBOUND Raft message is sealed as
+    #   {"__tpdb_env":1,"sender":<own node_id>,"proof":<hex>,"p":<wire>}
+    # BEFORE encryption, where proof = HMAC(identity_key(own),
+    # domain||sender||direction||wire) -- see Cipher#identity_key_for.
+    # Inbound REQUESTS are opened the same way: the claimed sender's key
+    # is re-derived, the MAC recomputed over the exact payload bytes and
+    # constant-time compared, and the envelope sender must additionally
+    # equal the message's own identity field (leader_id/candidate_id) --
+    # checked in open_wire before parse_message/dispatch_rpc, so
+    # member_locked? only ever sees a cryptographically bound sender.
+    # Replies carry no identity field, so they are sealed with the same
+    # own-sender proof (binding them to this node and to the reply
+    # direction) but opened without the sender==field equality check:
+    # a reply's proof still stops a captured request being reflected as
+    # a reply and stops a foreign node inventing a vote/ack "from" this
+    # peer. AEAD replay windows already stop byte-replays.
+    #
+    # Joining flow: proof verification needs only the cluster key, NOT
+    # membership, so a not-yet-member joiner's config/snapshot messages
+    # verify cryptographically first and membership (joining_config_locked?)
+    # is checked afterwards inside the handlers -- key possession is the
+    # cluster trust boundary here (see Cipher's honest-limit note: a
+    # cluster-key holder can derive any node's key; this binds identity
+    # into the authenticated payload and removes re-attribution/no-proof
+    # forgery, it does not authenticate against a compromised node).
+    #
+    # Plaintext mode (no cipher): no key material exists to derive from,
+    # so identity is unavailable -- the wire stays bare JSON and the
+    # self-asserted gate applies exactly as before. R-02 (#209) already
+    # refuses non-loopback plaintext binds (trashpandadb.cr
+    # raft_bind_requires_encryption?); loopback plaintext remains
+    # operator-trusted by design. Specs that inject a Cipher directly
+    # get the same binding (derivation reads the Cipher's own key).
+    private ENVELOPE_KEY   = "__tpdb_env"
+    private ENVELOPE_ALLOW_PLAIN_REQUESTS = false
+
+    # Seals `wire` for `direction`: stamps our node_id + proof, or passes
+    # bare JSON through in plaintext mode. Raises (RPC retried) if the
+    # cipher is closed -- mirroring Cipher#encrypt's failure mode.
+    private def seal_wire(s : String, direction : UInt8) : String
+      c = @cipher
+      return s unless c
+      proof = c.identity_proof_for(c.identity_key_for(@node_id), @node_id, direction, s.to_slice)
+      JSON.build do |json|
+        json.object do
+          json.field ENVELOPE_KEY, 1
+          json.field "sender", @node_id
+          json.field "proof", proof
+          json.field "p", s
+        end
       end
     end
 
-    private def decrypt_frame_bytes(data : Bytes, direction : UInt8) : String?
+    # Opens a decrypted wire string. Returns the inner payload only when
+    # the proof verifies (and, for requests, the envelope sender equals
+    # the identity field inside the payload). nil = drop the frame, the
+    # sender's existing retry/heartbeat path supplies the next attempt.
+    # Plaintext mode (no cipher) passes bare JSON through unchanged.
+    private def open_wire(s : String, direction : UInt8, expect_sender : Bool) : String?
+      c = @cipher
+      return s unless c
+      parsed = JSON.parse(s)
+      return nil unless parsed[ENVELOPE_KEY]?.try(&.raw) == 1
+      sender = parsed["sender"].as_s?
+      proof  = parsed["proof"].as_s?
+      payload = parsed["p"].as_s?
+      return nil unless sender && proof && payload
+      return nil if sender.empty? || proof.empty?
+      key = c.identity_key_for_any(sender, direction, payload.to_slice, proof)
+      return nil unless key
+      if expect_sender
+        inner = JSON.parse(payload)
+        # NOTE: `inner["leader_id"]` (non-nullable) raises KeyError for
+        # vote payloads, which carry candidate_id and NO leader_id -- the
+        # rescue below would then silently drop every PreVote/RequestVote
+        # in encrypted mode (the R-01 election hang). Both lookups must
+        # use the nullable `[]?` form.
+        claimed = inner["leader_id"]?.try(&.as_s?) || inner["candidate_id"]?.try(&.as_s?)
+        return nil unless claimed == sender
+      end
+      payload
+    rescue
+      nil
+    end
+
+    # Framed payloads are raw ciphertext when encrypted (no base64), raw
+    # JSON otherwise. The legacy line protocol keeps its base64 form.
+    # Both paths seal BEFORE encrypting, so the proof sits inside the
+    # AEAD tag -- an attacker without the key cannot strip or swap it.
+    private def encrypt_frame_bytes(s : String, direction : UInt8) : Bytes
+      sealed = seal_wire(s, direction)
+      if c = @cipher
+        c.encrypt(sealed.to_slice, direction)
+      else
+        sealed.to_slice
+      end
+    end
+
+    private def decrypt_frame_bytes(data : Bytes, direction : UInt8, expect_sender : Bool = true) : String?
       if c = @cipher
         plain = c.decrypt(data, direction)
-        plain ? String.new(plain) : nil
+        return nil unless plain
+        open_wire(String.new(plain), direction, expect_sender)
       else
         String.new(data)
       end
@@ -3444,7 +3592,7 @@ module TrashPandaDB::Replication
       sock.puts(encrypt_wire(wire, Cipher::DIRECTION_REQUEST))
       raw = read_bounded_line(sock, MAX_REPLY_LINE_SIZE)
       return nil unless raw
-      decrypt_wire(raw.chomp, Cipher::DIRECTION_REPLY)
+      decrypt_wire(raw.chomp, Cipher::DIRECTION_REPLY, expect_sender: false)
     rescue
       nil
     ensure
@@ -3452,17 +3600,19 @@ module TrashPandaDB::Replication
     end
 
     private def encrypt_wire(s : String, direction : UInt8) : String
+      sealed = seal_wire(s, direction)
       if c = @cipher
-        Base64.strict_encode(c.encrypt(s.to_slice, direction))
+        Base64.strict_encode(c.encrypt(sealed.to_slice, direction))
       else
-        s
+        sealed
       end
     end
 
-    private def decrypt_wire(s : String, direction : UInt8) : String?
+    private def decrypt_wire(s : String, direction : UInt8, expect_sender : Bool = true) : String?
       if c = @cipher
         plain = c.decrypt(Base64.decode(s), direction)
-        plain ? String.new(plain) : nil
+        return nil unless plain
+        open_wire(String.new(plain), direction, expect_sender)
       else
         s
       end
