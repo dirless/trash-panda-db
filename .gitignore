@@ -26,3 +26,19 @@ raft_log.jsonl
 
 # Local agent report files
 *REPORT*.md
+
+# Secrets / local credentials (I-08/#252): generated keys, certs, and env
+# files must never be committed. The packaged template stays tracked via
+# the negation below.
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+.env
+.env.*
+!package/trashpandadb.env
+trashpandadb.env
+*token*
+*secret*

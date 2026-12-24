@@ -256,19 +256,22 @@ DB.open(<span class="str">"trashpanda:/var/lib/myapp/data.tpdb"</span>) <span cl
     <pre><code><span class="comment"># DNS A record: db-cluster.example.com → 10.0.0.1, 10.0.0.2, 10.0.0.3</span>
 <span class="comment"># Run this on each node — peers discovered automatically from DNS</span>
 
+<span class="comment"># Non-loopback binds require a client token (server refuses to start without one)</span>
+export TPDB_CLIENT_TOKEN=$(openssl rand -hex 32)
 podman run -d \
   --name raft-node \
   -p 9002:9002 \
+  -e TPDB_CLIENT_TOKEN \
   trash-panda-raft \
   --raft   0.0.0.0:9001 \
   --client 0.0.0.0:9002 \
   --dns-peers db-cluster.example.com</code></pre>
-    <pre><code><span class="comment"># Write to any node — followers forward to the leader automatically</span>
-echo <span class="str">'{"action":"propose","sql":"INSERT INTO events VALUES (1,\"hello\")"}'</span> \
+    <pre><code><span class="comment"># Write to any node — followers forward to the leader automatically (token required)</span>
+echo <span class="str">'{"action":"propose","token":"$TPDB_CLIENT_TOKEN","sql":"INSERT INTO events VALUES (1,\"hello\")"}'</span> \
   | nc -q1 10.0.0.2 9002
 
 <span class="comment"># Read from any node</span>
-echo <span class="str">'{"action":"local_query","sql":"SELECT * FROM events"}'</span> \
+echo <span class="str">'{"action":"local_query","token":"$TPDB_CLIENT_TOKEN","sql":"SELECT * FROM events"}'</span> \
   | nc -q1 10.0.0.3 9002</code></pre>
     <pre><code><span class="comment"># Encrypt Raft RPC traffic between nodes: set the same key on every node</span>
 export TPDB_REPLICATION_KEY=$(openssl rand -hex 32)</code></pre>
@@ -279,7 +282,7 @@ export TPDB_REPLICATION_KEY=$(openssl rand -hex 32)</code></pre>
     <pre><code><span class="comment"># From source (requires Crystal ≥ 1.20 and just)</span>
 git clone https://github.com/dirless/trash-panda-db
 cd trash-panda-db
-just install   <span class="comment"># builds --release and copies to /usr/local/bin</span></code></pre>
+just install   <span class="comment"># builds --release and copies to /usr/bin</span></code></pre>
   </section>
 
 </main>

@@ -28,7 +28,6 @@ getent group trashpandadb >/dev/null || groupadd -r trashpandadb
 getent passwd trashpandadb >/dev/null || \
     useradd -r -g trashpandadb -d /var/lib/trashpandadb -s /sbin/nologin \
             -c "TrashPandaDB service account" trashpandadb
-exit 0
 
 %install
 mkdir -p %{buildroot}%{_bindir}

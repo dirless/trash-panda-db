@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# I-03 (#247): read-only checkout token; jobs here never write back.
+permissions:
+  contents: read
+
 jobs:
   ameba:
     name: Ameba

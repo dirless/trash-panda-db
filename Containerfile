@@ -18,6 +18,11 @@ RUN crystal build src/trashpandadb.cr -o trashpandadb --release --no-debug --sta
 
 FROM scratch
 COPY --from=builder /build/trashpandadb /trashpandadb
+# I-04 (#248): run unprivileged (nobody). With no /etc/passwd in scratch the
+# numeric form is the portable one; note the image ships no writable data
+# dir, so persistent runs still need a volume mounted at the data-dir with
+# ownership/mode writable by 65534 (see README container guidance).
+USER 65534:65534
 # 9001: Raft RPC   9002: client JSON API
 EXPOSE 9001 9002
 ENTRYPOINT ["/trashpandadb"]

@@ -33,8 +33,18 @@ RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
 ProtectHostname=true
+# I-05 (#249): no path in this unit needs write access beyond the state
+# directory ProtectSystem=strict already grants via StateDirectory, so
+# ReadWritePaths is deliberately omitted (it was redundant here).
 StateDirectory=trashpandadb
-ReadWritePaths=%S/trashpandadb
+# I-05 (#249): further sandboxing. MemoryDenyWriteExecute is deliberately
+# NOT set: the Crystal/GC runtime mmaps executable memory.
+MemoryDenyWriteExecute=false
+RestrictNamespaces=true
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LimitNOFILE=65536
 

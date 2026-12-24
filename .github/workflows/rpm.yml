@@ -1,5 +1,10 @@
 name: Build
 
+# I-03 (#247): least-privilege GITHUB_TOKEN. The release job below raises
+# only itself to contents: write (needed to publish assets).
+permissions:
+  contents: read
+
 env:
   # I-02/#230: exact crystal-db commit shard.lock must pin (see the
   # `+git.commit.<sha>` suffix on its version there). Defense in depth on top
@@ -23,14 +28,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # I-09 (#253): exactly one leg tracks `latest` (early warning for a
+          # new Crystal); every other leg pins an exact version so a surprise
+          # upstream release cannot silently change what CI builds/tests.
           - runner: ubuntu-latest
             crystal: latest
           - runner: ubuntu-latest
             crystal: 1.20.0
           - runner: ubuntu-24.04-arm
-            crystal: latest
+            crystal: 1.22.3
           - runner: macos-latest
-            crystal: latest
+            crystal: 1.22.3
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -78,7 +86,7 @@ jobs:
       - name: Install Crystal
         uses: crystal-lang/install-crystal@36a22e9145188eec527c96e5a789ce4b832af587 # v1.9.5
         with:
-          crystal: latest
+          crystal: 1.22.3
 
       - name: Install shards
         # --frozen: same lock/commit pinning as the test job (I-02/#230).
