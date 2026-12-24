@@ -18,7 +18,10 @@ class SystemdUnitHardeningTest < TPDBTest
     assert_includes unit, "PrivateTmp=true"
     assert_includes unit, "NoNewPrivileges=true"
     assert_includes unit, "StateDirectory=trashpandadb"
-    assert_includes unit, "ReadWritePaths=%S/trashpandadb"
+    # I-05 (#249): ReadWritePaths was redundant with StateDirectory.
+    refute_includes unit, "ReadWritePaths="
+    assert_includes unit, "RestrictNamespaces=true"
+    assert_includes unit, "SystemCallFilter=@system-service"
     assert_includes unit, "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"
     assert_includes unit, "LimitNOFILE=65536"
   end

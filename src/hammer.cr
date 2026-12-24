@@ -273,6 +273,8 @@ if using_podman
     if persistent
       data_dir = "/tmp/raft-data-#{suffix}-n#{i + 1}"
       Dir.mkdir_p(data_dir)
+      # I-04 (#248): runtime image runs as 65534 (nobody).
+      File.chmod(data_dir, 0o777)
       data_dirs[i] = data_dir
       volume_args = "-v #{data_dir}:/data:Z"
       extra_args = "#{extra_args} --data-dir /data".strip

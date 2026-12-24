@@ -186,6 +186,8 @@ class Podman3NodeRaftClusterTest < TPDBTest
   private def data_dir_for(i : Int32) : String
     dir = File.join(Dir.tempdir, "tpdb-podman-#{SUFFIX}-n#{i + 1}")
     Dir.mkdir_p(dir)
+    # I-04 (#248): runtime image runs as 65534 (nobody).
+    File.chmod(dir, 0o777)
     dir
   end
 
