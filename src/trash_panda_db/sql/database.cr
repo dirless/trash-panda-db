@@ -240,9 +240,12 @@ module TrashPandaDB::SQL
     getter journal_mode : String
     getter synchronous : String
     getter busy_timeout : Int64
+    getter max_materialized_rows : Int64
+    getter max_materialized_bytes : Int64
     def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil,
                    @user_version : Int64 = 0_i64, @application_id : Int32 = 0_i32, @schema_version : Int32 = 0_i32,
-                   @foreign_keys : Bool = false, @journal_mode : String = "delete", @synchronous : String = "full", @busy_timeout : Int64 = 0_i64); end
+                   @foreign_keys : Bool = false, @journal_mode : String = "delete", @synchronous : String = "full", @busy_timeout : Int64 = 0_i64,
+                   @max_materialized_rows : Int64 = 1_000_000_i64, @max_materialized_bytes : Int64 = 256_000_000_i64); end
   end
 
   class ParamBinder
@@ -282,6 +285,10 @@ module TrashPandaDB::SQL
     @journal_mode : String
     @synchronous : String
     @busy_timeout : Int64
+    @max_materialized_rows : Int64
+    @max_materialized_bytes : Int64
+    @mat_rows : Int64
+    @mat_bytes : Int64
     @like_pattern_cache : Hash({String, Char?}, Regex)
     @regexp_pattern_cache : Hash(String, Regex)
     @stmt_savepoint_seq : Int64
@@ -326,6 +333,10 @@ module TrashPandaDB::SQL
       @journal_mode = "delete"
       @synchronous = "full"
       @busy_timeout = 0_i64
+      @max_materialized_rows = DEFAULT_MAX_MATERIALIZED_ROWS
+      @max_materialized_bytes = DEFAULT_MAX_MATERIALIZED_BYTES
+      @mat_rows = 0_i64
+      @mat_bytes = 0_i64
       @like_pattern_cache = Hash({String, Char?}, Regex).new
       @regexp_pattern_cache = Hash(String, Regex).new
       @stmt_savepoint_seq = 0_i64
@@ -569,6 +580,70 @@ module TrashPandaDB::SQL
       nil
     end
 
+    # Q-02: per-statement in-memory materialization budget.  Joins expand
+    # cross-products in RAM, CTEs (non-recursive and recursive) fully
+    # materialize, INSERT..SELECT materializes its whole source, and all
+    # of it runs under the global mutex -- so one cartesian join or a
+    # doubling recursive CTE could OOM the process before any LIMIT
+    # trimming.  Each materialization site charges rows (and an estimated
+    # byte cost for String/Bytes payloads) against this cumulative
+    # per-statement budget and raises DB::Error the moment either limit
+    # is crossed, *before* the offending row is appended (and, for
+    # joins, before the nested scan that would produce it finishes).
+    #
+    # Defaults are generous so legitimate large-ish queries are
+    # unaffected: 1M rows is far beyond what the LIMIT-trimmed prefix
+    # paths (join_output_cap / cte_materialization_cap) ever need to
+    # retain, and 256 MB tracks the server's 1 MB network-line cap
+    # (2026-12 review context) scaled up -- big enough for any sane
+    # embedded workload, small enough that a hostile statement errors
+    # well before the OS killer.  Both are tunable per connection via
+    # PRAGMA max_materialized_rows / max_materialized_bytes (0 disables
+    # that dimension).  Query-specific LIMIT caps (join_output_cap /
+    # cte_materialization_cap) still trim first when they apply.
+    DEFAULT_MAX_MATERIALIZED_ROWS  =   1_000_000_i64
+    DEFAULT_MAX_MATERIALIZED_BYTES = 256_000_000_i64
+
+    # Estimated retained bytes for one row: a fixed per-row/per-value
+    # overhead (array slots, value boxing) plus each payload's bytes.
+    # This is a budget heuristic, not an exact allocation measure.
+    private def row_bytes_est(row : Row) : Int64
+      b = 64_i64 + row.size.to_i64 * 16_i64
+      row.each do |v|
+        case v
+        when String then b += v.bytesize.to_i64
+        when Bytes  then b += v.bytesize.to_i64
+        end
+      end
+      b
+    end
+
+    # Charge `n` newly materialized rows against the per-statement
+    # budget, raising DB::Error before they are retained.  `context`
+    # names the site ("join", "recursive CTE", ...) for the message.
+    private def charge_materialization!(n : Int64, context : String, sample : Row? = nil) : Nil
+      return if n <= 0
+      if @max_materialized_rows > 0 && @mat_rows + n > @max_materialized_rows
+        raise DB::Error.new("#{context} exceeded maximum materialized rows (#{@max_materialized_rows})")
+      end
+      if @max_materialized_bytes > 0 && sample
+        est = row_bytes_est(sample) * n
+        if @mat_bytes + est > @max_materialized_bytes
+          raise DB::Error.new("#{context} exceeded maximum materialized bytes (#{@max_materialized_bytes})")
+        end
+        @mat_bytes += est
+      end
+      @mat_rows += n
+      nil
+    end
+
+    # Charge a single row one at a time (join expansion, so the budget
+    # trips mid-scan instead of after the full cross-product exists).
+    private def charge_one_row!(row : Row, context : String) : Nil
+      charge_materialization!(1_i64, context, row)
+      nil
+    end
+
     def execute(sql : String, args : Array(Value), in_txn : Bool = false) : ExecuteResult
       @queries_total.add(1)
       t0 = Time.instant
@@ -628,9 +703,12 @@ module TrashPandaDB::SQL
             saved_busy_timeout = @busy_timeout
             @pager.push_savepoint(sp_name)
             statement_savepoint = {sp_name, snap, saved_user_version, saved_application_id, saved_schema_version, saved_foreign_keys,
-                                   saved_journal_mode, saved_synchronous, saved_busy_timeout}
+                                   saved_journal_mode, saved_synchronous, saved_busy_timeout, @max_materialized_rows, @max_materialized_bytes}
           end
           begin
+            # Q-02: fresh materialization budget per top-level statement.
+            @mat_rows = 0_i64
+            @mat_bytes = 0_i64
             result = exec_stmt(stmt, binder, committed_only)
             if sp = statement_savepoint
               @pager.release_savepoint(sp[0])
@@ -655,6 +733,8 @@ module TrashPandaDB::SQL
                 @journal_mode = sp[6]
                 @synchronous = sp[7]
                 @busy_timeout = sp[8]
+                @max_materialized_rows = sp[9]
+                @max_materialized_bytes = sp[10]
                 @pager.user_version = @user_version
                 @pager.application_id = @application_id
                 @pager.schema_version = @schema_version
@@ -708,17 +788,20 @@ module TrashPandaDB::SQL
       Snapshot.new(deep_copy_tables, @last_insert_rowid, @indexes.dup,
                    @col_indexes.transform_values(&.dup), savepoint_name,
                    @user_version, @application_id, @schema_version,
-                   @foreign_keys, @journal_mode, @synchronous, @busy_timeout)
+                   @foreign_keys, @journal_mode, @synchronous, @busy_timeout,
+                   @max_materialized_rows, @max_materialized_bytes)
     end
 
     private def restore_snapshot_pragmas(snap : Snapshot) : Nil
-      @user_version = snap.user_version
-      @application_id = snap.application_id
-      @schema_version = snap.schema_version
-      @foreign_keys = snap.foreign_keys
-      @journal_mode = snap.journal_mode
-      @synchronous = snap.synchronous
-      @busy_timeout = snap.busy_timeout
+    @user_version = snap.user_version
+    @application_id = snap.application_id
+    @schema_version = snap.schema_version
+    @foreign_keys = snap.foreign_keys
+    @journal_mode = snap.journal_mode
+    @synchronous = snap.synchronous
+    @busy_timeout = snap.busy_timeout
+    @max_materialized_rows = snap.max_materialized_rows
+    @max_materialized_bytes = snap.max_materialized_bytes
       @pager.user_version = @user_version
       @pager.application_id = @application_id
       @pager.schema_version = @schema_version
@@ -1123,6 +1206,12 @@ module TrashPandaDB::SQL
               base_rows = uniq
             end
             cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
+            if cap.nil?
+              # Q-02 hard ceiling: no LIMIT prefix to trim to, so the
+              # base (and later each generated) row set is charged
+              # against the per-statement budget and errors past it.
+              charge_materialization!(base_rows.size.to_i64, "recursive CTE", base_rows.first?)
+            end
             if cap && base_rows.size.to_i64 >= cap
               result_rows = base_rows[0, cap.to_i]
               schema = TableSchema.new(cte.name, cols, [] of String)
@@ -1150,11 +1239,13 @@ module TrashPandaDB::SQL
               new_rows = [] of Row
               rec2.rows.each do |r|
                 if union_all
+                  charge_one_row!(r, "recursive CTE") if cap.nil?
                   new_rows << r
                 else
                   k = canonical_key(r)
                   next if seen.includes?(k)
                   seen.add(k)
+                  charge_one_row!(r, "recursive CTE") if cap.nil?
                   new_rows << r
                 end
               end
@@ -1206,6 +1297,9 @@ module TrashPandaDB::SQL
               end
             end
             col_names = cte.cols.empty? ? qr.col_names : cte.cols
+            # Q-02: charge the fully materialized CTE rows before
+            # binding them for the outer statement.
+            charge_materialization!(qr.rows.size.to_i64, "CTE", qr.rows.first?)
             cols = col_names.map { |n| ColSchema.new(n, "TEXT", false) }
             schema = TableSchema.new(cte.name, cols, [] of String)
             bind_cte(cte.name, schema, qr.rows)
@@ -1244,7 +1338,8 @@ module TrashPandaDB::SQL
     # only when that step is not RIGHT/FULL (its unmatched-right tail is
     # appended last), and only with no WHERE (a pre-filter cap could
     # under-fill results after WHERE rejects early rows).  nil means
-    # "materialize fully", preserving prior behavior exactly.
+    # "materialize fully (subject to the Q-02 budget)", preserving prior
+    # behavior for results that fit.
     private def join_output_cap(stmt : AST::Select, binder : ParamBinder) : Int64?
       return nil if stmt.distinct || stmt.group_by.present? || stmt.having_expr || stmt.order_by.present?
       return nil if stmt.where_expr
@@ -1332,6 +1427,10 @@ module TrashPandaDB::SQL
                lq.rows.select { |r| k = canonical_key(r); !rkeys.includes?(k) && seen.add?(k) }
              else raise DB::Error.new("unsupported compound op")
              end
+      # Q-02: the concatenated/deduped arm results are retained in
+      # memory at once; charge the retained set (arms already charged
+      # any join/CTE production internally).
+      charge_materialization!(rows.size.to_i64, "compound SELECT", rows.first?)
       rows = order_compound_rows(rows, stmt.order_by, lq.col_names, binder) unless stmt.order_by.empty?
       rows = apply_limit_values(rows, stmt.limit_expr, stmt.offset_expr, binder) if stmt.limit_expr
       QueryResult.new(lq.col_names, rows)
@@ -1570,6 +1669,8 @@ module TrashPandaDB::SQL
     #   journal_mode          get/set (session state; accepted values lowercased)
     #   synchronous           get/set NORMAL|FULL|OFF|EXTRA|0..3 (session state)
     #   busy_timeout          get/set integer ms (session state)
+    #   max_materialized_rows get/set rows per statement (Q-02 budget; 0 = unlimited)
+    #   max_materialized_bytes get/set estimated bytes per statement (Q-02; 0 = unlimited)
     #   quick_check/integrity_check  -> "ok"
     #   page_count            get (pager page count)
     #   page_size             get (PAGE_SIZE; set only accepts the current size)
@@ -1661,6 +1762,20 @@ module TrashPandaDB::SQL
           @busy_timeout = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA busy_timeout: #{arg}")
         end
         QueryResult.new(["timeout"], [[@busy_timeout.as(Value)]])
+      when "max_materialized_rows"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA max_materialized_rows: #{arg}")
+          raise DB::Error.new("invalid value for PRAGMA max_materialized_rows: #{arg}") if v < 0
+          @max_materialized_rows = v
+        end
+        QueryResult.new(["max_materialized_rows"], [[@max_materialized_rows.as(Value)]])
+      when "max_materialized_bytes"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA max_materialized_bytes: #{arg}")
+          raise DB::Error.new("invalid value for PRAGMA max_materialized_bytes: #{arg}") if v < 0
+          @max_materialized_bytes = v
+        end
+        QueryResult.new(["max_materialized_bytes"], [[@max_materialized_bytes.as(Value)]])
       when "quick_check", "integrity_check"
         raise DB::Error.new("PRAGMA #{name} takes no argument") if arg
         QueryResult.new([name], [["ok".as(Value)]])
@@ -2295,6 +2410,11 @@ module TrashPandaDB::SQL
       effective_rows : Array(Array(AST::Expr)) = stmt.value_rows
       if sel_stmt = stmt.select_stmt
         qr = query_result_of(sel_stmt, binder)
+        # Q-02: INSERT..SELECT materializes its whole source before any
+        # row is written; charge it (joins/CTEs inside already charged
+        # increments while producing it) and error past the budget
+        # instead of holding an unbounded result in memory.
+        charge_materialization!(qr.rows.size.to_i64, "INSERT...SELECT", qr.rows.first?)
         effective_rows = qr.rows.map do |r|
           r.map { |v| AST::Lit.new(v).as(AST::Expr) }
         end
@@ -3452,6 +3572,7 @@ module TrashPandaDB::SQL
           bucket.each do |lidx, cur_row|
             combined = cur_row + entry.row
             next unless on_ok?(join, combined, partial_schema, binder)
+            charge_one_row!(combined, "join")
             matched_right[ridx] = true
             matched_left[lidx] = true
             by_left[lidx] << combined
@@ -3462,13 +3583,17 @@ module TrashPandaDB::SQL
           if matched_left[idx]
             next_rows.concat(by_left[idx])
           elsif left_preserved
-            next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
+            ext = cur_row + Array(Value).new(j_cols, nil.as(Value))
+            charge_one_row!(ext, "join")
+            next_rows << ext
           end
         end
         if right_preserved
           right.each_with_index do |entry, ridx|
             next if matched_right[ridx]
-            next_rows << Array(Value).new(left_width, nil.as(Value)) + entry.row
+            ext = Array(Value).new(left_width, nil.as(Value)) + entry.row
+            charge_one_row!(ext, "join")
+            next_rows << ext
           end
         end
         return next_rows
@@ -3504,6 +3629,7 @@ module TrashPandaDB::SQL
             break if row_cap && next_rows.size.to_i64 >= row_cap
             combined = cur_row + entry.row
             next unless on_ok?(join, combined, partial_schema, binder)
+            charge_one_row!(combined, "join") unless row_cap
             matched = true
             matched_right.not_nil![ridx] = true if right_preserved
             next_rows << combined
@@ -3513,13 +3639,16 @@ module TrashPandaDB::SQL
             break if row_cap && next_rows.size.to_i64 >= row_cap
             combined = cur_row + entry.row
             next unless on_ok?(join, combined, partial_schema, binder)
+            charge_one_row!(combined, "join") unless row_cap
             matched = true
             matched_right.not_nil![ridx] = true if right_preserved
             next_rows << combined
           end
         end
         if !matched && left_preserved && !(row_cap && next_rows.size.to_i64 >= row_cap)
-          next_rows << cur_row + Array(Value).new(j_cols, nil.as(Value))
+          ext = cur_row + Array(Value).new(j_cols, nil.as(Value))
+          charge_one_row!(ext, "join") unless row_cap
+          next_rows << ext
         end
       end
       if right_preserved
@@ -3528,7 +3657,9 @@ module TrashPandaDB::SQL
         # width is the partial schema minus this join's columns.
         right.each_with_index do |entry, ridx|
           next if matched_right.not_nil![ridx]
-          next_rows << Array(Value).new(left_width, nil.as(Value)) + entry.row
+          ext = Array(Value).new(left_width, nil.as(Value)) + entry.row
+          charge_one_row!(ext, "join") unless row_cap
+          next_rows << ext
         end
       end
       next_rows
