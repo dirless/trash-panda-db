@@ -2,13 +2,13 @@ version: 2.0
 shards:
   ameba:
     git: https://github.com/crystal-ameba/ameba.git
-    version: 1.7.0
+    version: 1.7.0+git.commit.9a19f5f98abdf792a5a0ef6ca5c5d89459740e2f
 
   db:
     git: https://github.com/crystal-lang/crystal-db.git
-    version: 0.14.0
+    version: 0.14.0+git.commit.9fff44dd1f61446f9aaffafbb50c4118fe92a3dc
 
   minitest:
     git: https://github.com/ysbaddaden/minitest.cr.git
-    version: 1.6.2
+    version: 1.6.2+git.commit.9e4bc44ae4da106847003476efda2ac032abaa93
 

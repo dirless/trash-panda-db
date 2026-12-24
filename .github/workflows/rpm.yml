@@ -1,5 +1,14 @@
 name: Build
 
+env:
+  # I-02/#230: exact crystal-db commit shard.lock must pin (see the
+  # `+git.commit.<sha>` suffix on its version there). Defense in depth on top
+  # of `--frozen`: the assert steps below fail if anyone loosens shard.lock
+  # and drops the suffix. Update this constant only together with shard.lock,
+  # after auditing the new upstream commit. The other shards (ameba,
+  # minitest) are pinned in shard.lock the same way but not asserted here.
+  CRYSTAL_DB_COMMIT: "9fff44dd1f61446f9aaffafbb50c4118fe92a3dc"
+
 on:
   push:
     branches: [main]
@@ -32,7 +41,17 @@ jobs:
           crystal: ${{ matrix.crystal }}
 
       - name: Install shards
-        run: shards install
+        # --frozen: fail rather than re-resolve if shard.lock disagrees with
+        # shard.yml, and install the exact `+git.commit.<sha>` revisions
+        # pinned in shard.lock (I-02/#230).
+        run: shards install --frozen
+
+      - name: Assert crystal-db commit pin (I-02/#230)
+        run: |
+          grep -q "+git.commit.${CRYSTAL_DB_COMMIT}" shard.lock || {
+            echo "::error::shard.lock does not pin crystal-db at ${CRYSTAL_DB_COMMIT}"
+            exit 1
+          }
 
       - name: Run test suite
         env:
@@ -62,7 +81,15 @@ jobs:
           crystal: latest
 
       - name: Install shards
-        run: shards install
+        # --frozen: same lock/commit pinning as the test job (I-02/#230).
+        run: shards install --frozen
+
+      - name: Assert crystal-db commit pin (I-02/#230)
+        run: |
+          grep -q "+git.commit.${CRYSTAL_DB_COMMIT}" shard.lock || {
+            echo "::error::shard.lock does not pin crystal-db at ${CRYSTAL_DB_COMMIT}"
+            exit 1
+          }
 
       - name: Verify podman is usable
         run: podman info > /dev/null
@@ -145,9 +172,60 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # I-01/#229: publish a checksum manifest alongside the artifacts so
+      # downloaders can verify integrity before install. Basenames only (no
+      # dist/ prefix) so `sha256sum -c SHA256SUMS` works in the directory
+      # holding the downloaded asset.
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          # Basenames only: release assets download flat, so entries must not
+          # carry a dist/ or subdirectory prefix.
+          find . -type f \( -name '*.rpm' -o -name 'trashpandadb-*' \) ! -name 'SHA256SUMS' -print0 \
+            | sort -z \
+            | while IFS= read -r -d '' f; do
+                sha256sum "$f" | sed "s| .*|  $(basename "$f")|"
+              done > SHA256SUMS
+          test -s SHA256SUMS || { echo "::error::no artifacts found to checksum"; exit 1; }
+          cat SHA256SUMS
+
+      # TODO(#229 follow-up): sign SHA256SUMS. Preferred: cosign keyless
+      # (sigstore) — needs `id-token: write` on this job plus a pinned
+      # sigstore/cosign-installer (full action SHA, per repo pinning policy),
+      # then `cosign sign-blob --output-signature SHA256SUMS.sig SHA256SUMS`
+      # uploaded as a release asset and verified with
+      # `cosign verify-blob --certificate-identity-regexp '.*trash-panda-db.*'`.
+      # Alternative: minisign/GPG with a maintainer-held secret (do not invent
+      # secrets in-repo). Until signing lands, treat SHA256SUMS as integrity
+      # against accidental corruption/tampering in transit, not authenticity.
       - name: Create GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             dist/**/*.rpm
             dist/trashpandadb-*
+            dist/SHA256SUMS
+          body: |
+            ## Verifying downloads (I-01/#229)
+
+            Every release ships a `SHA256SUMS` asset covering the binaries and
+            RPMs below. Before installing, download `SHA256SUMS` next to the
+            asset you want and check it:
+
+            ```bash
+            sha256sum -c SHA256SUMS
+            # trashpandadb-x86_64: OK
+            # trash-panda-db-<version>-1.x86_64.rpm: OK
+            ```
+
+            For an RPM this replaces installing a checksum-less download, e.g.:
+
+            ```bash
+            curl -LO https://github.com/dirless/trash-panda-db/releases/download/${{ github.ref_name }}/SHA256SUMS
+            curl -LO https://github.com/dirless/trash-panda-db/releases/download/${{ github.ref_name }}/trash-panda-db-<version>-1.x86_64.rpm
+            sha256sum -c SHA256SUMS
+            sudo rpm -i trash-panda-db-<version>-1.x86_64.rpm
+            ```
+
+            Note: `SHA256SUMS` currently attests integrity only — it is not yet
+            cryptographically signed (see the TODO in `.github/workflows/rpm.yml`).

@@ -7,7 +7,11 @@ FROM docker.io/crystallang/crystal:1.20-alpine@sha256:0e8bfa2eba31977ce50e6d4522
 WORKDIR /build
 RUN apk add --no-cache binutils pcre2-dev pcre2-static openssl-dev openssl-libs-static
 COPY shard.yml shard.lock ./
-RUN shards install --production
+# --frozen (implied by --production, spelled out for I-02/#230): fail rather
+# than re-resolve if shard.lock and shard.yml disagree. shard.lock also pins
+# each shard's exact git commit via `+git.commit.<sha>` version suffixes, so a
+# moved upstream tag cannot silently change what gets built here.
+RUN shards install --production --frozen
 COPY src/ src/
 RUN crystal build src/trashpandadb.cr -o trashpandadb --release --no-debug --static \
     && strip trashpandadb
