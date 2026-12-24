@@ -112,16 +112,61 @@ class CipherTest < TPDBTest
   end
 
   # A version-2 frame (32-bit salt, 64-bit seq, nonce = SALT||SEQ, AAD with
-  # version 2) from a not-yet-upgraded peer still decrypts and is replay-
-  # protected, keyed by its 4-byte salt.
+  # version 2) from a not-yet-upgraded peer decrypts and is replay-
+  # protected, keyed by its 4-byte salt -- but only behind the explicit
+  # opt-in (R-09 / issue #219); the default receiver rejects it.
   def test_decrypts_a_version2_frame_for_rolling_upgrade
     key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
     salt = Bytes[0x0a_u8, 0x0b_u8, 0x0c_u8, 0x0d_u8]
     frame = v2_encrypt(key, salt, 7_u64, "v2-hello".to_slice, Cipher::DIRECTION_REQUEST)
-    receiver = Cipher.new(key)
+    receiver = Cipher.new(key, allow_legacy_frames: true)
     assert_equal "v2-hello", String.new(receiver.decrypt(frame).not_nil!)
     assert_nil receiver.decrypt(frame.dup) # replay-protected like v3
     assert_nil receiver.decrypt(v2_encrypt(key, salt, 9_u64, "x".to_slice, Cipher::DIRECTION_REPLY))
+  end
+
+  # R-09 / issue #219: pre-v3 frames are rejected by default; only an
+  # explicit opt-in (constructor flag or TPDB_ALLOW_LEGACY_FRAMES=1)
+  # admits them. v3 is unaffected either way.
+  def test_pre_v3_frames_rejected_by_default_and_accepted_with_opt_in
+    key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
+    salt_v2 = Bytes[0x0a_u8, 0x0b_u8, 0x0c_u8, 0x0d_u8]
+    v2_frame = v2_encrypt(key, salt_v2, 7_u64, "v2-hello".to_slice, Cipher::DIRECTION_REQUEST)
+    legacy_frame = legacy_encrypt(key, "legacy".to_slice)
+    sender = Cipher.new(key)
+    v3_frame = sender.encrypt("v3-hello".to_slice)
+    # Default (env unset -- ensure it in case the runner exports it):
+    # both pre-v3 frames dropped, v3 still accepted.
+    with_allow_legacy_env(nil) do
+      receiver = Cipher.new(key)
+      refute receiver.allow_legacy_frames
+      assert_nil receiver.decrypt(v2_frame.dup)
+      assert_nil receiver.decrypt(legacy_frame.dup)
+      assert_equal "v3-hello", String.new(receiver.decrypt(v3_frame.dup).not_nil!)
+    end
+    # Explicit env opt-in opens the gate for a default-constructed Cipher.
+    with_allow_legacy_env("1") do
+      receiver = Cipher.new(key)
+      assert receiver.allow_legacy_frames
+      assert_equal "v2-hello", String.new(receiver.decrypt(v2_frame.dup).not_nil!)
+      assert_equal "legacy", String.new(receiver.decrypt(legacy_frame.dup).not_nil!)
+    end
+    # Any other env value keeps the gate closed.
+    with_allow_legacy_env("true") do
+      receiver = Cipher.new(key)
+      refute receiver.allow_legacy_frames
+      assert_nil receiver.decrypt(v2_frame.dup)
+    end
+    # An explicit false overrides even an opting-in environment.
+    with_allow_legacy_env("1") do
+      receiver = Cipher.new(key, allow_legacy_frames: false)
+      refute receiver.allow_legacy_frames
+      assert_nil receiver.decrypt(legacy_frame.dup)
+    end
+    # from_hex honors the same env default.
+    with_allow_legacy_env("1") do
+      assert Cipher.from_hex(key.hexstring).allow_legacy_frames
+    end
   end
 
   def test_tampered_version3_salt_header_fails
@@ -225,7 +270,9 @@ class CipherTest < TPDBTest
 
   def test_decrypts_a_legacy_frame_for_rolling_upgrade
     key = Random::Secure.random_bytes(Cipher::KEY_SIZE)
-    receiver = Cipher.new(key)
+    # Legacy frames (no replay protection, forever replayable) are only
+    # accepted behind the explicit opt-in (R-09 / issue #219).
+    receiver = Cipher.new(key, allow_legacy_frames: true)
     legacy = legacy_encrypt(key, "legacy".to_slice)
     assert_equal "legacy", String.new(receiver.decrypt(legacy).not_nil!)
   end
@@ -246,6 +293,27 @@ class CipherTest < TPDBTest
     c = Cipher.new(key)
     assert_raises(ArgumentError) { c.encrypt("x".to_slice, 0x09_u8) }
     assert_raises(ArgumentError) { c.decrypt(Bytes.new(40), 0x09_u8) }
+  end
+
+  # Sets/clears TPDB_ALLOW_LEGACY_FRAMES for the block, restoring the
+  # runner's value afterwards (nil deletes it).
+  private def with_allow_legacy_env(value : String?, &) : Nil
+    old = ENV[Cipher::ALLOW_LEGACY_FRAMES_ENV]?
+    begin
+      if value
+        ENV[Cipher::ALLOW_LEGACY_FRAMES_ENV] = value
+      else
+        ENV.delete(Cipher::ALLOW_LEGACY_FRAMES_ENV)
+      end
+      yield
+    ensure
+      if old
+        ENV[Cipher::ALLOW_LEGACY_FRAMES_ENV] = old
+      else
+        ENV.delete(Cipher::ALLOW_LEGACY_FRAMES_ENV)
+      end
+    end
+    nil
   end
 
   # Version-2 frame construction (32-bit salt, 64-bit seq), to pin the

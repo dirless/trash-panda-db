@@ -143,8 +143,16 @@ podman run -e TPDB_REPLICATION_KEY trash-panda-raft \
   --client-peer n2=db2.internal:9002  --client-peer n3=db3.internal:9002
 ```
 
-Each Raft message is sealed with ChaCha20-Poly1305 AEAD using a fresh random 12-byte
-nonce (wire format: `nonce[12] || ciphertext || tag[16]`). If the key is unset, RPC
+Each Raft message is sealed with ChaCha20-Poly1305 AEAD; the current wire format is
+version 3 (`VERSION(1) || SALT(8) || SEQ(4) || ciphertext || tag[16]`, nonce = salt+seq,
+with a per-sender replay window). Frames from older builds (pre-v3: version 2 with a
+32-bit salt, and the original random-nonce format with no replay protection) are
+**rejected by default** — a captured legacy frame could otherwise be replayed forever.
+For a rolling upgrade only, set `TPDB_ALLOW_LEGACY_FRAMES=1` on the receiving node to
+accept pre-v3 frames, and remove it as soon as every peer emits v3; the v2/legacy
+decrypt paths are scheduled for removal once no supported peer needs them. (The replay
+windows are in memory: after a node restarts, one captured v3 frame per previous sender
+incarnation can be replayed once — a documented residual.) If the key is unset, RPC
 traffic is sent unencrypted. The standalone server refuses to start with a plaintext
 Raft listener on a non-loopback address (the default `0.0.0.0:9001` included) unless
 `--insecure-raft` is passed explicitly; loopback binds (e.g. `--raft 127.0.0.1:9001`)

@@ -53,7 +53,20 @@ module TrashPandaDB::Replication
   # so interleaved RPCs from different peers (fresh TCP connection per
   # RPC, freely reordered across connections) land in different windows
   # and never false-reject each other, while a replay of one peer's frame
-  # hits that peer's window. Out-of-order delivery within the window is
+  # hits that peer's window. RESIDUAL (R-09 / issue #219): the windows
+  # are memory-only, so after a receiver restart a captured v3 frame
+  # from a *previous sender incarnation's* salt can be replayed once
+  # (the restarted receiver has no window for that salt yet; a restarted
+  # sender's fresh salt cannot reproduce it, and the sender's own restart
+  # never reuses a (salt, seq) nonce -- the collision space is 64-bit).
+  # Persisting per-sender high-water marks to disk is deliberately NOT
+  # done: the cost (per-frame durable writes, salt bookkeeping across
+  # restarts) outweighs one replay of a single authenticated Raft RPC
+  # whose effect is further bounded by the log/term/commit guards in
+  # raft_node. Documented residual, accepted for #219. The same applies
+  # to opted-in v2 windows (4-byte salt). Plaintext mode (no key) has no
+  # replay protection at all -- that is R-02 / issue #208 territory, not
+  # fixed here. Out-of-order delivery within the window is
   # accepted; exact replays and seqs older than the window are rejected.
   # The window is advanced only after the AEAD tag verifies, so forged
   # packets cannot poison it. The number of windows is bounded
@@ -63,21 +76,26 @@ module TrashPandaDB::Replication
   # Eviction only weakens replay protection for the evicted sender until
   # its next accepted frame recreates the window.
   #
-  # Mixed-version tolerance: v3 frames are emitted. On decrypt, a frame
-  # starting with VERSION_V2 is parsed as the previous format
-  # (VERSION(1) || SALT(4) || SEQ(8 BE) || ct || tag; same nonce/AAD
-  # construction with a 32-bit salt -- see above for its restart-collision
-  # limitation) and accepted if its tag verifies, so a rolling upgrade
-  # keeps working. A frame starting with neither is treated as the legacy
-  # pre-#97 format (nonce[12] || ct || tag[16], random nonce, no AAD, no
-  # replay protection) and decrypted if its tag verifies. Remove the
-  # legacy paths once all peers run this version: until then a captured
-  # *legacy* frame can still be replayed (v2/v3 frames cannot). A legacy
-  # frame whose random nonce starts with 0x02 or 0x03 is misparsed as
-  # v2/v3 and dropped; probability 1/128 combined per message and Raft
-  # retries the RPC. A v3 frame sent to an old peer fails its tag check
-  # and is dropped the same way, so mixed clusters degrade to retries
-  # until peers upgrade.
+  # Mixed-version tolerance (opt-in only, R-09 / issue #219): v3 frames
+  # are emitted and always accepted. A frame starting with VERSION_V2
+  # (previous format: VERSION(1) || SALT(4) || SEQ(8 BE) || ct || tag; same
+  # nonce/AAD construction with a 32-bit salt -- see above for its
+  # restart-collision limitation) and a frame starting with neither
+  # (the legacy pre-#97 format: nonce[12] || ct || tag[16], random nonce,
+  # no AAD, no replay protection, no direction binding -- a captured
+  # frame can be replayed forever) are accepted ONLY when the receiver
+  # explicitly opted in: TPDB_ALLOW_LEGACY_FRAMES=1 in the environment, or
+  # the constructor's allow_legacy_frames flag. The default is OFF, so a
+  # rolling upgrade no longer silently keeps the forever-replay class
+  # open. Removal timeline: the v2/legacy decrypt paths are scheduled
+  # for removal once every supported peer emits v3; set the opt-in only
+  # for the duration of such an upgrade and unset it as soon as all peers
+  # have upgraded (see README "Transport Encryption"). A legacy frame
+  # whose random nonce starts with 0x02 or 0x03 is misparsed as v2/v3 and
+  # dropped even with the opt-in (probability 1/128 combined per message;
+  # Raft retries the RPC). A v3 frame sent to an old peer fails its tag
+  # check and is dropped the same way, so mixed clusters degrade to
+  # retries until peers upgrade.
   #
   # Every OpenSSL call's return value is checked: a failed init/update/
   # final must never silently produce a frame with a truncated tag or
@@ -96,7 +114,11 @@ module TrashPandaDB::Replication
     # Version-3 sequence size; the nonce is exactly SALT(8) || SEQ(4).
     SEQ_SIZE          = 4
     # Version-2 layout, retained only so v2 frames still decrypt during a
-    # rolling upgrade: 32-bit salt, 64-bit sequence, nonce = SALT || SEQ.
+    # rolling upgrade when the operator opted in (see class docs):
+    # 32-bit salt, 64-bit sequence, nonce = SALT || SEQ.
+    # Environment variable that opts this receiver into decrypting
+    # pre-v3 (v2 and legacy) frames, for rolling upgrades only.
+    ALLOW_LEGACY_FRAMES_ENV = "TPDB_ALLOW_LEGACY_FRAMES"
     SALT_SIZE_V2      = 4
     SEQ_SIZE_V2       = 8
     HEADER_SIZE       = 1 + SALT_SIZE + SEQ_SIZE
@@ -157,16 +179,29 @@ module TrashPandaDB::Replication
     end
 
     getter salt : Bytes
+    getter allow_legacy_frames : Bool
 
-    def self.from_hex(hex : String) : Cipher
+    def self.from_hex(hex : String, allow_legacy_frames : Bool? = nil) : Cipher
       raise ArgumentError.new("TPDB_REPLICATION_KEY must be 64 hex chars (32 bytes), got #{hex.size} chars") unless hex.size == 64
-      new(hex.hexbytes)
+      new(hex.hexbytes, allow_legacy_frames: allow_legacy_frames)
     end
 
-    def initialize(@key : Bytes, @salt : Bytes = Random::Secure.random_bytes(SALT_SIZE))
+    # True iff the operator explicitly opted this process into accepting
+    # pre-v3 frames (TPDB_ALLOW_LEGACY_FRAMES=1 exactly). Anything else
+    # (unset, empty, "0", "true") leaves the gate closed.
+    def self.allow_legacy_frames_from_env : Bool
+      ENV[ALLOW_LEGACY_FRAMES_ENV]? == "1"
+    end
+
+    # allow_legacy_frames gates decrypting v2/legacy frames (see class
+    # docs). nil (the default) reads TPDB_ALLOW_LEGACY_FRAMES from the
+    # environment; false rejects pre-v3 frames outright; true accepts
+    # them (v2 with replay windows, legacy with none -- hence the opt-in).
+    def initialize(@key : Bytes, @salt : Bytes = Random::Secure.random_bytes(SALT_SIZE), allow_legacy_frames : Bool? = nil)
       raise ArgumentError.new("cipher key must be #{KEY_SIZE} bytes, got #{@key.size}") unless @key.size == KEY_SIZE
       raise ArgumentError.new("cipher salt must be #{SALT_SIZE} bytes, got #{@salt.size}") unless @salt.size == SALT_SIZE
       @salt = @salt.dup
+      @allow_legacy_frames = allow_legacy_frames.nil? ? self.class.allow_legacy_frames_from_env : allow_legacy_frames
       @send_seq = 0_u64
       @windows = Hash({Bytes, UInt8}, Window).new
       @activity = 0_u64
@@ -189,14 +224,18 @@ module TrashPandaDB::Replication
     # Decrypts a frame expected in `direction`. Returns nil when the tag
     # does not verify (wrong key, tampering, wrong direction), when the
     # frame is a replay or older than the replay window, or when the
-    # frame is malformed. Legacy frames (see class docs) carry no
-    # direction, so they are accepted regardless of `direction` when
-    # their tag verifies.
+    # frame is malformed. Pre-v3 frames (v2 routed here, and any frame
+    # not starting 0x02/0x03 treated as legacy) are rejected outright
+    # unless this receiver opted in via allow_legacy_frames /
+    # TPDB_ALLOW_LEGACY_FRAMES=1 (R-09 / issue #219; see class docs).
+    # Opted-in legacy frames carry no direction, so they are accepted
+    # regardless of `direction` when their tag verifies.
     def decrypt(data : Bytes, direction : UInt8 = DIRECTION_REQUEST) : Bytes?
       validate_direction(direction)
       return nil if data.empty?
-      return decrypt_legacy(data) unless data[0] == VERSION_V3 || data[0] == VERSION_V2
-      data[0] == VERSION_V3 ? decrypt_v3(data, direction) : decrypt_v2(data, direction)
+      return decrypt_v3(data, direction) if data[0] == VERSION_V3
+      return nil unless @allow_legacy_frames
+      data[0] == VERSION_V2 ? decrypt_v2(data, direction) : decrypt_legacy(data)
     end
 
     # Highest shared sequence used so far. The direction argument remains for
@@ -226,7 +265,8 @@ module TrashPandaDB::Replication
     end
 
     # Version-2 frame (32-bit salt, 64-bit seq) from a not-yet-upgraded
-    # peer. Same window/replay discipline as v3, keyed by its 4-byte salt.
+    # peer. Only reached when the operator opted in (see #decrypt). Same
+    # window/replay discipline as v3, keyed by its 4-byte salt.
     private def decrypt_v2(data : Bytes, direction : UInt8) : Bytes?
       return nil if data.size < HEADER_SIZE_V2 + TAG_SIZE
 
@@ -422,7 +462,9 @@ module TrashPandaDB::Replication
     end
 
     # Legacy pre-#97 format: random nonce, no AAD, no replay protection.
-    # Accepted on decrypt only, for rolling upgrades; never emitted.
+    # Accepted on decrypt only, for rolling upgrades, and only behind the
+    # explicit opt-in (#decrypt); never emitted. Scheduled for removal
+    # once no supported peer emits it (see class docs).
     private def decrypt_legacy(data : Bytes) : Bytes?
       return nil if data.size < NONCE_SIZE + TAG_SIZE
 
