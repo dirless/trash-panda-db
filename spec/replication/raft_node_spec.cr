@@ -3476,3 +3476,163 @@ class RaftNodePoisonHintTest < TPDBTest
     @peer.try &.poison_hint_on_ae.set(false)
   end
 end
+
+# Issue #217 (R-07): accepted Raft connections are capped, bounded by a
+# total lifetime (not just the per-read idle timeout), and frame payloads
+# are read incrementally. These specs use an injected short total timeout
+# and the public active_connection_count rather than depending on the
+# production constants.
+class RaftNodeConnectionBoundsTest < TPDBTest
+  @node : RaftNode?
+  @log_io : IO::Memory?
+
+  def teardown
+    @node.try &.stop rescue nil
+    if (node = @node) && (io = @log_io)
+      node.log_io = STDERR if node.log_io == io
+    end
+  end
+
+  def test_excess_connections_refused_beyond_cap_and_normal_flow_recovers
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    # Fill every admitted slot with a framed-mode connection (first byte
+    # 0x00) that then stays idle: the handler parks in the frame read.
+    fillers = Array(TCPSocket).new
+    256.times do
+      s = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      s.write_byte(0_u8)
+      s.flush
+      fillers << s
+    end
+    assert wait_until(10000) { node.active_connection_count == 256 },
+      "admitted connection count never reached the cap: #{node.active_connection_count}"
+
+    # The next connection is refused (closed) instead of handled.
+    begin
+      excess = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+      excess.read_timeout = 3.seconds
+      closed = begin
+        excess.read(Bytes.new(1)) == 0
+      rescue IO::Error
+        true
+      end
+      assert closed, "excess connection was not closed by the server"
+      excess.close rescue nil
+    ensure
+      fillers.each { |s| s.close rescue nil }
+    end
+
+    # Slots free up as handlers exit, and normal RPC flow is unaffected.
+    assert wait_until(8000) { node.active_connection_count == 0 },
+      "connection count never drained: #{node.active_connection_count}"
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    sock.puts PreVoteRequest.new(node.current_term, "peer-after-cap", 0_i64, 0_i64).to_wire
+    reply_line = sock.gets
+    sock.close
+    refute_nil reply_line
+    assert_equal "PreVoteReply", JSON.parse(reply_line.not_nil!)["type"].as_s
+  end
+
+  def test_slowloris_drip_terminated_by_total_connection_deadline
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db, connection_total_timeout: 600.milliseconds)
+    @node = node
+    log_io = IO::Memory.new
+    @log_io = log_io
+    node.log_io = log_io
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    # Framed header claiming 100_000 payload bytes (first byte 0x00 enters
+    # framed mode), then drip 1 payload byte every 100 ms: per-read idle
+    # timeout never fires, but the 600 ms total deadline must.
+    len = 100_000_u32
+    header = Bytes[((len >> 24) & 0xff).to_u8, ((len >> 16) & 0xff).to_u8, ((len >> 8) & 0xff).to_u8, (len & 0xff).to_u8]
+    sock.write(header)
+    sock.flush
+    spawn do
+      60.times do
+        begin
+          sock.write_byte('x'.ord.to_u8)
+          sock.flush
+        rescue IO::Error
+          break
+        end
+        sleep 100.milliseconds
+      end
+    end
+
+    started = Time.instant
+    server_closed = begin
+      sock.read(Bytes.new(1)) == 0
+    rescue IO::Error
+      true
+    end
+    elapsed = Time.instant - started
+    sock.close rescue nil
+
+    assert server_closed, "slowloris connection was not closed by the server"
+    assert elapsed < 3.seconds, "slowloris connection survived #{elapsed} (total deadline is 600ms)"
+    assert wait_until(3000) { log_io.to_s.includes?("connection total timeout") },
+      "deadline termination was not logged: #{log_io.to_s.inspect}"
+  end
+
+  def test_framed_rpc_still_round_trips_with_incremental_reads
+    port = find_free_port
+    db   = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{port}", [] of String, sql_db: db)
+    @node = node
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    assert_equal 60.seconds, node.connection_total_timeout
+
+    sock = TCPSocket.new("127.0.0.1", port, connect_timeout: 2.seconds)
+    sock.read_timeout = 5.seconds
+    payload = PreVoteRequest.new(node.current_term, "framed-peer", 0_i64, 0_i64).to_wire.to_slice
+    len = payload.size.to_u32
+    header = Bytes[((len >> 24) & 0xff).to_u8, ((len >> 16) & 0xff).to_u8, ((len >> 8) & 0xff).to_u8, (len & 0xff).to_u8]
+    # Write the frame in small pieces so the server's incremental payload
+    # read is exercised across multiple socket reads.
+    header.each { |b| sock.write_byte(b) }
+    off = 0
+    while off < payload.size
+      take = {7, payload.size - off}.min
+      sock.write(payload[off, take])
+      off += take
+    end
+    sock.flush
+
+    reply_header = Bytes.new(4)
+    got = 0
+    while got < 4
+      n = sock.read(reply_header[got, 4 - got])
+      raise "framed reply closed early" if n == 0
+      got += n
+    end
+    reply_len = (reply_header[0].to_u32 << 24) | (reply_header[1].to_u32 << 16) |
+                (reply_header[2].to_u32 << 8) | reply_header[3].to_u32
+    reply_body = Bytes.new(reply_len)
+    got = 0
+    while got < reply_len
+      n = sock.read(reply_body[got, reply_len - got])
+      raise "framed reply closed early" if n == 0
+      got += n
+    end
+    sock.close rescue nil
+
+    reply = JSON.parse(String.new(reply_body))
+    assert_equal "PreVoteReply", reply["type"].as_s
+    assert_equal node.current_term, reply["term"].as_i64
+  end
+end

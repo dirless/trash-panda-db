@@ -69,7 +69,18 @@ module TrashPandaDB::Replication
   # frame under 16 MiB, a byte JSON ('{') and base64 ciphertext never
   # start with, so one accept loop can serve framed persistent clients
   # and legacy one-request-per-connection clients on the same port.
-  private MAX_FRAME_SIZE         = 16_777_215
+  # R-07 (#217): frame cap sized from sender-side maxima rather than the
+  # 3-byte length space. The largest legitimate framed payload is an
+  # AppendEntries batch, which replicate_to_inner bounds sender-side to
+  # MAX_BATCH_BYTES (3 MiB) of entry JSON plus envelope/cipher overhead;
+  # InstallSnapshot chunks are ~350 KiB (SNAPSHOT_CHUNK_SIZE base64'd);
+  # votes and all replies are tiny acks. No legitimate sender emits more
+  # than this cap (framed_rpc refuses larger payloads and falls back to
+  # the legacy line protocol), so 4 MiB keeps generous headroom over the
+  # 3 MiB sender bound while cutting worst-case per-connection buffering
+  # 4x versus the old 16 MiB. The first length byte is still 0x00 for
+  # every legal frame (4 MiB < 16 MiB), preserving the discriminator.
+  private MAX_FRAME_SIZE         = 4 * 1024 * 1024
   private MAX_BATCH_BYTES        = 3 * 1024 * 1024
   # Legacy line protocol cap (issue #90): the largest legitimate line is an
   # InstallSnapshot request, a 256 KiB chunk base64-encoded to ~350 KiB plus
@@ -100,6 +111,35 @@ module TrashPandaDB::Replication
   private PROPOSE_TIMEOUT_MS = 30000
   private FRAME_PROBE_TIMEOUT_MS =        500
   private FRAME_IDLE_TIMEOUT     = 30.seconds
+  # R-07 (#217): bounds on accepted Raft connections, mirroring the
+  # client plane's MAX_CLIENT_HANDLERS cap in trashpandadb.cr. Legitimate
+  # Raft connections are few: one persistent framed connection per peer
+  # plus short-lived legacy/vote/snapshot RPCs, so 256 is orders of
+  # magnitude above any real cluster yet bounds fibers and socket-buffer
+  # memory an unauthenticated peer can pin. Specs open at most a handful
+  # of concurrent sockets (the malformed-burst spec is sequential), so
+  # the cap does not make tests flaky. Beyond the cap the accept loop
+  # closes the socket immediately instead of spawning a handler.
+  private MAX_RAFT_CONNECTIONS        = 256
+  # Total lifetime of one accepted connection, measured from accept to
+  # close regardless of how slowly its bytes arrive. FRAME_IDLE_TIMEOUT
+  # alone is per-read, so a slowloris peer dripping a byte per read
+  # window could hold a connection (and its frame buffer) forever; the
+  # deadline is checked between chunk reads, between frames, and while
+  # accumulating a legacy line, so partial progress never extends it.
+  # Legitimate traffic is unaffected: AppendEntries heartbeats arrive
+  # every 50 ms and snapshot chunks are short-lived RPCs (each framed
+  # chunk completes in well under this budget, and a connection the
+  # deadline does close mid-transfer is simply re-dialed for the next
+  # chunk by the existing drop-and-retry sender path). A persistent
+  # connection closed at the deadline likewise reconnects on the next
+  # heartbeat. Overridable per node (connection_total_timeout=) so
+  # specs can use sub-second budgets instead of slow tests.
+  private CONNECTION_TOTAL_TIMEOUT   = 60.seconds
+  # Incremental frame reads never pre-allocate the claimed length: the
+  # payload buffer grows only with bytes actually received, in chunks
+  # of this size, still bounded by MAX_FRAME_SIZE.
+  private FRAME_READ_CHUNK_BYTES     = 16 * 1024
   # How long a peer that failed framing and answered the legacy line
   # protocol stays on that fallback before framing is probed again, so a
   # transient error or idle TCP close cannot permanently downgrade it.
@@ -233,10 +273,13 @@ module TrashPandaDB::Replication
     # Same bounded-read contract as the client plane: buffers at most
     # limit+2 bytes, raises LineTooLong past the cap, and returns a line
     # without its trailing newline (and CR) otherwise.
-    private def read_bounded_line(io : IO, limit : Int32) : String?
+    private def read_bounded_line(io : IO, limit : Int32, deadline : Time::Instant? = nil) : String?
       buffer = IO::Memory.new
       saw_any = false
       loop do
+        # R-07 (#217): when a deadline is supplied (server-side legacy
+        # path), slow byte-by-byte progress cannot extend past it.
+        raise "connection total timeout exceeded" if deadline && connection_expired?(deadline)
         byte = io.read_byte
         if byte.nil?
           return nil unless saw_any
@@ -353,6 +396,15 @@ module TrashPandaDB::Replication
     # previous incarnation: peer senders see EOF and reconnect.
     @accepted_socks : Set(TCPSocket)
     @accepted_mu : Mutex
+    # R-07 (#217): number of accepted sockets currently being handled,
+    # guarded by @accepted_mu alongside @accepted_socks. Incremented by
+    # the accept loop before spawning (excess sockets are closed instead
+    # of tracked), decremented by handle_connection's ensure block.
+    @active_connections : Int32
+    # R-07 (#217): total per-connection lifetime bound (see
+    # CONNECTION_TOTAL_TIMEOUT). Settable so specs can inject a short
+    # deadline; production nodes keep the default.
+    property connection_total_timeout : Time::Span
     # Addresses that failed a framed attempt and answered legacy line RPCs
     # (old builds, test fakes): stay on per-RPC legacy until the recorded
     # probe-after instant instead of paying a probe timeout every heartbeat.
@@ -461,6 +513,8 @@ module TrashPandaDB::Replication
       @resolved_peer_ips_mu = Mutex.new
       @accepted_socks = Set(TCPSocket).new
       @accepted_mu = Mutex.new
+      @active_connections = 0
+      @connection_total_timeout = connection_total_timeout
       @legacy_peers = Hash(String, Time::Instant).new
       load_persistent_state
       load_persistent_config
@@ -867,7 +921,23 @@ module TrashPandaDB::Replication
             sock.close rescue nil
             break
           end
-          @accepted_mu.synchronize { @accepted_socks.add(sock) }
+          # R-07 (#217): cap concurrent accepted connections (mirrors the
+          # client plane's MAX_CLIENT_HANDLERS pattern). Excess sockets
+          # are closed immediately without spawning a handler fiber or
+          # tracking them; legitimate peers reconnect on their next RPC.
+          admitted = @accepted_mu.synchronize do
+            if @active_connections < MAX_RAFT_CONNECTIONS
+              @active_connections += 1
+              @accepted_socks.add(sock)
+              true
+            else
+              false
+            end
+          end
+          unless admitted
+            sock.close rescue nil
+            next
+          end
           spawn handle_connection(sock)
         rescue ex
           break if @stop_channel.closed?
@@ -886,6 +956,26 @@ module TrashPandaDB::Replication
     def log_io=(@log_io : IO)
     end
 
+    # Currently admitted accepted connections. Exposed for specs (and
+    # operators diagnosing the R-07 cap) to observe the counter the
+    # accept loop enforces.
+    def active_connection_count : Int32
+      @accepted_mu.synchronize { @active_connections }
+    end
+
+    # R-07 (#217): true once `deadline` (accept instant +
+    # connection_total_timeout) has passed. Checked between chunk reads,
+    # between frames, and while accumulating a legacy line, so a peer
+    # dripping bytes slowly cannot extend its connection past the total
+    # budget the way the per-read idle timeout alone allowed.
+    private def connection_expired?(deadline : Time::Instant) : Bool
+      Time.instant >= deadline
+    end
+
+    private def connection_deadline : Time::Instant
+      Time.instant + @connection_total_timeout
+    end
+
     # One accepted connection. Its first byte selects the protocol: 0x00
     # starts a length-prefixed frame on a persistent connection (loop until
     # the peer hangs up); anything else is a legacy line request, answered
@@ -895,6 +985,10 @@ module TrashPandaDB::Replication
     # the two, and the legacy path keeps its original single `gets`.
     private def handle_connection(sock : TCPSocket)
       peer_addr : Socket::Address? = nil
+      # R-07 (#217): absolute deadline for this connection, stamped at
+      # handler start (immediately after accept). Every read loop below
+      # checks it so slow progress cannot extend the connection's life.
+      deadline = connection_deadline
       begin
         peer_addr = sock.remote_address rescue nil
         sock.write_timeout = RAFT_REPLY_WRITE_TIMEOUT_MS.milliseconds
@@ -903,13 +997,14 @@ module TrashPandaDB::Replication
         n = sock.read(first)
         if n == 1 && first[0] == 0_u8
           sock.read_timeout = FRAME_IDLE_TIMEOUT
-          handle_framed_connection(sock, first[0], peer_addr)
+          handle_framed_connection(sock, first[0], peer_addr, deadline)
         elsif n == 1
           sock.read_timeout = 2.seconds
           # Legacy peer: the first byte is already consumed, so restore it
           # in front of the rest of the line.
-          rest = read_bounded_line(sock, MAX_LINE_SIZE - 1)
+          rest = read_bounded_line(sock, MAX_LINE_SIZE - 1, deadline)
           return unless rest
+          return if connection_expired?(deadline)
           handle_line_request(sock, String.new(first) + rest, peer_addr)
         end
         # n == 0: peer connected and hung up without sending (e.g. a health
@@ -917,7 +1012,10 @@ module TrashPandaDB::Replication
       rescue ex
         log_connection_error(peer_addr, nil, ex)
       ensure
-        @accepted_mu.synchronize { @accepted_socks.delete(sock) }
+        @accepted_mu.synchronize do
+          @accepted_socks.delete(sock)
+          @active_connections -= 1 if @active_connections > 0
+        end
         sock.close rescue nil
       end
     end
@@ -927,10 +1025,15 @@ module TrashPandaDB::Replication
     # the sender drops its cached connection, retries the RPC over a
     # fresh one, and the heartbeat schedule supplies the next attempt if
     # that fails too.
-    private def handle_framed_connection(sock : TCPSocket, first_byte : UInt8, peer_addr : Socket::Address?)
+    private def handle_framed_connection(sock : TCPSocket, first_byte : UInt8, peer_addr : Socket::Address?, deadline : Time::Instant)
       msg_type : String? = nil
       loop do
-        raw_frame = read_frame(sock, first_byte)
+        # R-07 (#217): total-lifetime check between frames as well as
+        # inside the frame read, so an idle-but-alive persistent
+        # connection is also retired at the deadline (the sender simply
+        # reconnects on its next heartbeat).
+        return if connection_expired?(deadline)
+        raw_frame = read_frame(sock, first_byte, deadline)
         first_byte = nil
         return unless raw_frame
         wire = decrypt_frame_bytes(raw_frame, Cipher::DIRECTION_REQUEST)
@@ -3007,32 +3110,49 @@ module TrashPandaDB::Replication
     # side, and every server frame after the first). Returns nil only on a
     # clean EOF before the first length byte; a truncated frame raises so
     # the caller tears the connection down instead of interpreting garbage.
-    private def read_frame_from_socket(sock : TCPSocket, first_byte : UInt8?) : Bytes?
+    private def read_frame_from_socket(sock : TCPSocket, first_byte : UInt8?, deadline : Time::Instant? = nil) : Bytes?
       header = Bytes.new(4)
       if fb = first_byte
         header[0] = fb
-        read_exactly(sock, header[1, 3])
+        read_exactly(sock, header[1, 3], deadline)
       else
-        return nil if read_exactly(sock, header) == 0
+        return nil if read_exactly(sock, header, deadline) == 0
       end
       len = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) |
             (header[2].to_u32 << 8) | header[3].to_u32
       raise "frame too large: #{len}" if len > MAX_FRAME_SIZE
-      payload = Bytes.new(len)
-      read_exactly(sock, payload) if len > 0
-      payload
+      # R-07 (#217): read the payload incrementally instead of allocating
+      # the full claimed length up front. The buffer grows only with
+      # bytes actually received (bounded by MAX_FRAME_SIZE), and the
+      # connection deadline is re-checked between chunks so a slowloris
+      # drip cannot hold the partially-filled buffer past the total
+      # lifetime. Sender-side reads (deadline nil) keep the per-read
+      # socket timeout as their only bound, as before.
+      payload = IO::Memory.new
+      remaining = len
+      chunk = Bytes.new(FRAME_READ_CHUNK_BYTES)
+      while remaining > 0
+        raise "connection total timeout exceeded" if deadline && connection_expired?(deadline)
+        take = remaining < chunk.size ? remaining : chunk.size
+        n = sock.read(chunk[0, take])
+        raise "connection closed mid-frame" if n == 0
+        payload.write(chunk[0, n])
+        remaining -= n
+      end
+      payload.to_slice
     end
 
-    private def read_frame(sock : TCPSocket, first_byte : UInt8?) : Bytes?
-      read_frame_from_socket(sock, first_byte)
+    private def read_frame(sock : TCPSocket, first_byte : UInt8?, deadline : Time::Instant? = nil) : Bytes?
+      read_frame_from_socket(sock, first_byte, deadline)
     end
 
     # Fill `buf` completely. Returns the byte count only when the peer
     # closes before the first byte (clean EOF, distinguishable from a
     # truncated frame, which raises).
-    private def read_exactly(sock : TCPSocket, buf : Bytes) : Int32
+    private def read_exactly(sock : TCPSocket, buf : Bytes, deadline : Time::Instant? = nil) : Int32
       total = 0
       while total < buf.size
+        raise "connection total timeout exceeded" if deadline && connection_expired?(deadline)
         n = sock.read(buf[total, buf.size - total])
         if n == 0
           return total if total == 0
