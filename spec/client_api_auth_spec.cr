@@ -500,6 +500,50 @@ class ClientApiExposurePolicyTest < TPDBTest
     refute RaftNodeServer.loopback_host?("10.0.0.1")
   end
 
+  # S-03 (#241): a hostname that merely starts with "127." must not pass as
+  # loopback — only the resolved addresses count. The injected resolver
+  # stands in for attacker-controlled DNS without touching the network.
+  def test_hostname_resolving_to_public_ip_is_not_loopback
+    public_dns = ->(_h : String) { [Socket::IPAddress.new("203.0.113.7", 9002)] }
+    refute RaftNodeServer.loopback_host?("127.attacker.example", public_dns)
+    assert RaftNodeServer.client_bind_is_exposed?("127.attacker.example:9002", public_dns)
+  end
+
+  def test_hostname_resolving_only_to_loopback_is_loopback
+    v4_dns = ->(_h : String) { [Socket::IPAddress.new("127.0.0.1", 9002)] }
+    v6_dns = ->(_h : String) { [Socket::IPAddress.new("::1", 9002)] }
+    mixed_dns = ->(_h : String) { [Socket::IPAddress.new("::1", 9002), Socket::IPAddress.new("127.0.0.1", 9002)] }
+    assert RaftNodeServer.loopback_host?("localhost", v4_dns)
+    assert RaftNodeServer.loopback_host?("localhost", v6_dns)
+    assert RaftNodeServer.loopback_host?("localhost", mixed_dns)
+  end
+
+  # TCPServer may bind any resolved address, so one public answer among
+  # loopback ones is still exposed.
+  def test_hostname_with_any_public_resolution_is_not_loopback
+    mixed = ->(_h : String) { [Socket::IPAddress.new("127.0.0.1", 9002), Socket::IPAddress.new("203.0.113.7", 9002)] }
+    refute RaftNodeServer.loopback_host?("dual.example", mixed)
+  end
+
+  # Resolution failure (or no addresses) fails closed: treated as exposed
+  # rather than silently allowed as loopback.
+  def test_unresolvable_hostname_fails_closed
+    empty_dns = ->(_h : String) { Array(Socket::IPAddress).new }
+    raising_dns = ->(_h : String) { raise Socket::Addrinfo::Error.new("nope") }
+    refute RaftNodeServer.loopback_host?("unresolvable.example", empty_dns)
+    refute RaftNodeServer.loopback_host?("unresolvable.example", raising_dns)
+    assert RaftNodeServer.client_bind_is_exposed?("unresolvable.example:9002", raising_dns)
+  end
+
+  # The literal fast path never consults the resolver, so a textual "127."
+  # name that is not a valid literal IP (e.g. "127.0.0.256") cannot sneak
+  # through it either — it falls to resolution, which here fails closed.
+  def test_malformed_literal_is_not_loopback
+    raising_dns = ->(_h : String) { raise Socket::Addrinfo::Error.new("nope") }
+    refute RaftNodeServer.loopback_host?("127.0.0.256", raising_dns)
+    refute RaftNodeServer.loopback_host?("999.1.2.3", raising_dns)
+  end
+
   def test_unauthenticated_listener_only_allowed_on_loopback
     refute RaftNodeServer.unauthenticated_client_bind?("127.0.0.1:9002", nil)
     refute RaftNodeServer.unauthenticated_client_bind?("[::1]:9002", nil)

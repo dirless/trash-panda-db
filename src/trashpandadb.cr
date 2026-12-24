@@ -216,14 +216,53 @@ module RaftNodeServer
     diff == 0
   end
 
-  def self.loopback_host?(host : String) : Bool
-    h = host.downcase
-    h == "localhost" || h == "::1" || h.starts_with?("127.")
+  # S-03 (#241): a bind host is loopback only if it *is* a loopback address,
+  # not merely a string that looks like one. The previous textual check
+  # accepted any hostname starting with "127." (e.g. 127.attacker.example),
+  # but TCPServer resolves hostnames at bind time, so such a name could bind
+  # a public interface while passing the unauthenticated-exposure guard.
+  #
+  # Literal IPs take a fast path: parse with Socket::IPAddress (no DNS) and
+  # test #loopback? — true only for 127.0.0.0/8 and ::1; 0.0.0.0/:: are
+  # unspecified, not loopback. Anything else is a hostname: resolve it and
+  # require *every* resolved address to be loopback (TCPServer may bind any
+  # resolved address, so a mixed list must not slip through). Resolution
+  # failure or an empty result fails closed: not loopback, i.e. exposed.
+  #
+  # `resolver` is injectable so specs can test the mapping without DNS.
+  def self.loopback_host?(host : String,
+                          resolver : String -> Array(Socket::IPAddress) = ->(h : String) { default_host_resolver(h) }) : Bool
+    if literal = literal_ip_address(host)
+      return literal.loopback?
+    end
+    resolved = resolver.call(host)
+    return false if resolved.empty?
+    resolved.all?(&.loopback?)
+  rescue
+    false
   end
 
-  def self.client_bind_is_exposed?(addr : String) : Bool
+  # Parses `host` as a literal IP (v4 or v6) without DNS. Returns nil for
+  # hostnames and malformed literals (e.g. "999.1.2.3", "127.1"); callers
+  # then go through resolution, which fails closed.
+  private def self.literal_ip_address(host : String) : Socket::IPAddress?
+    Socket::IPAddress.new(host, 0)
+  rescue Socket::Error
+    nil
+  end
+
+  # Default resolver backing loopback_host?: DNS via Socket::Addrinfo,
+  # mirroring what TCPServer does at bind time. Failures propagate to
+  # loopback_host?, which fails closed.
+  private def self.default_host_resolver(host : String) : Array(Socket::IPAddress)
+    Socket::Addrinfo.resolve(host, "0", type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP)
+      .map(&.ip_address)
+  end
+
+  def self.client_bind_is_exposed?(addr : String,
+                                   resolver : String -> Array(Socket::IPAddress) = ->(h : String) { default_host_resolver(h) }) : Bool
     parsed = split_host_port(addr) || return true
-    !loopback_host?(parsed[0])
+    !loopback_host?(parsed[0], resolver)
   end
 
   # The client port can execute arbitrary SQL and alter membership, so an
