@@ -1,7 +1,9 @@
 require "json"
 require "socket"
+require "file_utils"
 require "base64"
 require "digest/sha256"
+require "random/secure"
 require "./log_entry"
 require "./raft_log"
 require "./messages"
@@ -372,6 +374,7 @@ module TrashPandaDB::Replication
     @xfer_leader_id : String?
     @xfer_term : Int64
     @xfer_offset : Int64
+    @transfer_tmp_path : String?
     @xfer_mu : Mutex
     @snapshot_mu : Mutex
     @apply_gate_mu : Mutex
@@ -508,13 +511,17 @@ module TrashPandaDB::Replication
       @xfer_term = 0_i64
       @xfer_offset = 0_i64
       @xfer_mu = Mutex.new
+      @transfer_tmp_path = nil.as(String?)
       @snapshot_mu = Mutex.new
       @apply_gate_mu = Mutex.new
       @apply_gate_busy = false
       @apply_gate_owner = nil
       # A leftover .transfer is never resumed (in-memory state starts empty),
       # so remove it rather than leaving it to be mistaken for a live one.
-      File.delete(transfer_tmp_path) rescue nil if @snapshot_path
+      # S-08 (#246): transfer files are now random tempfiles next to the
+      # snapshot (see new_transfer_tmp_path), so sweep any stale
+      # assemblages this node left behind instead of one predictable name.
+      cleanup_stale_transfer_files if @snapshot_path
       @apply_reset = false
       @replicating    = Set(String).new
       @replicating_mu = Mutex.new
@@ -626,7 +633,7 @@ module TrashPandaDB::Replication
     def stop : Nil
       # Take @xfer_mu so no in-flight chunk write can recreate the file after
       # the delete; a handler blocked on it then owns a clean slate.
-      @xfer_mu.synchronize { File.delete(transfer_tmp_path) rescue nil }
+      @xfer_mu.synchronize { delete_transfer_file_locked }
       @stop_channel.close rescue nil
       @tcp_server.try &.close rescue nil
       close_peer_connections
@@ -2626,8 +2633,52 @@ module TrashPandaDB::Replication
       File.delete(local_copy.not_nil!) rescue nil if local_copy
     end
 
-    private def transfer_tmp_path : String
-      (@snapshot_path || "/tmp/raft_snapshot_transfer.db") + ".transfer"
+    # S-08 (#246): the assembled-snapshot scratch file used to be the
+    # predictable `<snapshot>.transfer` — or, with no data dir, the
+    # world-writable /tmp/raft_snapshot_transfer.db.transfer — which a
+    # local attacker could pre-plant (symlink/hardlink) to redirect the
+    # follower's writes or feed it a forged snapshot body. Transfers now
+    # assemble into a File.tempfile (O_EXCL, random suffix, 0600) created
+    # in the snapshot's own directory when there is one (same filesystem
+    # for the later generation copy; the 0700 data dir / 0600 file keep
+    # other local users out), else in the system tempdir. The path is
+    # remembered on the instance (@transfer_tmp_path) because the whole
+    # transfer is serialized by @xfer_mu, and is deleted on completion,
+    # rejection, stop, and supersede. File.tempfile creates the empty
+    # file; the offset-0 chunk write truncates it (same owner-only file
+    # in our own directory, never a symlink target we did not create).
+    private def new_transfer_tmp_path : String
+      if snap = @snapshot_path
+        dir = File.dirname(snap)
+        File.tempfile(".raft_snapshot.", ".transfer", dir: dir).tap { |f| f.close }.path
+      else
+        File.tempfile("raft_snapshot_transfer-", ".transfer").tap { |f| f.close }.path
+      end
+    end
+
+    # Delete the live transfer file, if any. Caller holds @xfer_mu (the
+    # init-time sweep runs before the node is shared). Clears the stored
+    # path only when it still names the file being deleted.
+    private def delete_transfer_file_locked : Nil
+      if path = @transfer_tmp_path
+        @transfer_tmp_path = nil
+        File.delete(path) rescue nil
+      end
+      nil
+    end
+
+    # Init-time sweep for transfer assemblages from a previous life of
+    # this node: the current random tempfile name plus the legacy
+    # predictable `<snapshot>.transfer` name.
+    private def cleanup_stale_transfer_files : Nil
+      if snap = @snapshot_path
+        dir = File.dirname(snap)
+        Dir.glob(File.join(dir, ".raft_snapshot.*.transfer")).each do |path|
+          File.delete(path) rescue nil
+        end
+        File.delete(snap + ".transfer") rescue nil
+      end
+      nil
     end
 
     # Structural pre-validation of an assembled snapshot transfer, run
@@ -2707,7 +2758,15 @@ module TrashPandaDB::Replication
     end
 
     private def handle_install_snapshot_locked(msg : InstallSnapshot) : InstallSnapshotReply
-      tmp_path = transfer_tmp_path
+      # S-08 (#246): adopt the per-transfer tempfile allocated by the
+      # offset-0 chunk that started (or restarted) this transfer. A
+      # continuation chunk with no live transfer was rejected above
+      # without allocating one; fall back to a fresh tempfile so the
+      # file ops below stay total (the reject returns first anyway).
+      # NOTE: allocated lazily inside Phase 1 (only when a chunk actually
+      # starts/restarts a transfer) so rejected pre-validation chunks
+      # never create a tempfile at all.
+      tmp_path = @transfer_tmp_path
 
       # ── Phase 1: validate and update in-memory transfer state (under @mu) ──
       chunk, current_term, reject, discard_partial = @mu.synchronize do
@@ -2782,6 +2841,13 @@ module TrashPandaDB::Replication
           # (the leader lost a chunk reply and retried from the start), so it
           # resets progress instead of failing the offset check once.
           if msg.offset == 0 && (supersedes || same_identity)
+            # S-08 (#246): every fresh transfer assembles into its own
+            # unpredictable, O_EXCL-created tempfile (see
+            # new_transfer_tmp_path); the previous transfer's file (if
+            # any) is dropped first, still under @xfer_mu + @mu here.
+            delete_transfer_file_locked
+            @transfer_tmp_path = new_transfer_tmp_path
+            tmp_path = @transfer_tmp_path
             reset_xfer_locked
             @xfer_leader_id      = msg.leader_id
             @xfer_term           = msg.term
@@ -2832,11 +2898,13 @@ module TrashPandaDB::Replication
         end
       end
       if reject
-        File.delete(tmp_path) rescue nil if discard_partial
+        delete_transfer_file_locked if discard_partial
         return InstallSnapshotReply.new(current_term, false)
       end
 
       # ── Phase 2: write chunk to disk (serialized by @xfer_mu) ───────────────
+      tmp_path = tmp_path || new_transfer_tmp_path
+      @transfer_tmp_path = tmp_path
       begin
         if msg.offset == 0
           File.open(tmp_path, "wb") { |f| f.write(chunk) }
@@ -2848,7 +2916,7 @@ module TrashPandaDB::Replication
         end
       rescue ex
         @mu.synchronize { reset_xfer_locked }
-        File.delete(tmp_path) rescue nil
+        delete_transfer_file_locked
         STDERR.puts "[#{@node_id}] snapshot chunk write failed: #{ex.class}: #{ex.message}"
         return InstallSnapshotReply.new(current_term, false)
       end
@@ -2861,7 +2929,7 @@ module TrashPandaDB::Replication
         # garbage on disk first.
         if msg.offset == 0 && !valid_snapshot_prefix?(tmp_path)
           @mu.synchronize { reset_xfer_locked }
-          File.delete(tmp_path) rescue nil
+          delete_transfer_file_locked
           return InstallSnapshotReply.new(current_term, false)
         end
         return InstallSnapshotReply.new(current_term, true)
@@ -2871,7 +2939,7 @@ module TrashPandaDB::Replication
       gate_held = apply_gate_held_by_current?
       unless gate_held || try_acquire_apply_gate
         @mu.synchronize { reset_xfer_locked }
-        File.delete(tmp_path) rescue nil
+        delete_transfer_file_locked
         return InstallSnapshotReply.new(current_term, false)
       end
       begin
@@ -2891,7 +2959,7 @@ module TrashPandaDB::Replication
         # while its log markers still described the old entries.
         unless valid_snapshot_file?(tmp_path)
           @mu.synchronize { reset_xfer_locked }
-          File.delete(tmp_path) rescue nil
+          delete_transfer_file_locked
           return InstallSnapshotReply.new(current_term, false)
         end
         File.open(tmp_path, "r") { |f| f.fsync }
@@ -2977,11 +3045,11 @@ module TrashPandaDB::Replication
         InstallSnapshotReply.new(current_term, true)
       rescue ex
         @mu.synchronize { reset_xfer_locked }
-        File.delete(tmp_path) rescue nil
+        delete_transfer_file_locked
         STDERR.puts "[#{@node_id}] installing snapshot failed: #{ex.class}: #{ex.message}"
         InstallSnapshotReply.new(current_term, false)
       ensure
-        File.delete(tmp_path) rescue nil
+        delete_transfer_file_locked
         release_apply_gate unless gate_held
       end
     end

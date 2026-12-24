@@ -75,6 +75,30 @@ class MaterializationBudgetTest < TPDBTest
     end
   end
 
+  # S-07 (#245): statement_timeout bounds wall-clock mutex hold time for
+  # queries the Q-02 charge sites never see (plain single-table scans).
+  # A 1 ms deadline over a recursive CTE that would run far longer must
+  # trip "statement timeout"; 0 disables and the same query completes.
+  def test_statement_timeout_trips_and_zero_disables
+    with_mem_db do |db|
+      db.exec("PRAGMA statement_timeout = 1")
+      assert_equal 1_i64, db.query_one("PRAGMA statement_timeout", as: Int64)
+      assert_raises_matching(DB::Error, /statement timeout/) do
+        db.query_all(
+          "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 100000) SELECT x FROM cnt",
+          as: Int64)
+      end
+      db.exec("PRAGMA statement_timeout = 0")
+      assert_equal [1_i64, 2_i64, 3_i64],
+        db.query_all(
+          "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 3) SELECT x FROM cnt",
+          as: Int64)
+      assert_raises_matching(DB::Error, /statement_timeout/) do
+        db.exec("PRAGMA statement_timeout = -1")
+      end
+    end
+  end
+
   def test_byte_budget_and_pragma_round_trip
     with_mem_db do |db|
       seed_cross(db, 5)

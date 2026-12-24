@@ -726,6 +726,75 @@ class CheckSnapshotTest < TPDBTest
   end
 end
 
+class ClientApiErrorSanitizationTest < TPDBTest
+  include ClientApiHandlersHelpers
+
+  @log_io : IO::Memory?
+
+  def teardown
+    if (io = @log_io) && RaftNodeServer.log_io == io
+      RaftNodeServer.log_io = STDERR
+    end
+    super()
+  end
+
+  # S-06 (#244): a raw non-DB exception must reach the client only as the
+  # generic "internal error" — never its message (which can carry paths,
+  # peer addresses, or stack detail). The detail is still logged
+  # server-side. Triggered here with a JSON body whose "sql" field is an
+  # object: req["sql"].as_s raises JSON::Error (not DB::Error) in the
+  # propose handler.
+  def test_non_db_exception_returns_generic_internal_error
+    log_io = IO::Memory.new
+    @log_io = log_io
+    RaftNodeServer.log_io = log_io
+    client_api_handlers_with do |node, port|
+      assert client_api_handlers_wait_leader(node)
+      reply = JSON.parse(client_api_handlers_raw(port,
+        %({"action":"propose","sql":{"nested":1}})))
+      assert_equal false, reply["ok"].as_bool
+      assert_equal "internal error", reply["error"].as_s
+      refute reply["error"].as_s.includes?("nested")
+    end
+    assert_includes log_io.to_s, "client connection error from"
+    assert_includes log_io.to_s, "action=propose"
+  end
+
+  # S-06 (#244): the client-supplied action is sanitized before it lands
+  # in the connection-error log line — embedded newlines cannot forge
+  # additional log entries, and the value is capped.
+  def test_action_is_sanitized_in_connection_error_log
+    log_io = IO::Memory.new
+    @log_io = log_io
+    RaftNodeServer.log_io = log_io
+    client_api_handlers_with do |node, port|
+      assert client_api_handlers_wait_leader(node)
+      # A forged action that still routes to a handler ("propose" plus
+      # junk) with a non-DB::Error trigger, so the generic rescue logs it.
+      forged = "propose\nfake log line from 10.0.0.1 action=status: ok"
+      reply = JSON.parse(client_api_handlers_raw(port,
+        %({"action":#{forged.to_json},"sql":{"nested":1}})))
+      assert_equal false, reply["ok"].as_bool
+    end
+    # Direct seam check (the raw request above takes the unknown-action
+    # branch, which never logs): the log helper itself must flatten it.
+    RaftNodeServer.log_connection_error(nil, "propose\nfake log line from 10.0.0.1 action=status: ok", JSON::Error.new("boom"))
+    logged = log_io.to_s
+    refute_includes logged, "\nfake log line"
+    # The sanitized action reads "propose fake log line from ..." on the one
+    # connection-error line; no second, forged line was emitted.
+    assert_equal 1, logged.scan(/client connection error/).size
+  end
+
+  def test_sanitize_for_log_caps_and_flattens
+    assert_equal "none", RaftNodeServer.sanitize_for_log(nil)
+    assert_equal "none", RaftNodeServer.sanitize_for_log("")
+    cleaned = RaftNodeServer.sanitize_for_log("a\nb\tc")
+    assert_equal "a b c", cleaned
+    assert_equal 64, RaftNodeServer.sanitize_for_log("x" * 200).size
+  end
+end
+
 class ClientApiConnectionErrorLoggingTest < TPDBTest
   include ClientApiHandlersHelpers
 

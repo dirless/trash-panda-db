@@ -263,11 +263,12 @@ module TrashPandaDB::SQL
     getter journal_mode : String
     getter synchronous : String
     getter busy_timeout : Int64
+    getter statement_timeout_ms : Int64
     getter max_materialized_rows : Int64
     getter max_materialized_bytes : Int64
     def initialize(@tables, @last_insert_rowid, @indexes, @col_indexes, @savepoint_name : String? = nil,
                    @user_version : Int64 = 0_i64, @application_id : Int32 = 0_i32, @schema_version : Int32 = 0_i32,
-                   @foreign_keys : Bool = false, @journal_mode : String = "delete", @synchronous : String = "full", @busy_timeout : Int64 = 0_i64,
+                   @foreign_keys : Bool = false, @journal_mode : String = "delete", @synchronous : String = "full", @busy_timeout : Int64 = 0_i64, @statement_timeout_ms : Int64 = 0_i64,
                    @max_materialized_rows : Int64 = 1_000_000_i64, @max_materialized_bytes : Int64 = 256_000_000_i64); end
   end
 
@@ -308,6 +309,9 @@ module TrashPandaDB::SQL
     @journal_mode : String
     @synchronous : String
     @busy_timeout : Int64
+    @statement_timeout_ms : Int64
+    @stmt_deadline : Time::Instant?
+    @stmt_scan_ticks : Int64
     @max_materialized_rows : Int64
     @max_materialized_bytes : Int64
     @mat_rows : Int64
@@ -357,6 +361,9 @@ module TrashPandaDB::SQL
       @journal_mode = "delete"
       @synchronous = "full"
       @busy_timeout = 0_i64
+      @statement_timeout_ms = 0_i64
+      @stmt_deadline = nil
+      @stmt_scan_ticks = 0_i64
       @max_materialized_rows = DEFAULT_MAX_MATERIALIZED_ROWS
       @max_materialized_bytes = DEFAULT_MAX_MATERIALIZED_BYTES
       @mat_rows = 0_i64
@@ -648,6 +655,7 @@ module TrashPandaDB::SQL
     # names the site ("join", "recursive CTE", ...) for the message.
     private def charge_materialization!(n : Int64, context : String, sample : Row? = nil) : Nil
       return if n <= 0
+      check_statement_deadline!
       if @max_materialized_rows > 0 && @mat_rows + n > @max_materialized_rows
         raise DB::Error.new("#{context} exceeded maximum materialized rows (#{@max_materialized_rows})")
       end
@@ -662,10 +670,48 @@ module TrashPandaDB::SQL
       nil
     end
 
+    # S-07 (#245): wall-clock guard for the residual the Q-02
+    # materialization budget cannot see — a long *single-table* scan
+    # (bt.scan + WHERE eval per row, no join/CTE charge site) runs under
+    # the global execution mutex, so one expensive statement starves
+    # every other client. When a statement deadline is armed it is
+    # checked here (every materialization charge, i.e. every join/CTE
+    # row) and, for plain scans that charge nothing, every 1024 rows via
+    # charge_scan_tick!. The scan tick counter is only consulted when a
+    # deadline is armed, so the default (0 = disabled, the embedded
+    # default) costs one nil check per 1024-row tick. The standalone
+    # server arms CLIENT_STATEMENT_TIMEOUT_MS (30 s, inside the 45 s
+    # handling budget) via the setter below / PRAGMA statement_timeout;
+    # a trip raises DB::Error, so statement atomicity rolls back any
+    # partial writes and the mutex is released promptly.
+    private def check_statement_deadline! : Nil
+      if (deadline = @stmt_deadline) && Time.instant > deadline
+        raise DB::Error.new("statement timeout exceeded")
+      end
+      nil
+    end
+
+    private def charge_scan_tick! : Nil
+      if @stmt_deadline
+        @stmt_scan_ticks += 1
+        check_statement_deadline! if (@stmt_scan_ticks & 1023) == 0
+      end
+      nil
+    end
+
     # Charge a single row one at a time (join expansion, so the budget
     # trips mid-scan instead of after the full cross-product exists).
     private def charge_one_row!(row : Row, context : String) : Nil
       charge_materialization!(1_i64, context, row)
+      nil
+    end
+
+    # S-07 (#245): arm/disarm the per-statement wall-clock deadline
+    # (milliseconds; 0 disables). The standalone server sets this once
+    # at startup; embedded users may use PRAGMA statement_timeout.
+    def statement_timeout_ms=(ms : Int64) : Nil
+      raise DB::Error.new("invalid value for statement_timeout: #{ms}") if ms < 0
+      @statement_timeout_ms = ms
       nil
     end
 
@@ -728,12 +774,17 @@ module TrashPandaDB::SQL
             saved_busy_timeout = @busy_timeout
             @pager.push_savepoint(sp_name)
             statement_savepoint = {sp_name, snap, saved_user_version, saved_application_id, saved_schema_version, saved_foreign_keys,
-                                   saved_journal_mode, saved_synchronous, saved_busy_timeout, @max_materialized_rows, @max_materialized_bytes}
+                                   saved_journal_mode, saved_synchronous, saved_busy_timeout, @max_materialized_rows, @max_materialized_bytes, @statement_timeout_ms}
           end
           begin
             # Q-02: fresh materialization budget per top-level statement.
             @mat_rows = 0_i64
             @mat_bytes = 0_i64
+            # S-07 (#245): arm the wall-clock deadline for this statement
+            # (0 disables). Cleared in the ensure below so a deadline can
+            # never leak into a later statement or a nested execute.
+            @stmt_scan_ticks = 0_i64
+            @stmt_deadline = @statement_timeout_ms > 0 ? Time.instant + @statement_timeout_ms.milliseconds : nil
             result = exec_stmt(stmt, binder, committed_only)
             if sp = statement_savepoint
               @pager.release_savepoint(sp[0])
@@ -760,6 +811,7 @@ module TrashPandaDB::SQL
                 @busy_timeout = sp[8]
                 @max_materialized_rows = sp[9]
                 @max_materialized_bytes = sp[10]
+                @statement_timeout_ms = sp[11]
                 @pager.user_version = @user_version
                 @pager.application_id = @application_id
                 @pager.schema_version = @schema_version
@@ -779,6 +831,7 @@ module TrashPandaDB::SQL
           end
         ensure
           @committed_only_view = false
+          @stmt_deadline = nil
         end
         # Track raw SQL transaction ownership by fiber (managed txns use perform_begin_transaction).
         case stmt
@@ -1694,6 +1747,7 @@ module TrashPandaDB::SQL
     #   journal_mode          get/set (session state; accepted values lowercased)
     #   synchronous           get/set NORMAL|FULL|OFF|EXTRA|0..3 (session state)
     #   busy_timeout          get/set integer ms (session state)
+    #   statement_timeout     get/set ms per statement (S-07; 0 = no deadline)
     #   max_materialized_rows get/set rows per statement (Q-02 budget; 0 = unlimited)
     #   max_materialized_bytes get/set estimated bytes per statement (Q-02; 0 = unlimited)
     #   quick_check/integrity_check  -> "ok"
@@ -1787,6 +1841,13 @@ module TrashPandaDB::SQL
           @busy_timeout = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA busy_timeout: #{arg}")
         end
         QueryResult.new(["timeout"], [[@busy_timeout.as(Value)]])
+      when "statement_timeout"
+        if arg
+          v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA statement_timeout: #{arg}")
+          raise DB::Error.new("invalid value for PRAGMA statement_timeout: #{arg}") if v < 0
+          @statement_timeout_ms = v
+        end
+        QueryResult.new(["statement_timeout"], [[@statement_timeout_ms.as(Value)]])
       when "max_materialized_rows"
         if arg
           v = arg.to_i64? || raise DB::Error.new("invalid value for PRAGMA max_materialized_rows: #{arg}")
@@ -2934,6 +2995,7 @@ module TrashPandaDB::SQL
         if aggregate_query?(stmt)
           all_rows = [] of Row
           bt.scan do |_, v|
+            charge_scan_tick!
             r = codec.decode(v)
             next if (w = stmt.where_expr) && !truthy?(eval_expr(w, r, schema, binder))
             all_rows << r
@@ -3033,6 +3095,7 @@ module TrashPandaDB::SQL
           end
         else
           bt.scan do |_k, v|
+            charge_scan_tick!
             row = codec.decode(v)
             if where = stmt.where_expr
               next unless truthy?(eval_expr(where, row, schema, binder))
