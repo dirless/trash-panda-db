@@ -96,6 +96,31 @@ module TrashPandaDB::Storage
   # replay stops at the first such frame instead of trusting it.
   WAL_MAX_PAGE_NO = 0x00FF_FFFF_u32
 
+  # Maximum assembled catalog content (page 1 body + continuation chain) a
+  # load will buffer in memory (D-02).  64 MiB is far past any real schema —
+  # a catalog page holds ~4 KiB, so this allows ~16k continuation pages —
+  # while a corrupt/self-referential chain can no longer force a
+  # page_count-sized (64 GiB-class) allocation on every open.
+  MAX_CATALOG_BYTES = 64_i64 * 1024 * 1024
+
+  # Maximum WAL bytes replay will stage into RAM on open (D-03).  In normal
+  # operation the WAL is checkpointed on every commit (see AGENTS.md; the
+  # pager retains frames in the WAL only below WAL_AUTO_CHECKPOINT_BYTES),
+  # so on-disk WAL at open is crash residue and should stay tiny.  1 GiB of
+  # frames (~262k pages) is a generous crash-recovery bound, yet a forged
+  # legacy (v<=3, no-checksum) WAL can no longer OOM the process by simply
+  # being opened.  Past the bound replay raises instead of staging more.
+  WAL_MAX_REPLAY_BYTES = 1_i64 * 1024 * 1024 * 1024
+
+  # v1 (JSON) migration size ceiling (D-04): the long-standing
+  # 1,000,000-page resource limit plus slack for header/page padding.
+  # Checked via stat before the file is read into memory.
+  V1_MAX_FILE_SIZE = DB_HEADER_SIZE.to_i64 + 1_000_000_i64 * PAGE_SIZE.to_i64
+  # Slack on top of V1_MAX_FILE_SIZE still refused pre-read when a v1 WAL is
+  # present: the main file itself must fit the page limit (the WAL overlays
+  # pages, it does not extend the main file beyond the limit).
+  V1_MAX_WAL_SIZE = 1_000_000_i64 * (PAGE_SIZE.to_i64 + 8_i64) + 32_i64
+
   # Auto-checkpoint threshold: once the WAL file grows past this many bytes
   # (1 MiB ~= 250 frames), Pager#commit merges it into the main DB file and
   # truncates it. Below it, committed frames stay in the WAL and are replayed

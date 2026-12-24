@@ -318,6 +318,15 @@ module TrashPandaDB::Storage
 
       loop do
         frame_start = f.pos
+        # D-03: bound total replayed bytes/pages.  Committed frames are
+        # staged whole in @committed/pending, so an unbounded WAL (forged
+        # trivially in legacy v<=3 WALs, which carry no checksum) would OOM
+        # on open; the per-frame page_no check alone allows ~64 GiB.  In
+        # normal operation the pager checkpoints on every commit, so a WAL
+        # needing replay is crash residue and stays far below this.
+        if frame_start - WAL_HEADER_SIZE.to_i64 > WAL_MAX_REPLAY_BYTES
+          raise DB::Error.new("corrupt WAL at #{@path}: replay exceeds maximum of #{WAL_MAX_REPLAY_BYTES} bytes (refusing to stage unbounded frames in memory)")
+        end
         remaining = file_size - frame_start
         frame_size = @checksummed ? WAL_FRAME_SIZE : WAL_LEGACY_FRAME_SIZE
         break if remaining < frame_size.to_i64

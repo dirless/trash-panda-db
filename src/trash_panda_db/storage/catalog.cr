@@ -292,9 +292,15 @@ module TrashPandaDB::Storage
       has_counts = page[14] == 1_u8
       first_error : DB::Error? = nil
       [nil, false, true].each do |force|
-        # Assemble full content from page 1 + continuation chain.
+        # Assemble full content from page 1 + continuation chain, capped at
+        # MAX_CATALOG_BYTES (D-02): the only prior bound was page_count, so a
+        # corrupt chain could buffer up to WAL_MAX_PAGE_NO pages (~64 GiB) on
+        # every open (and up to three times via the layout-probe loop).
         content = IO::Memory.new
         content.write(page[16, page.size - 16])
+        if content.size.to_i64 > MAX_CATALOG_BYTES
+          raise corrupt("assembled catalog exceeds maximum size of #{MAX_CATALOG_BYTES} bytes")
+        end
         seen_pages = Set(UInt32).new
         seen_pages << CATALOG_PAGE
         np = next_np
@@ -304,6 +310,9 @@ module TrashPandaDB::Storage
           cont = pager.read_page(np)
           cont_next, cont_off = decode_cont_header(cont, np, pager, force)
           content.write(cont[cont_off, cont.size - cont_off])
+          if content.size.to_i64 > MAX_CATALOG_BYTES
+            raise corrupt("assembled catalog exceeds maximum size of #{MAX_CATALOG_BYTES} bytes")
+          end
           np = cont_next
         end
         content.rewind

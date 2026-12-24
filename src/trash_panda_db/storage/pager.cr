@@ -666,6 +666,16 @@ module TrashPandaDB::Storage
 
       @page_count = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_PGCOUNT_OFFSET, 4])
       @page_count = 1_u32 if @page_count < 1  # page 1 is reserved for the catalog
+      # D-05: range-check the header page_count.  Any UInt32 was accepted
+      # before, so 0xFFFFFFFF made ensure_file_capacity extend the file to
+      # ~17.6 TB on the next header-only checkpoint.  Reject counts past
+      # WAL_MAX_PAGE_NO outright; counts merely ahead of the file itself
+      # are the legitimate allocated-but-unwritten tail (and WAL-overlay
+      # pages), so those clamp to what file+WAL can actually back rather
+      # than trusting the header — see the file-size clamp after replay.
+      if @page_count > WAL_MAX_PAGE_NO
+        raise DB::Error.new("corrupt database file: header page_count #{@page_count} exceeds maximum #{WAL_MAX_PAGE_NO}")
+      end
       @free_list_head = IO::ByteFormat::LittleEndian.decode(UInt32, buf[DB_FREELIST_OFFSET, 4])
       @user_version = IO::ByteFormat::LittleEndian.decode(Int64, buf[DB_USER_VERSION_OFFSET, 8])
       @application_id = IO::ByteFormat::LittleEndian.decode(Int32, buf[DB_APPLICATION_ID_OFFSET, 4])
@@ -687,7 +697,11 @@ module TrashPandaDB::Storage
       # Legacy WALs (no tagged sentinel) skip this and keep the frame/header
       # reconciliation that follows.
       if st = @wal.committed_state
-        @page_count = st[0] if st[0] > @page_count
+        # Same clamp as the header/frame bumps above (D-05): replay already
+        # validates the sentinel to 1..WAL_MAX_PAGE_NO, but hold the
+        # invariant locally so a future replay change cannot reopen it.
+        bump = st[0] > WAL_MAX_PAGE_NO ? WAL_MAX_PAGE_NO : st[0]
+        @page_count = bump if bump > @page_count
         @free_list_head = st[1]
       end
       if hs = @wal.committed_header
@@ -729,6 +743,25 @@ module TrashPandaDB::Storage
       @committed_application_id = @application_id
       @committed_schema_version = @schema_version
       @committed_effective_version = @effective_version
+      # D-05 file-size cross-check: the header is only a checkpoint-time
+      # cache, and pages past EOF are the legitimate allocated-but-unwritten
+      # tail (they read as zeroes), so a header count ahead of the file is
+      # clamped — never trusted — to what file+WAL actually back.  The WAL
+      # sentinel is authoritative for its transaction's allocations, so its
+      # (already range-validated) count is exempt: a sentinel-only commit
+      # legitimately claims pages no frame or file byte records yet.
+      # A header-only count past WAL_MAX_PAGE_NO was already rejected above;
+      # clamping here keeps ensure_file_capacity from being able to extend
+      # the file by more than the pages the file/WAL demonstrably hold.
+      unless @wal.committed_state
+        backed = ((f.size - DB_HEADER_SIZE.to_i64 + PAGE_SIZE.to_i64 - 1) // PAGE_SIZE.to_i64)
+        backed = 0_i64 if backed < 0
+        wal_high = @wal.committed.keys.max? || 0_u32
+        backed = wal_high.to_i64 if wal_high.to_i64 > backed
+        clamped = [backed, 1_i64].max.to_u32
+        @page_count = clamped if @page_count > clamped
+        @committed_page_count = @page_count
+      end
       # deferred free-chain validation (see allocate/free)
       # Baseline for header_dirty?: the values just read are already on
       # disk, except page_count/free_list_head may have been raised from

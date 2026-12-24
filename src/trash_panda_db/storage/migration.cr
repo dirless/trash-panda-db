@@ -47,6 +47,23 @@ module TrashPandaDB::Storage
         Durability.fsync_dir(path)
       end
 
+      # D-04: probe the header (12 bytes) first, then stat-reject oversized
+      # main/WAL files before File.read pulls either into memory.  The
+      # 1,000,000-page limit used to be checked only after the whole file
+      # was already in RAM.
+      unless v1_file?(path)
+        # Preserve read_v1_payload's specific refusal messages for the
+        # common non-v1 cases (bad magic / wrong version / too short):
+        # it raises for each of them before reading any page payload.
+        _page_count, payload = read_v1_payload(path)
+      end
+      if (sz = File.size(path)) > V1_MAX_FILE_SIZE
+        raise DB::Error.new("corrupt v1 file: file size #{sz} exceeds maximum of #{V1_MAX_FILE_SIZE} bytes (1,000,000 pages plus header)")
+      end
+      if File.exists?(wal_path) && !File.directory?(wal_path) && (wsz = File.size(wal_path)) > V1_MAX_WAL_SIZE
+        raise DB::Error.new("corrupt v1 WAL: file size #{wsz} exceeds maximum of #{V1_MAX_WAL_SIZE} bytes")
+      end
+
       _page_count, payload = read_v1_payload(path)
       parsed = parse_v1_payload(payload)
 

@@ -118,6 +118,8 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
   # Boundary of the new rule: only a page that starts *inside* the file and
   # cannot be read in full is treated as truncation. A page starting exactly at
   # EOF is indistinguishable from an unwritten page, so it still zero-fills.
+  # D-05 clamps the header page_count to what the file actually backs on open,
+  # so the truncated-away pages 3..4 are no longer claimed at all.
   def test_page_starting_exactly_at_eof_reads_as_zeros
     with_tmp_path do |path|
       pager = TrashPandaDB::Storage::Pager.new(path)
@@ -127,7 +129,7 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
       File.open(path, "r+b") { |f| f.truncate(HDR + 2 * PAGE_SIZE) }
 
       pager2 = TrashPandaDB::Storage::Pager.new(path)
-      assert_equal 4_u32, pager2.page_count
+      assert_equal 2_u32, pager2.page_count
       assert pager2.read_page(3_u32).all?(&.zero?)
       assert pager2.read_page(4_u32).all?(&.zero?)
       assert_equal 0x11_u8, pager2.read_page(1_u32)[0]
@@ -424,8 +426,12 @@ class TrashPandaDBStoragePagerCorruptionTest < TPDBTest
         f.write(buf)
       end
 
+      # D-05: a header claiming WAL_MAX_PAGE_NO pages on a header-only file
+      # is clamped to the pages the file backs (1), so allocation is no
+      # longer refused at a phantom limit the file never held.
       pager = TrashPandaDB::Storage::Pager.new(path)
-      assert_raises_matching(DB::Error, /page limit/) { pager.allocate_page }
+      assert_equal 1_u32, pager.page_count
+      pager.allocate_page
       assert_raises_matching(DB::Error, /exceeds maximum/) do
         pager.write_page(TrashPandaDB::Storage::WAL_MAX_PAGE_NO + 1, Bytes.new(PAGE_SIZE))
       end
