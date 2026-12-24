@@ -145,8 +145,12 @@ podman run -e TPDB_REPLICATION_KEY trash-panda-raft \
 
 Each Raft message is sealed with ChaCha20-Poly1305 AEAD using a fresh random 12-byte
 nonce (wire format: `nonce[12] || ciphertext || tag[16]`). If the key is unset, RPC
-traffic is sent unencrypted — this is fine on a trusted private network but not over
-the public internet.
+traffic is sent unencrypted. The standalone server refuses to start with a plaintext
+Raft listener on a non-loopback address (the default `0.0.0.0:9001` included) unless
+`--insecure-raft` is passed explicitly; loopback binds (e.g. `--raft 127.0.0.1:9001`)
+may run plaintext without a key. An empty `TPDB_REPLICATION_KEY` is a startup error,
+not a silent plaintext fallback. Running plaintext is fine on a trusted private
+network but not over the public internet.
 
 `hammer.cr` (the load-test harness — see [Testing § Load Testing](#load-testing)) can
 generate and wire up a key automatically via its own `--encrypt` / `--key` flags.

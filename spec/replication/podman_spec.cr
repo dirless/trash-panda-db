@@ -248,6 +248,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
       "--raft 0.0.0.0:#{RAFT_PORT}",
       "--client 0.0.0.0:#{CLIENT_PORT}",
       "--data-dir /data",
+      "--insecure-raft",
       peer_args,
       client_peer_args,
     ].join(" ")

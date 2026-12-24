@@ -2887,17 +2887,19 @@ class RaftNodeReviewFixesProtocolTest < TPDBTest
     assert_equal 1_i64, node.query("SELECT COUNT(*) FROM t").rows.first.first
   end
 
-  # R-13: an empty TPDB_REPLICATION_KEY must mean "unencrypted", not a crash.
-  def test_empty_replication_key_env_does_not_crash_construction
+  # R-13 (relaxed by R-02/#209): an empty TPDB_REPLICATION_KEY used to crash
+  # the pre-R-13 build, then silently meant "unencrypted". It is now a clear
+  # construction error — unset the variable for (loopback) plaintext instead.
+  # The standalone server accepts an empty key only behind --insecure-raft,
+  # which unsets it before constructing the node (see trashpandadb.cr).
+  def test_empty_replication_key_env_is_a_construction_error
     old = ENV["TPDB_REPLICATION_KEY"]?
     begin
       ENV["TPDB_REPLICATION_KEY"] = ""
       db = TrashPandaDB::SQL::Database.new
-      node = track(RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db))
-      node.start
-      assert wait_role(node, Role::Leader, 5000)
-      node.propose("CREATE TABLE k (x INTEGER)")
-      assert_equal 0_i64, node.query("SELECT COUNT(*) FROM k").rows.first.first
+      assert_raises_matching(ArgumentError, /TPDB_REPLICATION_KEY is set but empty/) do
+        RaftNode.new("n1", "127.0.0.1:#{find_free_port}", [] of String, sql_db: db)
+      end
     ensure
       if old
         ENV["TPDB_REPLICATION_KEY"] = old

@@ -71,6 +71,14 @@ class TrashPandaDbParseConfigTest < TPDBTest
     assert_nil cfg.data_dir
     assert_nil cfg.join_addr
     refute cfg.joining?
+    refute cfg.insecure_raft
+  end
+
+  def test_insecure_raft_flag_parses
+    cfg = run_with_clean_env(
+      ["--node-id", "n9", "--raft", "0.0.0.0:9001", "--client", "127.0.0.1:9002", "--insecure-raft"],
+      {} of String => String)
+    assert cfg.insecure_raft
   end
 
   def test_flags_override_env
@@ -182,6 +190,7 @@ class TrashPandaDbParseConfigTest < TPDBTest
     assert_includes banner, "--dns-peers"
     assert_includes banner, "--join"
     assert_includes banner, "--data-dir"
+    assert_includes banner, "--insecure-raft"
   end
 end
 

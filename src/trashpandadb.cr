@@ -66,6 +66,7 @@ module RaftNodeServer
   end
 
   CLIENT_TOKEN_ENV = "TPDB_CLIENT_TOKEN"
+  REPLICATION_KEY_ENV = "TPDB_REPLICATION_KEY"
 
   # Destination for client-connection error logs; the supported seam for specs
   # (and embedders) to capture what a dropped connection reported. Production
@@ -230,6 +231,41 @@ module RaftNodeServer
   # address requires TPDB_CLIENT_TOKEN.
   def self.unauthenticated_client_bind?(addr : String, token : String?) : Bool
     token.nil? && client_bind_is_exposed?(addr)
+  end
+
+  # The Raft RPC port can execute replicated SQL and rewrite membership, so
+  # plaintext Raft (no TPDB_REPLICATION_KEY) is only allowed on a loopback
+  # bind or behind the explicit --insecure-raft opt-in (issue #209 / R-02,
+  # mirroring the client-plane guard above). An unset key and a valid key are
+  # both decided here; an empty key is never silently accepted as plaintext
+  # (see validate_replication_key!).
+  def self.raft_bind_requires_encryption?(raft_addr : String, replication_key : String?, insecure_raft : Bool) : Bool
+    return false if insecure_raft
+    # An empty key is not a configured key (validate_replication_key!
+    # rejects it outright in run()); treat it like unset here.
+    return client_bind_is_exposed?(raft_addr) if replication_key.nil? || replication_key.empty?
+    false
+  end
+
+  # Validates a configured replication key before RaftNode is constructed.
+  # Raises ArgumentError for an empty or malformed key. An unset key (nil)
+  # is valid here; whether plaintext is then allowed depends on the bind
+  # address and --insecure-raft (see raft_bind_requires_encryption?).
+  def self.validate_replication_key!(replication_key : String?) : Nil
+    return if replication_key.nil?
+    if replication_key.empty?
+      raise ArgumentError.new(
+        "#{REPLICATION_KEY_ENV} is set but empty; unset it to run plaintext " \
+        "(loopback or --insecure-raft only) or set a 64-char hex key"
+      )
+    end
+    # Cipher.from_hex raises ArgumentError on wrong length / non-hex input.
+    TrashPandaDB::Replication::Cipher.from_hex(replication_key)
+    nil
+  end
+
+  def self.replication_key : String?
+    ENV[REPLICATION_KEY_ENV]?
   end
 
   # Parses HOST:PORT, accepting a bracketed IPv6 literal ([::1]:9001).
@@ -822,7 +858,8 @@ module RaftNodeServer
     peers : Array(String),
     client_peers : Hash(String, String),
     data_dir : String?,
-    join_addr : String? do
+    join_addr : String?,
+    insecure_raft : Bool = false do
     def joining? : Bool
       !join_addr.nil?
     end
@@ -832,7 +869,7 @@ module RaftNodeServer
     "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
     "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
     "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
-    "[--join HOST:PORT] [--data-dir DIR]\n" \
+    "[--join HOST:PORT] [--data-dir DIR] [--insecure-raft]\n" \
     "       trashpandadb migrate <path>     Migrate a v1 (JSON) database file to the current format"
   end
 
@@ -878,6 +915,7 @@ module RaftNodeServer
     dns_client_port = env_int("DNS_CLIENT_PORT", 9002)
     dns_min_cluster_size = env_int("DNS_MINIMUM_CLUSTER_SIZE", 3)
     join_addr       = nil.as(String?)
+    insecure_raft   = false
 
     OptionParser.parse(argv) do |opts|
       opts.banner = parse_config_banner
@@ -894,6 +932,8 @@ module RaftNodeServer
               "A record resolves to fewer IPs")                                               { |v| dns_min_cluster_size = parse_int_option("--dns-minimum-cluster-size", v, 1) }
       opts.on("--join ADDR",           "Join an existing cluster via its client API address") { |v| join_addr = v }
       opts.on("--data-dir DIR",        "Persistent data directory")                           { |v| data_dir = v }
+      opts.on("--insecure-raft",       "Allow plaintext Raft RPC on a non-loopback bind " \
+                                      "(requires no #{REPLICATION_KEY_ENV}; loopback plaintext is always allowed)") { insecure_raft = true }
       opts.on("-h", "--help",          "Show help")                                           { puts opts; exit }
     end
 
@@ -934,7 +974,7 @@ module RaftNodeServer
       exit 1
     end
 
-    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr)
+    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr, insecure_raft)
   end
 
   def self.run(argv : Array(String))
@@ -952,6 +992,31 @@ module RaftNodeServer
     data_dir = config.data_dir
     join_addr = config.join_addr
     joining = config.joining?
+    insecure_raft = config.insecure_raft
+    # R-02 (issue #209): refuse a plaintext Raft listener on a non-loopback
+    # bind. The gate lives at server startup, not in RaftNode.new, so
+    # in-process/embedded construction on loopback (specs, drivers) keeps
+    # working with no key; only the standalone binary's exposed bind is
+    # refused. An empty TPDB_REPLICATION_KEY is an error here even on
+    # loopback unless --insecure-raft was given explicitly.
+    if insecure_raft
+      # --insecure-raft is the explicit opt-in to plaintext; an empty key
+      # left in the environment must not then crash RaftNode.new.
+      ENV.delete(REPLICATION_KEY_ENV) if replication_key.try(&.empty?)
+    else
+      begin
+        validate_replication_key!(replication_key)
+      rescue error : ArgumentError
+        STDERR.puts "ERROR: #{error.message}"
+        exit 1
+      end
+    end
+    if raft_bind_requires_encryption?(raft_addr, replication_key, insecure_raft)
+      STDERR.puts "ERROR: refusing to expose unencrypted Raft RPC on #{raft_addr}; " \
+                  "set #{REPLICATION_KEY_ENV} (64 hex chars) or bind a loopback --raft address " \
+                  "or pass --insecure-raft"
+      exit 1
+    end
     if unauthenticated_client_bind?(client_addr, client_token)
       STDERR.puts "ERROR: refusing to expose the unauthenticated client API on #{client_addr}; " \
                   "set #{CLIENT_TOKEN_ENV} or bind a loopback --client address"

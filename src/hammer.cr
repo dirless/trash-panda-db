@@ -225,13 +225,16 @@ if using_podman
     peer_args        = my_peers.map { |s| "--peer #{s}" }.join(" ")
     client_peer_args = my_client_peers.map { |s| "--client-peer #{s}" }.join(" ")
     volume_args = ""
-    extra_args  = ""
+    # R-02 (#209): the standalone server refuses plaintext Raft on the
+    # non-loopback 0.0.0.0 bind below unless a key is configured or
+    # --insecure-raft is passed explicitly.
+    extra_args  = replication_key ? "" : "--insecure-raft"
     if persistent
       data_dir = "/tmp/raft-data-#{suffix}-n#{i + 1}"
       Dir.mkdir_p(data_dir)
       data_dirs[i] = data_dir
       volume_args = "-v #{data_dir}:/data:Z"
-      extra_args  = "--data-dir /data"
+      extra_args = "#{extra_args} --data-dir /data".strip
     end
     env_args = env_file_written ? "--env-file #{env_file}" : ""
     cmd = "podman run -d --name #{cname} --hostname #{cname} " \

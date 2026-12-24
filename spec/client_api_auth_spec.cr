@@ -508,4 +508,36 @@ class ClientApiExposurePolicyTest < TPDBTest
     assert RaftNodeServer.unauthenticated_client_bind?("10.0.0.2:9002", nil)
     refute RaftNodeServer.unauthenticated_client_bind?("0.0.0.0:9002", "secret")
   end
+
+  # R-02 (#209): plaintext Raft is refused on non-loopback binds unless a
+  # replication key is configured or --insecure-raft was passed explicitly.
+  def test_plaintext_raft_refused_on_non_loopback_without_key_or_flag
+    valid_key = "cd" * 32
+    assert RaftNodeServer.raft_bind_requires_encryption?("0.0.0.0:9001", nil, false)
+    assert RaftNodeServer.raft_bind_requires_encryption?("[::]:9001", nil, false)
+    assert RaftNodeServer.raft_bind_requires_encryption?("10.0.0.2:9001", nil, false)
+    # An empty key is not a configured key either; run() rejects it
+    # separately via validate_replication_key! (see below) before this gate.
+    assert RaftNodeServer.raft_bind_requires_encryption?("0.0.0.0:9001", "", false)
+    # Loopback plaintext is allowed without a key.
+    refute RaftNodeServer.raft_bind_requires_encryption?("127.0.0.1:9001", nil, false)
+    refute RaftNodeServer.raft_bind_requires_encryption?("[::1]:9001", nil, false)
+    refute RaftNodeServer.raft_bind_requires_encryption?("localhost:9001", nil, false)
+    # A configured (non-empty) key satisfies the requirement on any bind.
+    refute RaftNodeServer.raft_bind_requires_encryption?("0.0.0.0:9001", valid_key, false)
+    # --insecure-raft is the explicit opt-out on any bind.
+    refute RaftNodeServer.raft_bind_requires_encryption?("0.0.0.0:9001", nil, true)
+    refute RaftNodeServer.raft_bind_requires_encryption?("10.0.0.2:9001", nil, true)
+  end
+
+  def test_validate_replication_key_rejects_empty_and_malformed_keys
+    assert_raises_matching(ArgumentError, /TPDB_REPLICATION_KEY is set but empty/) do
+      RaftNodeServer.validate_replication_key!("")
+    end
+    assert_raises(ArgumentError) { RaftNodeServer.validate_replication_key!("short") }
+    assert_raises(ArgumentError) { RaftNodeServer.validate_replication_key!("zz" * 32) }
+    # Unset and valid 64-char hex keys pass.
+    RaftNodeServer.validate_replication_key!(nil)
+    RaftNodeServer.validate_replication_key!("cd" * 32)
+  end
 end

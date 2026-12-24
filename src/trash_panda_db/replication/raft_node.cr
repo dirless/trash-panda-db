@@ -336,7 +336,20 @@ module TrashPandaDB::Replication
       @cipher = if c = cipher
         c
       elsif key = ENV["TPDB_REPLICATION_KEY"]?
-        key.empty? ? nil : Cipher.from_hex(key)
+        if key.empty?
+          # R-02 (issue #209): an empty key must not silently mean plaintext.
+          # Previously this crashed the old (pre-R-13) build and was relaxed
+          # to a silent plaintext fallback; now it is a clear error. The
+          # standalone server accepts an empty key only behind its explicit
+          # --insecure-raft opt-in, which unsets the variable before
+          # constructing the node. Loopback-only embedded use should unset
+          # the variable instead of setting it empty.
+          raise ArgumentError.new(
+            "TPDB_REPLICATION_KEY is set but empty; unset it to run plaintext " \
+            "or set a 64-char hex key"
+          )
+        end
+        Cipher.from_hex(key)
       end
       @peers = parse_peers(peers)
       @client_peers = client_peers.dup
