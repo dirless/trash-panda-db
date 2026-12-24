@@ -89,10 +89,18 @@ module TrashPandaDB::Replication
   # leaves generous headroom over both while bounding memory a hostile peer
   # can force before a newline. Encrypted lines are base64 ciphertext, at
   # most ~4/3 of the framed cap, well under this bound. Replies are small
-  # acks, but use the framed cap (16 MiB) to mirror read_frame_from_socket.
+  # acks, but use MAX_FRAME_SIZE to mirror read_frame_from_socket.
   private MAX_LINE_SIZE          = 4 * 1024 * 1024
   private MAX_REPLY_LINE_SIZE    = 16_777_215
   private TRANSACTION_CONTROL_RE = /\A(?:\s|--[^\n]*(?:\n|\z)|\/\*.*?\*\/)*(?:begin(?:\s+transaction)?|commit(?:\s+transaction)?|rollback(?:\s+transaction|\s+to\s+(?:savepoint\s+)?\w+)?|savepoint\s+\w+|release\s+(?:savepoint\s+)?\w+)\b/im
+  # R-04 (#211) defense in depth: upper bound for a replicated SQL payload
+  # accepted at apply time. A legitimate leader never replicates more than
+  # MAX_BATCH_BYTES in one RPC (sender-side cap at raft_node.cr
+  # replicate_to_inner), and the client propose path builds entries from a
+  # single statement (+ inlined args), so 3 MiB is generous headroom over
+  # any legitimate entry while bounding the token/lex work apply does on
+  # an attacker-shaped entry. Mirrors MAX_BATCH_BYTES deliberately.
+  private MAX_REPLICATED_SQL_BYTES = 3 * 1024 * 1024
 
   class LineTooLong < Exception
     def initialize(limit : Int32)
@@ -238,8 +246,13 @@ module TrashPandaDB::Replication
   # One persistent framed connection to a peer, carrying sequential
   # AppendEntries RPCs. `mu` serializes the single in-flight request, so
   # request/response correlation needs no ids: a reply always belongs to
-  # the request the lock holder just wrote. `legacy` is set once this
-  # connection falls back to one-shot line mode (see send_append_entries).
+  # the request the lock holder just wrote. R-10 (#220): the pairing is
+  # strict -- framed_rpc reads exactly one frame under the lock and raises
+  # (dropping the connection) if a second reply frame is already queued,
+  # and each call site asserts the reply's type via expect_reply_type, so
+  # premature/extra/wrong-shaped frames cannot be applied to a later
+  # request. `legacy` is set once this connection falls back to one-shot
+  # line mode (see send_append_entries).
   class PeerConnection
     getter sock : TCPSocket
     getter mu : Mutex
@@ -421,7 +434,8 @@ module TrashPandaDB::Replication
       @sql_db : SQL::Database = SQL::Database.new,
       data_dir : String? = nil,
       joining : Bool = false,
-      cipher : Cipher? = nil
+      cipher : Cipher? = nil,
+      connection_total_timeout : Time::Span = CONNECTION_TOTAL_TIMEOUT
     )
       @cipher = if c = cipher
         c
@@ -1147,6 +1161,29 @@ module TrashPandaDB::Replication
 
     # ── Election ──────────────────────────────────────────────────────────────
 
+    # R-10 (#220): parse a peer reply through Replication.parse_message and
+    # assert the expected reply type before ANY field is trusted. Wire
+    # replies have carried the `type` discriminator since the earliest
+    # builds (every reply is emitted via to_wire on both the framed and
+    # legacy-line paths), so a legacy peer still passes while a
+    # wrong-shape/unparseable reply returns nil and the caller takes its
+    # existing no-reply/error path — its term is never adopted (no
+    # step-down), its vote is never counted, and its success/match/commit
+    # or conflict hints are never applied. A mismatch is logged once at the
+    # point of rejection (never the raw wire: it may carry SQL payloads).
+    # This is deliberately NOT queued behind @mu by callers that parse
+    # before locking; logging here is lock-free (single puts to @log_io).
+    private def expect_reply_type(raw : String, expected : String, klass : T.class) : T? forall T
+      parsed = Replication.parse_message(raw)
+      reply = parsed.as?(T)
+      @log_io.puts "[#{@node_id}] R-10: rejecting #{parsed.class} reply (expected #{expected})" unless reply
+      reply
+    rescue ex
+      message = (ex.message || "unknown error").gsub(/[\r\n]+/, " ")
+      @log_io.puts "[#{@node_id}] R-10: rejecting unparseable #{expected} reply: #{ex.class}: #{message}"
+      nil
+    end
+
     private def start_election
       heartbeat_before = @mu.synchronize { @last_heartbeat }
       return unless request_pre_votes
@@ -1198,8 +1235,7 @@ module TrashPandaDB::Replication
         spawn do
           msg   = RequestVote.new(term, @node_id, last_idx, last_term)
             reply = send_rpc(addr, msg.to_wire)
-            if reply
-              rv = RequestVoteReply.from_json(reply)
+            if reply && (rv = expect_reply_type(reply, "RequestVoteReply", RequestVoteReply))
               @mu.synchronize do
                 # R-03 (#210): never adopt an implausible reply term.
                 if rv.term > @current_term && !implausible_term_locked?(rv.term)
@@ -1271,7 +1307,12 @@ module TrashPandaDB::Replication
       @voted_for = nil
       @role = Role::Follower
       @leader_id = nil  # cleared so forwarding doesn't attempt to route to self
-      @last_heartbeat = Time.instant
+      # R-06 (#213): deliberately NOT resetting @last_heartbeat here. Term
+      # adoption is not a heartbeat: callers that then validate the RPC
+      # (AppendEntries prev_log, InstallSnapshot chunk acceptance, a
+      # granted RequestVote) reset the timer once validation passes, and
+      # reply-handler callers (higher term in a peer reply) must not gain
+      # an election-timer reset from a bare term sighting either.
       save_persistent_state
       # This node will never commit entries from its old term -- a new
       # leader may overwrite them, and if the same node later re-wins it
@@ -1363,8 +1404,7 @@ module TrashPandaDB::Replication
         spawn do
           msg   = PreVoteRequest.new(term, @node_id, last_idx, last_term)
             reply = send_rpc(addr, msg.to_wire)
-            if reply
-              pv = PreVoteReply.from_json(reply)
+            if reply && (pv = expect_reply_type(reply, "PreVoteReply", PreVoteReply))
               if pv.term > term
                 # R-03 (#210): never adopt an implausible reply term.
                 @mu.synchronize { step_down_locked(pv.term) if pv.term > @current_term && !implausible_term_locked?(pv.term) }
@@ -1496,13 +1536,20 @@ module TrashPandaDB::Replication
         # R-03 (#210): reject implausibly high terms before adoption,
         # heartbeat/leader recognition, log mutation, or persistence.
         return AppendEntriesReply.new(@current_term, false, @log.last_index) if implausible_term_locked?(msg.term)
+        # R-06 (#213): a higher term is adopted (and persisted) here, but
+        # adoption alone must NOT reset @last_heartbeat — step_down_locked
+        # no longer touches it. The election timer resets only below,
+        # after append_entries confirms prev_log consistency, so forged
+        # heartbeats with term >= current (or failing prev_log) cannot
+        # suppress elections cluster-wide. Legitimate leader heartbeats
+        # (empty entries, matching prev_log) still succeed in
+        # append_entries and reset the timer there.
         step_down_locked(msg.term) if msg.term > @current_term
 
         if msg.term < @current_term
           return AppendEntriesReply.new(@current_term, false, @log.last_index)
         end
 
-        @last_heartbeat = Time.instant
         was_leader = @role == Role::Leader
         @role = Role::Follower
         @leader_id = msg.leader_id
@@ -1540,6 +1587,12 @@ module TrashPandaDB::Replication
                              end
           return AppendEntriesReply.new(@current_term, false, @log.last_index, conflict_index, conflict_term)
         end
+
+        # R-06 (#213): prev_log consistency passed (append_entries
+        # succeeded) — only now is this a genuine leader heartbeat/entry
+        # batch, so reset the election timer. A forged AppendEntries
+        # failing prev_log returned above without touching the timer.
+        @last_heartbeat = Time.instant
 
         # Entries at or beyond the first conflicting incoming index were
         # truncated away by append_entries. Any waiter left for them
@@ -1700,7 +1753,8 @@ module TrashPandaDB::Replication
       return unless raw
 
       begin
-        reply = AppendEntriesReply.from_json(raw)
+        reply = expect_reply_type(raw, "AppendEntriesReply", AppendEntriesReply)
+        return unless reply
         @mu.synchronize do
           # R-03 (#210): an implausible reply term is ignored entirely —
           # no step-down, no adoption, no persistence, and the (forged)
@@ -1914,7 +1968,8 @@ module TrashPandaDB::Replication
           raw = send_rpc(addr, msg.to_wire)
           next unless raw
           begin
-            reply = AppendEntriesReply.from_json(raw)
+            reply = expect_reply_type(raw, "AppendEntriesReply", AppendEntriesReply)
+            next unless reply
             # R-03 (#210): an implausible reply term must not step us down
             # (step_down_locked also refuses) nor count as an ack.
             if reply.term > term
@@ -2109,6 +2164,42 @@ module TrashPandaDB::Replication
       end
     end
 
+    # R-04 (#211) defense in depth: validate a committed entry before the
+    # apply path executes it. This is the choke point every replicated
+    # entry crosses — via apply_committed_unlocked (live replication) and
+    # via replay_committed (startup replay of a possibly poisoned
+    # historical log) — so a forged/foreign entry that slipped past the
+    # client propose path (the TRANSACTION_CONTROL_RE filter at propose,
+    # raft_node.cr) is rejected and skipped here instead of executing.
+    # Full sender authentication is R-01 (#208); this only bounds what an
+    # unauthenticated/forged entry can do once committed.
+    #
+    # Returns nil when the entry may be applied, or a reason string when
+    # it must be skipped (logged by the caller; @last_applied has already
+    # advanced past the entry, and any pending waiter is failed with the
+    # reason, so a poisoned entry neither executes nor wedges apply or
+    # startup replay). Empty/whitespace SQL is NOT rejected here: the
+    # leader's legitimate no-op entry (become_leader appends "") and
+    # empty "sql" entries are valid no-ops handled by the callers.
+    #
+    # MUST NOT be called under @mu (it only reads the entry and logs).
+    private def apply_reject_reason(entry : LogEntry) : String?
+      case entry.entry_type
+      when "sql"
+        return "entry #{entry.index} sql exceeds #{MAX_REPLICATED_SQL_BYTES} bytes (#{entry.sql.bytesize})" if entry.sql.bytesize > MAX_REPLICATED_SQL_BYTES
+        return "entry #{entry.index} sql is transaction control (rejected on apply)" if TRANSACTION_CONTROL_RE =~ entry.sql
+        nil
+      when "add"
+        nil
+      else
+        "entry #{entry.index} has unknown type #{entry.entry_type.inspect}"
+      end
+    end
+
+    private def log_apply_rejected(entry : LogEntry, reason : String) : Nil
+      @log_io.puts "[#{@node_id}] R-04: skipping committed #{entry.entry_type.inspect} entry from apply: #{reason}"
+    end
+
     private def apply_committed_unlocked
       # Loop until no more committed entries remain. This handles the case where
       # commit_index advances while we are mid-batch and notify_apply's
@@ -2157,6 +2248,31 @@ module TrashPandaDB::Replication
           @last_applied = candidate
           entry = @log.entry_at(@last_applied)
           next unless entry
+
+          # R-04 (#211): validate before executing. A rejected entry is
+          # skipped (never executed / never installs membership) after
+          # failing its pending waiter with the reason, so the client
+          # that proposed it (if any) fails fast instead of seeing a
+          # false success, and @last_applied stays past it.
+          if reason = apply_reject_reason(entry)
+            log_apply_rejected(entry, reason)
+            err = DB::Error.new(reason)
+            case entry.entry_type
+            when "sql"
+              @pending_mu.synchronize do
+                if pair = @pending.delete(@last_applied)
+                  pair[1].send(err) rescue nil
+                end
+              end
+            when "add"
+              @pending_config_mu.synchronize do
+                if removed = @pending_config.delete(@last_applied)
+                  removed[0].send(err) rescue nil
+                end
+              end
+            end
+            next
+          end
 
           case entry.entry_type
           when "sql"
@@ -2229,6 +2345,15 @@ module TrashPandaDB::Replication
         @last_applied += 1
         entry = @log.entry_at(@last_applied)
         next unless entry
+        # R-04 (#211): same validation as the live apply path. A poisoned
+        # historical entry (e.g. a transaction-control statement forged
+        # into the log before this fix) is skipped and logged — replay
+        # must not execute it, and must not crash startup: @last_applied
+        # has already advanced past it and replay continues below.
+        if reason = apply_reject_reason(entry)
+          log_apply_rejected(entry, reason)
+          next
+        end
         case entry.entry_type
         when "sql"
           next if entry.sql.empty?
@@ -2472,8 +2597,9 @@ module TrashPandaDB::Replication
           raw = send_append_entries(addr, msg.to_wire)
           return unless raw
 
+          reply = expect_reply_type(raw, "InstallSnapshotReply", InstallSnapshotReply)
+          return unless reply
           @mu.synchronize do
-            reply = InstallSnapshotReply.from_json(raw)
             # R-03 (#210): an implausible reply term is ignored entirely —
             # no step-down/adoption/persistence, and no match advance.
             if implausible_term_locked?(reply.term)
@@ -2620,7 +2746,11 @@ module TrashPandaDB::Replication
           higher_term = msg.term > @current_term
           step_down_locked(msg.term) if higher_term
 
-          @last_heartbeat = Time.instant
+          # R-06 (#213): no @last_heartbeat reset here — pre-validation the
+          # chunk may still be rejected atomically below (identity/offset/
+          # size), and a rejected transfer must not suppress elections.
+          # The timer resets only when the chunk is accepted (below), and
+          # again when the assembled snapshot installs (Phase 3).
           @role = Role::Follower
           @leader_id = msg.leader_id
           # Same-term InstallSnapshot from another leader ends this node's
@@ -2687,6 +2817,10 @@ module TrashPandaDB::Replication
 
           if accepted
             @xfer_offset = msg.offset + decoded.size.to_i64
+            # R-06 (#213): the chunk passed identity/offset/size validation
+            # and transfer progress was recorded — a genuine leader is
+            # driving this transfer, so reset the election timer.
+            @last_heartbeat = Time.instant
             {decoded, @current_term, false, false}
           else
             # Reject atomically with the validation: clear identity and drop
@@ -3084,13 +3218,66 @@ module TrashPandaDB::Replication
     # this request. Returns nil on EOF before any reply byte; raises on
     # timeout or a mid-reply drop, either of which desyncs the stream, so
     # the caller must drop the connection rather than reuse it.
+    #
+    # R-10 (#220) strict one-reply-per-request: request ids would only be
+    # cheap if every reply schema carried one — they do not — so instead
+    # the typed reply check at each call site (expect_reply_type) covers
+    # the "wrong reply to this request" case, and here a second frame
+    # already queued when the first reply is read means the peer wrote
+    # more than one reply per request: those bytes would otherwise be
+    # read as the NEXT request's reply and silently desync correlation.
+    # Raise (protocol error) so send_append_entries drops the connection
+    # and re-dials; the just-read first reply is discarded with it rather
+    # than applied to a possibly-mispaired request, mirroring the
+    # mid-reply-drop path above and costing only one heartbeat retry.
+    private EXTRA_FRAME_PEEK_TIMEOUT = 25.milliseconds
+
+    # Crystal sockets expose no ready?/peek, so framed_rpc probes with a
+    # short-timeout 1-byte read (extra_frame_queued?): a timeout means the
+    # peer sent exactly one reply (verified), while any byte read means a
+    # second frame was already queued. The probed byte belongs to that
+    # extra frame, which is a protocol error -- the caller drops the
+    # connection, so the byte never needs to be pushed back.
     private def framed_rpc(sock : TCPSocket, wire : String) : String?
       payload = encrypt_frame_bytes(wire, Cipher::DIRECTION_REQUEST)
       return nil if payload.size > MAX_FRAME_SIZE
       write_framed(sock, payload)
       raw = read_frame_from_socket(sock, nil)
       return nil unless raw
-      decrypt_frame_bytes(raw, Cipher::DIRECTION_REPLY)
+      return decrypt_frame_bytes(raw, Cipher::DIRECTION_REPLY) unless extra_frame_queued?(sock)
+      @log_io.puts "[#{@node_id}] R-10: peer sent extra framed reply (strict one-reply-per-request); dropping connection"
+      raise "peer sent extra framed reply (protocol error)"
+    end
+
+    # True when bytes are already queued/buffered on `sock` (a second
+    # reply frame was written for the request just answered). Uses a
+    # short read timeout so a clean single reply costs ~25 ms on the
+    # heartbeat path only when the peer is silent; any byte read here is
+    # a protocol error and the connection is dropped by the caller, so
+    # the consumed byte never needs to be pushed back.
+    private def extra_frame_queued?(sock : TCPSocket) : Bool
+      # Locally closed (teardown/stop raced the heartbeat): nothing is
+      # queued; the caller's drop-and-redial path handles the dead
+      # connection, and logging an R-10 protocol error here would be
+      # spurious noise for a clean shutdown.
+      return false if sock.closed?
+      previous = sock.read_timeout
+      sock.read_timeout = EXTRA_FRAME_PEEK_TIMEOUT
+      begin
+        buf = Bytes.new(1)
+        n = sock.read(buf)
+        n > 0
+      rescue IO::TimeoutError
+        false
+      rescue
+        # Local close raced the peek: not a protocol error either.
+        return false if sock.closed?
+        # EOF/reset while peeking: treat as queued so the caller drops
+        # and re-dials rather than trusting a half-dead stream.
+        true
+      ensure
+        sock.read_timeout = previous rescue nil
+      end
     end
 
     private def write_framed(sock : TCPSocket, payload : Bytes)

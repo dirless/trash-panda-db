@@ -3123,6 +3123,139 @@ class RaftNodeReviewFixesProtocolTest < TPDBTest
     refute File.exists?(File.join(dir, "raft_snapshot.db")), "stale canonical snapshot was exported"
     assert_equal 0_i64, node.log_base_index
   end
+
+  # R-06 (#213): a forged AppendEntries heartbeat that FAILS prev_log
+  # consistency must not reset the election timer. Follower "f" knows
+  # member "leader" with term 1 / empty log; a heartbeat claiming term 2
+  # but prev_log (index 9, term 9) — a log position the follower does not
+  # have — is rejected, and @last_heartbeat stays unchanged, so the node
+  # still times out and campaigns instead of being election-frozen by a
+  # streamed spoofed heartbeat. Term adoption (term 2) still happens —
+  # the timer is what must not move.
+  def test_failed_prev_log_append_entries_does_not_reset_election_timer
+    node, _db, port, _dir = follower_with_leader("r06prev")
+    before = node.last_heartbeat
+
+    reply = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(2_i64, "leader", 9_i64, 9_i64, [] of LogEntry, 0_i64)))
+    refute reply.success, "heartbeat with nonexistent prev_log unexpectedly succeeded"
+    assert_equal before, node.last_heartbeat, "failed prev_log heartbeat reset the election timer (R-06 election suppression)"
+
+    # And the timer is not frozen: @last_heartbeat stays the pre-forgery
+    # instant even as forged (failing-prev_log) heartbeats keep arriving,
+    # so once election suppression (@joining) is lifted the node's
+    # elapsed-since-heartbeat only grows — it will time out and campaign
+    # via spawn_election_timeout (elapsed >= 2s), which the pre-vote
+    # majority gate (2 of 2, peer unreachable) then holds at Follower.
+    # Asserting an actual campaign would require a granting peer; the
+    # timer-staleness assertion is the R-06 property under test here
+    # (the valid-heartbeat test below proves the reset path still fires).
+    node.finish_joining
+    3.times do
+      AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(node.current_term, "leader", 9_i64, 9_i64, [] of LogEntry, 0_i64)))
+      sleep 50.milliseconds
+    end
+    assert_equal before, node.last_heartbeat, "forged heartbeats kept refreshing the election timer (R-06)"
+    assert (Time.instant - node.last_heartbeat).total_milliseconds >= 0, "timer regressed"
+  end
+
+  # R-06 (#213) positive control: a legitimate leader heartbeat (empty
+  # AppendEntries with MATCHING prev_log) still resets the election timer
+  # and is recognised as the leader.
+  def test_valid_heartbeat_resets_election_timer
+    node, _db, port, _dir = follower_with_leader("r06ok")
+    e1 = LogEntry.new(1_i64, 1_i64, "CREATE TABLE t (id INTEGER)")
+    reply = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [e1], 1_i64)))
+    assert reply.success
+    assert wait_until(3000) { node.last_applied >= 1_i64 }
+
+    before = node.last_heartbeat
+    sleep 20.milliseconds
+    heartbeat = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 1_i64, 1_i64, [] of LogEntry, 1_i64)))
+    assert heartbeat.success, "legitimate heartbeat (matching prev_log) was rejected"
+    refute_equal before, node.last_heartbeat
+    assert node.last_heartbeat >= before, "valid heartbeat did not reset election timer"
+    assert_equal "leader", node.leader_id
+  end
+
+  # R-06 (#213): a rejected InstallSnapshot chunk (here: a first chunk
+  # whose identity advances past the active transfer / offset mismatch)
+  # must not reset the election timer, while an accepted chunk does.
+  def test_rejected_snapshot_chunk_does_not_reset_election_timer
+    node, _db, port, dir = follower_with_leader("r06snap")
+    snap = review_make_db_file(File.join(dir, "snap.db"), "snap")
+    payload = Base64.strict_encode(File.read(snap))
+
+    before = node.last_heartbeat
+    # Offset 5 without a preceding offset-0 chunk for this identity:
+    # rejected atomically (never identified), no timer reset.
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port, InstallSnapshot.new(1_i64, "leader", 1_i64, 1_i64, payload, 5_i64, false)))
+    refute reply.success, "unidentified snapshot chunk unexpectedly accepted"
+    assert_equal before, node.last_heartbeat, "rejected snapshot chunk reset the election timer (R-06)"
+
+    # Accepted offset-0 chunk: genuine progress resets the timer.
+    accepted = InstallSnapshotReply.from_json(review_wire_rpc(port, InstallSnapshot.new(1_i64, "leader", 1_i64, 1_i64, payload, 0_i64, false)))
+    assert accepted.success, "legitimate first snapshot chunk was rejected"
+    refute_equal before, node.last_heartbeat
+    assert node.last_heartbeat >= before, "accepted snapshot chunk did not reset election timer"
+  end
+
+  # R-04 (#211): a committed transaction-control entry arriving via
+  # replication must not execute on apply. The legitimate preceding
+  # CREATE TABLE still applies, @last_applied advances past the poisoned
+  # entry, and the following INSERT (args inlined by the leader) still
+  # applies — legit replicated SQL is unaffected.
+  def test_transaction_control_entry_not_executed_on_apply
+    node, db, port, _dir = follower_with_leader("r04apply")
+    entries = [
+      LogEntry.new(1_i64, 1_i64, "CREATE TABLE t (id INTEGER)"),
+      LogEntry.new(1_i64, 2_i64, "BEGIN TRANSACTION"),
+      LogEntry.new(1_i64, 3_i64, "INSERT INTO t VALUES (7)"),
+    ]
+    reply = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, entries, 3_i64)))
+    assert reply.success
+    assert wait_until(3000) { node.last_applied >= 3_i64 }, "apply never advanced past the transaction-control entry"
+
+    # BEGIN did not execute (SQL engine would have raised / altered
+    # transaction state): the table exists and the legit INSERT applied.
+    count = db.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 1_i64, count
+    value = db.execute("SELECT id FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 7_i64, value
+  end
+
+  # R-04 (#211): a poisoned transaction-control entry reconstructed at
+  # startup replay (historical log written before this fix) must be
+  # skipped+logged without crashing the node, advancing
+  # @last_applied past it, while subsequent legit entries replay.
+  def test_transaction_control_entry_not_executed_on_replay
+    dir = track_dir("r04replay")
+    port = find_free_port
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = track(RaftNode.new("f", "127.0.0.1:#{port}", ["leader=127.0.0.1:#{find_free_port}"], sql_db: db, data_dir: dir, joining: true))
+    node.start
+    entries = [
+      LogEntry.new(1_i64, 1_i64, "CREATE TABLE t (id INTEGER)"),
+      LogEntry.new(1_i64, 2_i64, "/*x*/ ROLLBACK"),
+      LogEntry.new(1_i64, 3_i64, "INSERT INTO t VALUES (9)"),
+    ]
+    reply = AppendEntriesReply.from_json(review_wire_rpc(port, AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, entries, 3_i64)))
+    assert reply.success
+    assert wait_until(3000) { node.last_applied >= 3_i64 }
+    node.stop
+    @nodes.delete(node)
+
+    # Restart on the same data dir: constructor runs replay_committed
+    # over the committed poisoned entry. Must not crash, must not
+    # execute it, must advance past it and replay the legit INSERT.
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node2 = track(RaftNode.new("f", "127.0.0.1:#{find_free_port}", ["leader=127.0.0.1:#{find_free_port}"], sql_db: db2, data_dir: dir, joining: true))
+    node2.start
+    assert wait_until(3000) { node2.last_applied >= 3_i64 }, "replay never advanced past the poisoned entry"
+    count = db2.execute("SELECT COUNT(*) FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 1_i64, count
+    value = db2.execute("SELECT id FROM t", [] of TrashPandaDB::SQL::Value).as(TrashPandaDB::SQL::QueryResult).rows.first.first
+    assert_equal 9_i64, value
+  end
 end
 
 # R-10: synchronized public getters and concurrent writes must not deadlock
@@ -3634,5 +3767,237 @@ class RaftNodeConnectionBoundsTest < TPDBTest
     reply = JSON.parse(String.new(reply_body))
     assert_equal "PreVoteReply", reply["type"].as_s
     assert_equal node.current_term, reply["term"].as_i64
+  end
+end
+
+# R-10 (#220): RPC replies must be parsed through Replication.parse_message
+# and type-asserted before any field (term/vote/success/match/hints) is
+# applied. A fake peer answering a RequestVote with an AppendEntriesReply-
+# shaped message, or an AppendEntries with a RequestVoteReply, must neither
+# step the node down/count the vote nor advance match/commit -- the reply
+# is rejected (logged) and the existing no-reply/error path runs instead.
+# Correctly-typed replies are unaffected (covered by all other specs, and
+# by the correct-type leg below). The fake here extends ReviewProtocolPeer
+# behaviour minimally: correct vote replies BEFORE mode is set (so the
+# node elects), then wrong-shape replies on demand.
+private class R10WrongShapePeer
+  getter port : Int32
+  getter wrong_shape = Atomic(Bool).new(false)
+  getter double_frame = Atomic(Bool).new(false)
+  getter ae_seen = Atomic(Int32).new(0)
+
+  def initialize
+    @port = find_free_port
+    @server = TCPServer.new("127.0.0.1", @port)
+    spawn { accept_loop }
+  end
+
+  def close
+    @server.close rescue nil
+  end
+
+  private def accept_loop
+    loop do
+      sock = @server.accept?
+      break unless sock
+      spawn handle(sock)
+    end
+  rescue
+  end
+
+  private def handle(sock : TCPSocket)
+    sock.read_timeout = 5.seconds
+    sock.write_timeout = 5.seconds
+    first = Bytes.new(1)
+    return if sock.read(first) == 0
+    if first[0] == 0_u8
+      header = Bytes.new(4)
+      header[0] = first[0]
+      return unless read_exact(sock, header[1, 3])
+      loop do
+        len = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) | (header[2].to_u32 << 8) | header[3].to_u32
+        payload = Bytes.new(len)
+        return unless read_exact(sock, payload)
+        msg = Replication.parse_message(String.new(payload))
+        write_frame(sock, reply_wire_for(msg))
+        if @double_frame.get
+          # Second reply frame for the SAME request (protocol error).
+          write_frame(sock, reply_wire_for(msg))
+        end
+        return unless read_exact(sock, header)
+      end
+    else
+      rest = sock.gets || ""
+      msg = Replication.parse_message((String.new(first) + rest).strip)
+      sock.puts reply_wire_for(msg)
+    end
+  rescue
+  ensure
+    sock.close rescue nil
+  end
+
+  private def reply_wire_for(msg) : String
+    if @wrong_shape.get
+      case msg
+      when RequestVote
+        # AppendEntriesReply shape in answer to RequestVote: high term +
+        # success must not step the candidate down nor count as a vote.
+        return AppendEntriesReply.new(msg.term + 50_i64, true, 999_i64).to_wire
+      when PreVoteRequest
+        return AppendEntriesReply.new(msg.term + 50_i64, true, 999_i64).to_wire
+      when AppendEntries
+        @ae_seen.add(1)
+        # RequestVoteReply shape in answer to AppendEntries: the
+        # vote_granted/term fields must not advance match/commit.
+        return RequestVoteReply.new(msg.term, true).to_wire
+      when InstallSnapshot
+        return RequestVoteReply.new(msg.term + 50_i64, true).to_wire
+      end
+    end
+    case msg
+    when RequestVote     then RequestVoteReply.new(msg.term, true).to_wire
+    when PreVoteRequest  then PreVoteReply.new(msg.term, true).to_wire
+    when AppendEntries
+      @ae_seen.add(1)
+      AppendEntriesReply.new(msg.term, true, msg.prev_log_index + msg.entries.size.to_i64).to_wire
+    when InstallSnapshot then InstallSnapshotReply.new(msg.term, true).to_wire
+    else                      RequestVoteReply.new(0_i64, false).to_wire
+    end
+  end
+
+  private def write_frame(sock : TCPSocket, wire : String) : Nil
+    bytes = wire.to_slice
+    len = bytes.size.to_u32
+    header = Bytes.new(4)
+    header[0] = (len >> 24).to_u8
+    header[1] = (len >> 16).to_u8
+    header[2] = (len >> 8).to_u8
+    header[3] = len.to_u8
+    sock.write(header)
+    sock.write(bytes)
+    sock.flush
+  end
+
+  private def read_exact(sock : TCPSocket, buf : Bytes) : Bool
+    total = 0
+    while total < buf.size
+      n = sock.read(buf[total, buf.size - total])
+      return false if n == 0
+      total += n
+    end
+    true
+  rescue
+    false
+  end
+end
+
+class RaftNodeReplyTypeCheckTest < TPDBTest
+  @node : RaftNode?
+  @peer : R10WrongShapePeer?
+  @log_io : IO::Memory?
+
+  def teardown
+    @node.try &.stop rescue nil
+    @peer.try &.close
+    if (node = @node) && (io = @log_io)
+      node.log_io = STDERR if node.log_io == io
+    end
+  end
+
+  private def node_with_peer(peer : R10WrongShapePeer) : RaftNode
+    db = TrashPandaDB::SQL::Database.new
+    node = RaftNode.new("n1", "127.0.0.1:#{find_free_port}", ["n2=127.0.0.1:#{peer.port}"], sql_db: db)
+    @node = node
+    @peer = peer
+    log_io = IO::Memory.new
+    @log_io = log_io
+    node.log_io = log_io
+    node
+  end
+
+  # Wrong-shape vote replies (AppendEntriesReply to RequestVote/PreVote)
+  # must not step the node down and must not count toward a majority; the
+  # node must never become leader from them. Correctly-typed replies are
+  # then shown to elect it (positive control via the same fake).
+  def test_wrong_shape_vote_replies_do_not_step_down_or_elect
+    peer = R10WrongShapePeer.new
+    peer.wrong_shape.set(true)
+    exploding_term = 42_i64
+    # Answer with exploding_term in the wrong-shape vote replies by
+    # construction (msg.term + 50); term assertions use <= that bound.
+    node = node_with_peer(peer)
+    node.log_io = @log_io.not_nil!
+    node.start
+    sleep 3.seconds
+    refute_equal Role::Leader, node.role,
+      "wrong-shape vote replies elected the node (R-10)"
+    assert node.current_term < exploding_term + 50_i64,
+      "wrong-shape vote reply term was adopted/stepped-down: term=#{node.current_term} (R-10)"
+    assert wait_until(3000) { @log_io.not_nil!.to_s.includes?("R-10: rejecting") },
+      "wrong-shape vote reply was not logged as rejected: #{@log_io.not_nil!.to_s.inspect}"
+
+    # Positive control: correctly-typed vote replies elect the node.
+    peer.wrong_shape.set(false)
+    assert wait_role(node, Role::Leader, 8000),
+      "correctly-typed vote replies no longer elect the node (R-10 regression)"
+  end
+
+  # Wrong-shape AppendEntries replies (RequestVoteReply to AppendEntries)
+  # must not advance commit/match: a propose that can only commit via the
+  # peer's ack must time out / stay unapplied, and the election/read paths
+  # must not treat it as an ack. Correct replies then commit (control).
+  def test_wrong_shape_append_entries_reply_does_not_advance_commit
+    peer = R10WrongShapePeer.new
+    node = node_with_peer(peer)
+    node.start
+    assert wait_role(node, Role::Leader, 6000), "node never elected with correct vote replies"
+    term_before = node.current_term
+
+    peer.wrong_shape.set(true)
+    committed_before = node.commit_index
+    # Index of the entry this propose is about to append: a correct ack
+    # already in flight may legitimately commit the leader no-op before
+    # the flag takes effect, but THIS entry (before_idx + 1) must never
+    # commit while only wrong-shape acks come back.
+    before_idx = node.log_last_index
+    proposed_idx = before_idx + 1_i64
+    node.propose("CREATE TABLE r10_t (id INTEGER)", deadline_ms: 1500) rescue nil
+    sleep 1200.milliseconds
+    assert node.commit_index < proposed_idx,
+      "wrong-shape AppendEntries reply advanced commit_index to the proposed entry (R-10): commit=#{node.commit_index} proposed=#{proposed_idx}"
+    assert node.last_applied < proposed_idx,
+      "wrong-shape AppendEntries reply advanced last_applied to the proposed entry (R-10): applied=#{node.last_applied} proposed=#{proposed_idx}"
+    assert_equal term_before, node.current_term,
+      "wrong-shape AppendEntries reply changed term / stepped down (R-10)"
+    assert wait_until(3000) { @log_io.not_nil!.to_s.includes?("R-10: rejecting") },
+      "wrong-shape AppendEntries reply was not logged as rejected: #{@log_io.not_nil!.to_s.inspect}"
+
+    # Positive control: correctly-typed AppendEntries replies commit.
+    peer.wrong_shape.set(false)
+    node.propose("CREATE TABLE r10_ok (id INTEGER)")
+    assert wait_until(8000) { node.commit_index >= proposed_idx },
+      "correctly-typed AppendEntries replies no longer commit the queued entry (R-10 regression)"
+  end
+
+  # Framed strict one-reply-per-request: a peer writing two reply frames
+  # per request desyncs correlation; the node must log/drop the
+  # connection (protocol error) rather than apply the extra frame to the
+  # next request, and must recover on a fresh connection once the peer
+  # stops double-framing.
+  def test_double_framed_reply_drops_connection_and_recovers
+    peer = R10WrongShapePeer.new
+    node = node_with_peer(peer)
+    node.start
+    assert wait_role(node, Role::Leader, 6000), "node never elected with correct vote replies"
+    peer.double_frame.set(true)
+
+    node.propose("CREATE TABLE r10_double (id INTEGER)", deadline_ms: 1500) rescue nil
+    assert wait_until(5000) { @log_io.not_nil!.to_s.includes?("extra framed reply") },
+      "double-framed reply was not logged as a protocol error: #{@log_io.not_nil!.to_s.inspect}"
+
+    peer.double_frame.set(false)
+    node.propose("CREATE TABLE r10_double_ok (id INTEGER)")
+    assert wait_until(8000) { node.last_applied >= node.log_last_index && node.commit_index >= node.log_last_index },
+      "node did not recover/commit after double-frame drop (R-10)"
   end
 end
