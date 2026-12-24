@@ -1,8 +1,41 @@
 module TrashPandaDB::SQL
   class Parser
+    # Recursion budget shared by the expression-precedence chains, unary
+    # prefixes (NOT / - / + / ~), parenthesised expressions, function and
+    # CASE nesting, IN lists / subqueries, and nested SELECT / WITH /
+    # FROM-subquery nesting (Q-01).  Each nesting level is charged once
+    # here, whichever descent path reaches it, so a statement such as
+    # ~20 KB of '(' cannot recurse until the process aborts with a stack
+    # overflow: past the bound the parser raises DB::Error instead.
+    #
+    # 500 mirrors SQLite's SQLITE_MAX_EXPR_DEPTH headroom (default 1000)
+    # with a safety margin for the shallow stacks this engine runs on: a
+    # request fiber's stack overflows at roughly 750 nested scalar
+    # subqueries and 1000 nested FROM subqueries, so 1000 would still
+    # crash there.  Legitimately nested statements use a handful of
+    # levels; even generated SQL stays far below 500.
+    MAX_DEPTH = 500
+
     def initialize(@tokens : Array(Token))
       @pos = 0
       @param_idx = 0
+      @depth = 0
+    end
+
+    # Charges one level of syntactic nesting, raising once the budget is
+    # spent.  Always paired with leave_depth in an ensure block.
+    private def enter_depth : Nil
+      @depth += 1
+      if @depth > MAX_DEPTH
+        @depth -= 1
+        raise DB::Error.new("statement nested too deeply (maximum depth #{MAX_DEPTH} exceeded)")
+      end
+      nil
+    end
+
+    private def leave_depth : Nil
+      @depth -= 1
+      nil
     end
 
     def parse : AST::Stmt
@@ -64,6 +97,15 @@ module TrashPandaDB::SQL
 
     # PRAGMA <name>; PRAGMA <name> = <value>; PRAGMA <name>(<value>); PRAGMA <name> = '<value>'
     private def parse_with : AST::With
+      enter_depth
+      begin
+        parse_with_body
+      ensure
+        leave_depth
+      end
+    end
+
+    private def parse_with_body : AST::With
       consume(TokenKind::KwWith)
       recursive = false
       if peek.kind == TokenKind::Ident && peek.value.upcase == "RECURSIVE"
@@ -390,6 +432,15 @@ module TrashPandaDB::SQL
     # ── SELECT ────────────────────────────────────────────────────────────────
 
     private def parse_select : AST::SelectStmt
+      enter_depth
+      begin
+        parse_select_body
+      ensure
+        leave_depth
+      end
+    end
+
+    private def parse_select_body : AST::SelectStmt
       left = parse_simple_select(no_order_limit: true)
       loop do
         op = case peek.kind
@@ -1106,10 +1157,14 @@ module TrashPandaDB::SQL
     private def parse_not : AST::Expr
       if peek.kind == TokenKind::KwNot
         advance
-        AST::UnaryNot.new(parse_not)
-      else
-        parse_comparison
+        enter_depth
+        begin
+          return AST::UnaryNot.new(parse_not)
+        ensure
+          leave_depth
+        end
       end
+      parse_comparison
     end
 
     # ── Arithmetic (additive / multiplicative / unary) ──────────────────────
@@ -1212,7 +1267,12 @@ module TrashPandaDB::SQL
           advance
           return AST::Lit.new(Int64::MIN.as(Value))
         end
-        operand = parse_unary
+        enter_depth
+        begin
+          operand = parse_unary
+        ensure
+          leave_depth
+        end
         if operand.is_a?(AST::Lit)
           val = operand.val
           neg = case val
@@ -1227,10 +1287,20 @@ module TrashPandaDB::SQL
         end
       when TokenKind::Plus
         advance
-        parse_unary
+        enter_depth
+        begin
+          parse_unary
+        ensure
+          leave_depth
+        end
       when TokenKind::Tilde
         advance
-        AST::BitNot.new(parse_unary)
+        enter_depth
+        begin
+          AST::BitNot.new(parse_unary)
+        ensure
+          leave_depth
+        end
       else
         parse_primary
       end
@@ -1335,6 +1405,15 @@ module TrashPandaDB::SQL
     end
 
     private def parse_in_rhs(left : AST::Expr, negated : Bool) : AST::InExpr
+      enter_depth
+      begin
+        parse_in_rhs_body(left, negated)
+      ensure
+        leave_depth
+      end
+    end
+
+    private def parse_in_rhs_body(left : AST::Expr, negated : Bool) : AST::InExpr
       consume(TokenKind::LParen)
       if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
         sub = parse_select_or_with
@@ -1426,15 +1505,19 @@ module TrashPandaDB::SQL
         tok = advance; AST::Lit.new(tok.value.as(Value))
       when TokenKind::LParen
         advance
-        if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
-          # Scalar subquery: (SELECT ...) used as an expression value
-          sub = parse_select_or_with
-          consume(TokenKind::RParen)
-          AST::Subquery.new(sub).as(AST::Expr)
-        else
+        enter_depth
+        begin
+          if peek.kind == TokenKind::KwSelect || peek.kind == TokenKind::KwWith
+            # Scalar subquery: (SELECT ...) used as an expression value
+            sub = parse_select_or_with
+            consume(TokenKind::RParen)
+            return AST::Subquery.new(sub).as(AST::Expr)
+          end
           expr = parse_expr
           consume(TokenKind::RParen)
           expr
+        ensure
+          leave_depth
         end
       when TokenKind::Ident, TokenKind::QuotedIdent
         quoted = peek.kind == TokenKind::QuotedIdent
@@ -1459,6 +1542,15 @@ module TrashPandaDB::SQL
     # ── Window function helper ────────────────────────────────────────────────
 
     private def parse_case_expr : AST::CaseExpr
+      enter_depth
+      begin
+        parse_case_expr_body
+      ensure
+        leave_depth
+      end
+    end
+
+    private def parse_case_expr_body : AST::CaseExpr
       advance # consume CASE
       operand : AST::Expr? = nil
       operand = parse_expr unless peek.kind == TokenKind::KwWhen
@@ -1480,6 +1572,15 @@ module TrashPandaDB::SQL
     end
 
     private def parse_fn_call_args(name : String, allow_subquery : Bool = false) : AST::Expr
+      enter_depth
+      begin
+        parse_fn_call_args_body(name, allow_subquery)
+      ensure
+        leave_depth
+      end
+    end
+
+    private def parse_fn_call_args_body(name : String, allow_subquery : Bool = false) : AST::Expr
       args = Array(AST::Expr).new
       if peek.kind == TokenKind::Star
         advance; args << AST::Star.new

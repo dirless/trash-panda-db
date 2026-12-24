@@ -288,6 +288,8 @@ module TrashPandaDB::SQL
     @subquery_cache : Hash(String, ExecuteResult)
     @subquery_exec_count : Atomic(Int64)
     @cte_bindings : Hash(String, Tuple(TableSchema, Array(Row)))
+    @expr_depth : Int32
+    @select_depth : Int32
 
     # Metrics counters (lock-free atomics)
     @queries_total      = Atomic(Int64).new(0_i64)
@@ -329,6 +331,8 @@ module TrashPandaDB::SQL
       @stmt_savepoint_seq = 0_i64
       @subquery_cache = Hash(String, ExecuteResult).new
       @cte_bindings = Hash(String, Tuple(TableSchema, Array(Row))).new
+      @expr_depth = 0
+      @select_depth = 0
       @mutex = Mutex.new(:reentrant)
       load_catalog
       rebuild_legacy_indexes if @pager.effective_version < Storage::DB_VERSION_INDEXKEY && !@indexes.empty?
@@ -518,6 +522,51 @@ module TrashPandaDB::SQL
 
     private def slow_query_ms : Int64
       ENV["TPDB_SLOW_QUERY_MS"]?.try(&.to_i64?) || 100_i64
+    end
+
+    # AST-walk recursion budget (Q-01): eval_expr and friends recurse once
+    # per AST node, and select execution recurses once per nested
+    # subquery / CTE / compound arm.  The parser already rejects
+    # statements nested past Parser::MAX_DEPTH while descending, but
+    # flat left-associative chains (a AND a AND ..., a + a + ...) parse
+    # iteratively yet produce left-deep trees thousands of nodes deep,
+    # and DEFAULT/CHECK expressions are re-parsed from stored SQL.
+    # These counters bound the evaluation walks themselves: crossing
+    # the bound raises DB::Error instead of overflowing the stack.
+    # 500 matches Parser::MAX_DEPTH -- deep enough for any realistic
+    # expression, shallow enough to stay well inside a fiber stack
+    # (nested scalar subqueries overflow one at ~750 levels).
+    MAX_EXPR_DEPTH = 500
+
+    # Charges one level of AST recursion, raising once the budget is
+    # spent.  Always paired with the matching leave in an ensure block,
+    # so the counter returns to zero even when evaluation raises.
+    private def enter_expr_depth : Nil
+      @expr_depth += 1
+      if @expr_depth > MAX_EXPR_DEPTH
+        @expr_depth -= 1
+        raise DB::Error.new("expression nested too deeply (maximum depth #{MAX_EXPR_DEPTH} exceeded)")
+      end
+      nil
+    end
+
+    private def leave_expr_depth : Nil
+      @expr_depth -= 1
+      nil
+    end
+
+    private def enter_select_depth : Nil
+      @select_depth += 1
+      if @select_depth > MAX_EXPR_DEPTH
+        @select_depth -= 1
+        raise DB::Error.new("statement nested too deeply (maximum depth #{MAX_EXPR_DEPTH} exceeded)")
+      end
+      nil
+    end
+
+    private def leave_select_depth : Nil
+      @select_depth -= 1
+      nil
     end
 
     def execute(sql : String, args : Array(Value), in_txn : Bool = false) : ExecuteResult
@@ -923,6 +972,15 @@ module TrashPandaDB::SQL
     end
 
     private def cte_plain_scan?(name : String, stmt : AST::SelectStmt, defined : Set(String)) : Bool
+      enter_select_depth
+      begin
+        cte_plain_scan_inner?(name, stmt, defined)
+      ensure
+        leave_select_depth
+      end
+    end
+
+    private def cte_plain_scan_inner?(name : String, stmt : AST::SelectStmt, defined : Set(String)) : Bool
       case stmt
       when AST::Select
         !stmt.distinct && stmt.group_by.empty? && !stmt.having_expr && stmt.order_by.empty? &&
@@ -949,6 +1007,15 @@ module TrashPandaDB::SQL
     end
 
     private def expr_has_subquery?(expr : AST::Expr) : Bool
+      enter_expr_depth
+      begin
+        expr_has_subquery_inner?(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def expr_has_subquery_inner?(expr : AST::Expr) : Bool
       case expr
       when AST::Subquery then true
       when AST::InExpr then !expr.subquery.nil? || expr_has_subquery?(expr.expr) || expr.values.any? { |v| expr_has_subquery?(v) }
@@ -971,6 +1038,15 @@ module TrashPandaDB::SQL
     end
 
     private def expr_references_column?(expr : AST::Expr) : Bool
+      enter_expr_depth
+      begin
+        expr_references_column_inner?(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def expr_references_column_inner?(expr : AST::Expr) : Bool
       case expr
       when AST::ColRef then true
       when AST::FnCall then expr.args.any? { |a| expr_references_column?(a) }
@@ -1218,6 +1294,15 @@ module TrashPandaDB::SQL
     end
 
     private def exec_select_stmt(q : AST::SelectStmt, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
+      enter_select_depth
+      begin
+        exec_select_stmt_inner(q, binder, committed_only)
+      ensure
+        leave_select_depth
+      end
+    end
+
+    private def exec_select_stmt_inner(q : AST::SelectStmt, binder : ParamBinder, committed_only : Bool = false) : ExecuteResult
       case q
       when AST::Select         then exec_select(q, binder, committed_only)
       when AST::CompoundSelect then exec_compound(q, binder, committed_only)
@@ -3236,6 +3321,15 @@ module TrashPandaDB::SQL
     end
 
     private def collect_equi_pairs(expr : AST::Expr, partial_schema : TableSchema, left_width : Int32, pairs : Array(Tuple(Int32, Int32))) : Nil
+      enter_expr_depth
+      begin
+        collect_equi_pairs_inner(expr, partial_schema, left_width, pairs)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def collect_equi_pairs_inner(expr : AST::Expr, partial_schema : TableSchema, left_width : Int32, pairs : Array(Tuple(Int32, Int32))) : Nil
       case expr
       when AST::BinOp
         if expr.op == AST::BinOp::Op::And
@@ -3913,6 +4007,15 @@ module TrashPandaDB::SQL
     end
 
     private def contains_window?(expr : AST::Expr) : Bool
+      enter_expr_depth
+      begin
+        contains_window_inner?(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def contains_window_inner?(expr : AST::Expr) : Bool
       case expr
       when AST::WindowExpr then true
       when AST::FnCall then expr.args.any? { |a| contains_window?(a) }
@@ -3940,6 +4043,15 @@ module TrashPandaDB::SQL
     end
 
     private def contains_aggregate?(expr : AST::Expr) : Bool
+      enter_expr_depth
+      begin
+        contains_aggregate_inner?(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def contains_aggregate_inner?(expr : AST::Expr) : Bool
       case expr
       when AST::FnCall
         aggregate_fn_call?(expr) ||
@@ -4080,6 +4192,15 @@ module TrashPandaDB::SQL
     end
 
     private def eval_with_group(expr : AST::Expr, group_rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Value
+      enter_expr_depth
+      begin
+        eval_with_group_inner(expr, group_rows, schema, binder)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def eval_with_group_inner(expr : AST::Expr, group_rows : Array(Row), schema : TableSchema, binder : ParamBinder) : Value
       case expr
       when AST::FnCall
         if aggregate_fn_call?(expr)
@@ -4491,6 +4612,15 @@ module TrashPandaDB::SQL
     end
 
     private def collect_window_exprs(expr : AST::Expr, acc : Array(AST::WindowExpr)) : Nil
+      enter_expr_depth
+      begin
+        collect_window_exprs_inner(expr, acc)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def collect_window_exprs_inner(expr : AST::Expr, acc : Array(AST::WindowExpr)) : Nil
       case expr
       when AST::WindowExpr
         acc << expr unless acc.any? { |w| w.object_id == expr.object_id }
@@ -4516,6 +4646,15 @@ module TrashPandaDB::SQL
     end
 
     private def rewrite_window_exprs(expr : AST::Expr, syn_map : Hash(UInt64, String)) : AST::Expr
+      enter_expr_depth
+      begin
+        rewrite_window_exprs_inner(expr, syn_map)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def rewrite_window_exprs_inner(expr : AST::Expr, syn_map : Hash(UInt64, String)) : AST::Expr
       case expr
       when AST::WindowExpr
         AST::ColRef.new(nil, syn_map[expr.object_id.to_u64])
@@ -4549,6 +4688,15 @@ module TrashPandaDB::SQL
     end
 
     private def substitute_window_refs(expr : AST::Expr, vals : Hash(String, Value)) : AST::Expr
+      enter_expr_depth
+      begin
+        substitute_window_refs_inner(expr, vals)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def substitute_window_refs_inner(expr : AST::Expr, vals : Hash(String, Value)) : AST::Expr
       case expr
       when AST::ColRef
         if expr.tbl.nil?
@@ -5171,6 +5319,15 @@ module TrashPandaDB::SQL
     end
 
     private def expr_to_col_name(expr : AST::Expr) : String
+      enter_expr_depth
+      begin
+        expr_to_col_name_inner(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def expr_to_col_name_inner(expr : AST::Expr) : String
       case expr
       when AST::ColRef        then expr.col
       when AST::QualifiedStar then "#{expr.tbl}.*"
@@ -5183,6 +5340,15 @@ module TrashPandaDB::SQL
     end
 
     private def eval_expr(expr : AST::Expr, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value
+      enter_expr_depth
+      begin
+        eval_expr_inner(expr, row, schema, binder, excluded_row)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def eval_expr_inner(expr : AST::Expr, row : Row, schema : TableSchema?, binder : ParamBinder, excluded_row : Row? = nil) : Value
       case expr
       when AST::Lit    then expr.val
       when AST::Param  then binder.get(expr.idx)
@@ -6500,6 +6666,15 @@ module TrashPandaDB::SQL
     end
 
     private def expr_to_sql(expr : AST::Expr) : String
+      enter_expr_depth
+      begin
+        expr_to_sql_inner(expr)
+      ensure
+        leave_expr_depth
+      end
+    end
+
+    private def expr_to_sql_inner(expr : AST::Expr) : String
       case expr
       when AST::Lit
         case expr.val
@@ -6608,6 +6783,15 @@ module TrashPandaDB::SQL
     end
 
     private def select_to_sql(sel : AST::SelectStmt) : String
+      enter_select_depth
+      begin
+        select_to_sql_inner(sel)
+      ensure
+        leave_select_depth
+      end
+    end
+
+    private def select_to_sql_inner(sel : AST::SelectStmt) : String
       case sel
       when AST::CompoundSelect
         op_sql = case sel.op
