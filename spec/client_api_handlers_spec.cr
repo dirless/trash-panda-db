@@ -843,7 +843,14 @@ class ClientApiConnectionErrorLoggingTest < TPDBTest
       # No newline at all: the server must stop at its cap rather than
       # buffering until the client gives up.
       sock.print("x" * (RaftNodeServer::MAX_CLIENT_LINE_SIZE + 4096))
-      assert_nil sock.gets
+      # The server closes while unread bytes remain, so the client may see a
+      # clean EOF or a connection reset (RST) depending on TCP timing.
+      line = begin
+        sock.gets
+      rescue IO::Error
+        nil
+      end
+      assert_nil line
       sock.close
     end
     logged = log_io.to_s

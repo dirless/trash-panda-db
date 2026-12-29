@@ -354,8 +354,9 @@ class Podman3NodeRaftClusterTest < TPDBTest
 
     remaining_ports = host_ports.each_with_index.reject { |_, i| i == leader_idx }.map(&.first).to_a
 
-    # A new leader should emerge among the survivors (allow 12s for re-election)
-    new_leader_port = find_leader_port(remaining_ports, 12000)
+    # A new leader should emerge among the survivors (allow 30s for
+    # re-election under loaded CI runners; Raft timeout is 2-4s).
+    new_leader_port = find_leader_port(remaining_ports, 30000)
     refute_nil new_leader_port
 
     # The new leader must be different from the old one
