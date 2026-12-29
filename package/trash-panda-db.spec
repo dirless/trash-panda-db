@@ -58,6 +58,20 @@ install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/tra
 %attr(0750, trashpandadb, trashpandadb) %dir %{_sharedstatedir}/trashpandadb
 
 %changelog
+* Tue Dec 29 2026 Lampros Chaidas <info@dirless.com> - 0.9.0-1
+- Security hardening: require replication encryption on non-loopback binds,
+  require a shared token for the client API (with read-only tokens and rate
+  limiting), per-node Raft sender keys with rotation, optional TLS on the
+  client plane and driver, and bounded parser, Raft, WAL, and B-tree inputs
+- SQL: CTEs including recursive queries, compound selects, RIGHT and FULL
+  OUTER JOINs, CASE WHEN, window frames (ROWS/RANGE/GROUPS), REGEXP, GLOB,
+  LIKE ESCAPE, bitwise operators, TRUE/FALSE, and full SELECT-list expressions
+- Storage and durability: transactional free-list, crash-safe Raft log and
+  snapshots, atomic Raft snapshot generations, v1 migration command, and
+  bounded WAL replay and page caches
+- Packaging and CI: hardened container user and systemd unit, pinned shard
+  commits and workflow actions, release checksums, and macOS/minimum Crystal CI
+
 * Sat Jul 04 2026 Lampros Chaidas <info@dirless.com> - 0.8.12-1
 - Add truncating VACUUM: on file-backed databases, rebuild into a new
   fully-checkpointed file and atomically swap it in, so the file actually
