@@ -338,6 +338,15 @@ class Podman3NodeRaftClusterTest < TPDBTest
     end
   end
 
+  private def dump_cluster_diagnostics(context : String)
+    STDERR.puts "[podman_spec] diagnostics: #{context}"
+    CNAMES.each do |cname|
+      STDERR.puts "[podman_spec] -- #{cname} --"
+      system("podman inspect -f 'running={{.State.Running}} status={{.State.Status}} ip={{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' #{cname} 2>&1")
+      system("podman logs --tail 120 #{cname} 2>&1")
+    end
+  end
+
   def test_re_elects_after_the_leader_is_killed
     assert ensure_cluster
     leader_port = find_leader_port(host_ports, 8000)
@@ -357,6 +366,12 @@ class Podman3NodeRaftClusterTest < TPDBTest
     # A new leader should emerge among the survivors (allow 30s for
     # re-election under loaded CI runners; Raft timeout is 2-4s).
     new_leader_port = find_leader_port(remaining_ports, 30000)
+    if new_leader_port.nil?
+      remaining_ports.each do |p|
+        STDERR.puts "[podman_spec] remaining status #{p}: #{rpc("127.0.0.1", p, "status")}"
+      end
+      dump_cluster_diagnostics("no leader after killing #{leader_cname}")
+    end
     refute_nil new_leader_port
 
     # The new leader must be different from the old one
@@ -377,6 +392,7 @@ class Podman3NodeRaftClusterTest < TPDBTest
     end
 
     new_leader_result = find_leader_port(remaining_ports, 15000)
+    dump_cluster_diagnostics("no leader for accepts-writes test") if new_leader_result.nil?
     refute_nil new_leader_result
     new_leader_port = new_leader_result.not_nil!
 
@@ -392,10 +408,19 @@ class Podman3NodeRaftClusterTest < TPDBTest
 
     # Both surviving nodes should have the new row (local_query)
     remaining_ports.each do |port|
-      result = rpc("127.0.0.1", port, "local_query",
-        "SELECT v FROM kv WHERE k = 'after_re_election'")
-      assert result["ok"].as_bool
-      assert_equal "yes", result["rows"].as_a.first.as_a.first.as_s
+      deadline = Time.instant + 6000.milliseconds
+      seen = false
+      while Time.instant < deadline && !seen
+        result = rpc("127.0.0.1", port, "local_query",
+          "SELECT v FROM kv WHERE k = 'after_re_election'")
+        seen = result["ok"]?.try(&.as_bool) == true &&
+          result["rows"]?.try(&.as_a.first?.try(&.as_a.first?.try(&.as_s))) == "yes"
+        sleep 200.milliseconds unless seen
+      end
+      unless seen
+        dump_cluster_diagnostics("row missing on port #{port} after re-election")
+      end
+      assert seen, "row must replicate to port #{port} after re-election"
     end
   end
 
