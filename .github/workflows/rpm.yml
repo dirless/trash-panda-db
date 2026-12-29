@@ -105,6 +105,78 @@ jobs:
       - name: Run Podman integration specs (required, never skipped)
         run: crystal run spec/replication/podman_spec.cr --no-color
 
+  persistent-hammer:
+    name: Persistent hammer regression (encrypted 3-node, #255)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Required release/CI gate: persistent + encrypted hammer crosses
+    # SNAPSHOT_INTERVAL=256 and exercises snapshot membership + follower write
+    # forwarding; the chaos run additionally exercises kills/restarts and
+    # snapshot install to a lagging follower. Both recipes clean up Podman
+    # containers/networks and host data dirs in an EXIT trap; the always step
+    # below re-runs cleanup and verifies nothing leaked even on failure.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@36a22e9145188eec527c96e5a789ce4b832af587 # v1.9.5
+        with:
+          crystal: 1.22.3
+
+      - name: Install shards
+        # --frozen: same lock/commit pinning as the test/podman jobs (I-02/#230).
+        run: shards install --frozen
+
+      - name: Assert crystal-db commit pin (I-02/#230)
+        run: |
+          grep -q "+git.commit.${CRYSTAL_DB_COMMIT}" shard.lock || {
+            echo "::error::shard.lock does not pin crystal-db at ${CRYSTAL_DB_COMMIT}"
+            exit 1
+          }
+
+      - name: Verify podman is usable
+        run: podman info > /dev/null
+
+      - name: Ensure just is available
+        run: |
+          if ! command -v just >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y just
+          fi
+          just --version
+
+      - name: Run persistent encrypted hammer regression
+        run: just test-hammer-persistent
+
+      - name: Run persistent encrypted chaos hammer regression
+        run: just test-hammer-persistent-chaos
+
+      - name: Record expected chaos failure/failover behaviour
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Persistent hammer regression (#255)
+
+          - `just test-hammer-persistent`: `--persistent --encrypt --nodes 3 --writers 20 --duration 30`
+            crosses `SNAPSHOT_INTERVAL=256`; requires 0 failed writes and validates that a
+            file-backed snapshot was written with complete, routable membership metadata.
+          - `just test-hammer-persistent-chaos`: `--persistent --encrypt --chaos` kills a random
+            node every 5s down to quorum (2) and restarts it after 3s. Failed writes while a node
+            is down are expected (`Failed > 0`); hammer must still exit 0 after every node is
+            restarted and all nodes converge to the same row count with every acknowledged write
+            present. At least one kill/restart is required, and snapshot membership is re-checked
+            after failover.
+          - Expected failover behaviour on regression: non-zero exit from `hammer`, missing
+            acknowledged rows, disagreeing node row counts, missing/invalid snapshot membership,
+            or leftover Podman resources/data dirs from the cleanup verification step.
+          EOF
+
+      - name: Clean up hammer resources and verify (always)
+        if: always()
+        run: |
+          just hammer-cleanup
+          just hammer-verify-cleanup
+
   binary:
     needs: [test, podman]
     name: Binary (${{ matrix.arch }})
@@ -168,7 +240,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [binary, rpm]
+    needs: [binary, rpm, persistent-hammer]
     runs-on: ubuntu-latest
     permissions:
       contents: write

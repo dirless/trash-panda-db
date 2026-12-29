@@ -38,7 +38,7 @@ Usage: hammer [options]
 
 Writes are spread round-robin across **all** nodes. Followers transparently forward writes to the current leader, so the tool exercises the full follower-forwarding path.
 
-**Chaos mode** (`--chaos`) randomly kills and restarts nodes throughout the write phase, down to `--chaos-min-alive` live nodes at any time (default: quorum), then verifies every node still converges on the same row count once the cluster settles.
+**Chaos mode** (`--chaos`) randomly kills and restarts nodes throughout the write phase, down to `--chaos-min-alive` live nodes at any time (default: quorum), then verifies every node still converges on the same row count once the cluster settles. Chaos only applies to clusters started by `hammer` via Podman (`--connect` skips it).
 
 **Encryption** (`--encrypt` / `--key`) wires the same `TPDB_REPLICATION_KEY` into every container so the cluster's Raft RPC traffic is exercised under ChaCha20-Poly1305 encryption — see [README.md § Transport Encryption](README.md#transport-encryption).
 
@@ -47,13 +47,78 @@ Writes are spread round-robin across **all** nodes. Followers transparently forw
 Build and run:
 
 ```bash
-crystal build src/hammer.cr -o bin/hammer
+just build-hammer
 bin/hammer --build --nodes 3 --writers 20 --duration 30
 ```
 
+### In-memory vs persistent modes
+
+Hammer has two storage modes, and they exercise very different code paths:
+
+| Mode | Flag | Storage | What it actually exercises |
+|------|------|---------|----------------------------|
+| **In-memory** (default) | *(none)* | No `--data-dir`; Raft log and SQLite pager live in process memory | Leader election, replication, follower forwarding, throughput scaling |
+| **Persistent** | `--persistent` | Per-node host volume `/tmp/raft-data-hammer-<pid>-nN` mounted at `/data`, container started with `--data-dir /data` | File-backed SQLite pages + WAL, Raft log file, staged/published snapshot generations, snapshot membership metadata, log compaction, and restart persistence |
+
+**In-memory runs do not test snapshots.** In this mode there is no snapshot path, so `take_snapshot` is a no-op: no snapshot file is written, no snapshot generation is staged/published, and no snapshot membership metadata or restart recovery is exercised. An in-memory run can therefore pass with 0 failures while a persistent run is corrupting snapshots or failing to forward after them (the class of bug tracked in issue #254). The historical benchmark results below are in-memory runs and say nothing about file-backed behaviour.
+
+**Persistent runs** mount one host directory per node and pass it as `--data-dir`, so every node writes its database, WAL, log and snapshot generations to disk. Chaos restarts reuse the same volume, which is what proves restart persistence. Unless `--keep` is set, `hammer` removes containers, the Podman network and all `/tmp/raft-data-hammer-*` data directories at exit; with `--keep` they remain for inspection and must be cleaned up manually. `--persistent` has no effect with `--connect` (hammer only controls containers it starts).
+
+### Persistent encrypted regression (required gate)
+
+The canonical persistent regression crosses `SNAPSHOT_INTERVAL = 256` by a wide margin:
+
+```bash
+just test-hammer-persistent
+# equivalent direct invocation (the recipe also passes --keep, then runs
+# hammer-verify-snapshots and cleanup):
+bin/hammer --persistent --encrypt --nodes 3 --writers 20 --duration 30
+```
+
+`just test-hammer-persistent` builds `bin/hammer` and the `trash-panda-raft` image, runs the 3-node / 20-writer / 30-second persistent encrypted cluster with `--keep`, asserts `Failed: 0`, runs `just hammer-verify-snapshots` against the host data dirs, then runs `just hammer-cleanup` and `just hammer-verify-cleanup`. Twenty writers sustain roughly a thousand writes per second, so a 30-second run commits tens of thousands of entries — dozens of `SNAPSHOT_INTERVAL` boundaries. That forces snapshot generation staging, pointer publication, old-generation cleanup, log compaction, snapshot membership metadata serialisation, follower catch-up via `InstallSnapshot`, and restart recovery from file-backed state.
+
+**Expected result:** exit 0, `Failed: 0`, all 3 nodes report the same row count, and the persistent verification block confirms:
+
+- `Written > 256` (the run actually crossed `SNAPSHOT_INTERVAL`).
+- At least one node reports `has_snapshot_file=true` with `snapshot_last_index >= 256`. In a stable run every node may show `snap=true`, but a follower that has not lagged enough may keep the full log instead; the check therefore requires at least one file-backed snapshot rather than claiming every follower has one.
+- Snapshot membership is complete for all nodes (`n1`, `n2`, `n3` present and routable).
+- Every node's data directory contains `data.db`, `raft_state.json`, and `raft_log.jsonl`.
+- The post-run forwarding probe succeeds on every node (see below).
+- Cleanup leaves no `raft-n*-hammer-*` containers/network or `/tmp/raft-data-hammer-*` directories behind (unless `--keep` was passed, in which case `just hammer-cleanup` / `hammer-verify-cleanup` handles them).
+
+**Policy:** this is a required regression run — it must pass before tagging a release (pre-release gate). Locally, run `just test-hammer-persistent` (and `just test-hammer-persistent-chaos` for the chaos variant). In CI it is the `persistent-hammer` job in `.github/workflows/rpm.yml`, which runs both recipes and is listed in `release.needs` (alongside `binary` and `rpm`), so a failure blocks the release. Do not fall back to the in-memory run, because in-memory cannot see snapshot or WAL regressions.
+
+### Persistent chaos coverage
+
+Exercise kills/restarts on top of file-backed state:
+
+```bash
+just test-hammer-persistent-chaos
+# equivalent direct invocation:
+bin/hammer --nodes 3 --writers 20 --duration 45 --persistent --encrypt \
+  --chaos --chaos-interval 5 --chaos-recover 3 --chaos-min-alive 2
+```
+
+The recipe uses a 45-second write phase so multiple kill/restart cycles happen; every 5 seconds a random node is killed (down to `--chaos-min-alive 2`, i.e. quorum) and restarted 3 seconds later. It also asserts `Kills >= 1` and `Restarts >= Kills` from the run log, then runs `just hammer-verify-snapshots`, `just hammer-cleanup`, and `just hammer-verify-cleanup`. With hammer's default `--chaos-min-alive` = quorum the same behaviour applies if you omit the flag.
+
+**Expected failure/failover behaviour:**
+
+- Some writes may fail while a node is being killed or restarted (connection errors/timeouts), so `Failed` can be non-zero; this is expected during the kill window, not a regression by itself.
+- A write that reported an error may still have committed before the node died. Verification therefore accepts a final row count in `[Written, Written + Failed]` and checks that every acknowledged ID is present.
+- Any node left dead at the end of the write phase is restarted before verification; the convergence timeout is 120s in chaos mode (10s otherwise).
+- All nodes must converge on the same row count, and forwarding must work after snapshots: restarted nodes recover from their data directory and catch up via snapshots, and subsequent writes — including those sent through followers — must still reach and commit on the leader. A cluster that cannot converge or forward fails with a non-zero exit.
+
+### Post-run forwarding diagnostic
+
+At the end of the run, after the write/snapshot phase and the consistency check, hammer runs a forwarding probe on the current cluster state. It proposes one uniquely identified `probe_<i>_<pid>` row through **each** node's client API (so followers must forward to the current leader), then waits for that exact row ID to be visible on **every** node. If any node fails to forward or the row is not visible everywhere, hammer prints the failing node and missing nodes, and exits non-zero. This turns post-snapshot forwarding corruption (issue #254) into an immediate, attributable failure.
+
 ---
 
-## Results — 3-node cluster, 30 seconds
+## Historical results — pre-0.9.0, in-memory
+
+> **Historical only.** The results in this section were captured before 0.9.0 with the default **in-memory** (non-persistent) hammer mode. `take_snapshot` is a no-op in that mode, so these numbers do not cover file-backed storage, WAL, snapshots, or restart persistence, and should not be compared against persistent runs. For current coverage see [Results: v0.9.0+ persistent and encrypted](#results-v090-persistent-and-encrypted).
+
+### 3-node cluster, 30 seconds
 
 | Parameter      | Value                |
 |----------------|----------------------|
@@ -100,7 +165,7 @@ bin/hammer --build --nodes 3 --writers 20 --duration 30
 
 ---
 
-## Results — 6-node cluster, 30 seconds
+### 6-node cluster, 30 seconds
 
 | Parameter      | Value                |
 |----------------|----------------------|
@@ -148,7 +213,7 @@ Throughput drops from 4,289 (3-node) to 2,956 (6-node) as the majority requireme
 
 ---
 
-## Results — 9-node cluster, 30 seconds
+### 9-node cluster, 30 seconds
 
 | Parameter      | Value                |
 |----------------|----------------------|
@@ -192,7 +257,7 @@ Throughput drops from 4,289 (3-node) to 2,956 (6-node) as the majority requireme
 
 ---
 
-## Results — 12-node cluster, 30 seconds
+### 12-node cluster, 30 seconds
 
 | Parameter      | Value                |
 |----------------|----------------------|
@@ -233,7 +298,7 @@ Throughput drops from 4,289 (3-node) to 2,956 (6-node) as the majority requireme
 
 ---
 
-## Results — 15-node cluster, 30 seconds
+### 15-node cluster, 30 seconds
 
 | Parameter      | Value                |
 |----------------|----------------------|
@@ -276,7 +341,7 @@ Throughput drops from 4,289 (3-node) to 2,956 (6-node) as the majority requireme
 
 ---
 
-## Summary
+### Summary — historical in-memory
 
 | Nodes | Quorum | Written  | Failed | Throughput  | Consistent |
 |-------|--------|----------|--------|-------------|------------|
@@ -287,3 +352,91 @@ Throughput drops from 4,289 (3-node) to 2,956 (6-node) as the majority requireme
 | 15    | 8      | 27,032   | 0      | 900 w/s     | ✓          |
 
 Throughput scales down with quorum size as expected: each additional majority node adds one more round-trip per write commit.
+
+---
+
+## Results: v0.9.0+ persistent and encrypted
+
+Captured from a real run of the canonical persistent encrypted regression:
+
+```bash
+just build-hammer
+bin/hammer --image trash-panda-raft --nodes 3 --writers 20 --duration 30 --persistent --encrypt
+```
+
+**Captured 2026-12-29, exit status 0.** `just hammer-verify-cleanup` afterwards reported `✓ hammer cleanup verified: no containers, networks, or data dirs left behind`.
+
+| Parameter      | Value                                            |
+|----------------|--------------------------------------------------|
+| Nodes          | 3                                                |
+| Writers        | 20 concurrent fibers                             |
+| Duration       | 30 s                                             |
+| Mode           | `--persistent --encrypt` (file-backed)           |
+| Image          | trash-panda-raft                                 |
+| Written        | 32,163                                           |
+| Failed         | 0                                                |
+| Throughput     | 1,070 writes/s                                   |
+| Snapshots      | `snap=true` on n1, n2, n3; `sni` = 14570 (n1), 31935 (n2), 31935 (n3); `bi` = 14570 / 31935 / 31935 |
+| Forwarding probe | Passed on all 3 nodes (forwarded + visible on all 3) |
+| Consistent     | ✓ All 3 nodes: 32,163 acknowledged rows          |
+
+Only the leader n3 (127.0.0.1:40109) had `hb=32605ms`; n1 and n2 were followers. In this run every node happened to report `snap=true` (n1 at an earlier snapshot index than n2/n3), but that is not required by the check: followers that have not lagged may retain the full log, and hammer only requires at least one node with `has_snapshot_file=true` and `snapshot_last_index >= 256`.
+
+Output (lightly trimmed: port numbers kept, per-second progress meter omitted):
+
+```text
+► Starting 3-node cluster (image: trash-panda-raft)
+  encryption enabled (ChaCha20-Poly1305)
+  n1  →  127.0.0.1:46879
+  n2  →  127.0.0.1:35225
+  n3  →  127.0.0.1:40109
+► Waiting for leader  →  leader: n3(127.0.0.1:40109)
+
+► Hammering  writers=20  duration=30s  nodes=3
+  (writes spread round-robin across all nodes — followers forward to leader)
+
+────────────────────────────────────────────────────────
+  Write phase complete
+  Duration   : 30.1s
+  Written    : 32163
+  Failed     : 0
+  Throughput : 1070 writes/s
+────────────────────────────────────────────────────────
+
+► Waiting for all nodes to converge (timeout 10s)... converged in 2s
+
+► Verifying 3 nodes:
+  n1(127.0.0.1:46879)        32163 rows
+  n2(127.0.0.1:35225)        32163 rows
+  n3(127.0.0.1:40109)        32163 rows
+
+► Diagnostics (ci / la / li / bi / sni / snap / hb):
+  n1(127.0.0.1:46879)      ci=32165   la=32165   li=32165   bi=14570   sni=14570   snap=true  hb=0ms
+  n2(127.0.0.1:35225)      ci=32165   la=32165   li=32165   bi=31935   sni=31935   snap=true  hb=0ms
+  n3(127.0.0.1:40109)      ci=32165   la=32165   li=32165   bi=31935   sni=31935   snap=true  hb=32605ms  [LEADER]
+    n1     next=32166 match=32165
+    n2     next=32166 match=32165
+
+► Verifying persistent snapshot/data-dir regression coverage (SNAPSHOT_INTERVAL=256):
+  ✓ Row count 32163 exceeds SNAPSHOT_INTERVAL=256 by 31907.
+  ✓ n1(127.0.0.1:46879)      snapshot_last_index=14570 has_snapshot_file=true
+  ✓ n2(127.0.0.1:35225)      snapshot_last_index=31935 has_snapshot_file=true
+  ✓ n3(127.0.0.1:40109)      snapshot_last_index=31935 has_snapshot_file=true
+  ✓ File-backed snapshot present on: n1(127.0.0.1:46879), n2(127.0.0.1:35225), n3(127.0.0.1:40109)
+  Data directories:
+  ✓ n1(127.0.0.1:46879)      /tmp/raft-data-hammer-3005845-n1 (11 files)
+  ✓ n2(127.0.0.1:35225)      /tmp/raft-data-hammer-3005845-n2 (11 files)
+  ✓ n3(127.0.0.1:40109)      /tmp/raft-data-hammer-3005845-n3 (10 files)
+
+✓  All 3 nodes consistent: 32163 acknowledged rows confirmed on every node.
+► Forwarding probe (propose via each node, then verify visibility on all nodes):
+  leader: n3(127.0.0.1:40109)
+  ✓ n1(127.0.0.1:46879)      forwarded+visible on all 3 nodes
+  ✓ n2(127.0.0.1:35225)      forwarded+visible on all 3 nodes
+  ✓ n3(127.0.0.1:40109)      forwarded+visible on all 3 nodes
+✓ Forwarding probe passed on every node after snapshots.
+
+Tearing down cluster... done.
+```
+
+Zero failed writes. All 3 nodes converged on 32,163 acknowledged rows, and the verification confirmed file-backed snapshots, data-dir files, membership, and post-snapshot forwarding through every node.

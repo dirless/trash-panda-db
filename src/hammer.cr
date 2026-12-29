@@ -62,10 +62,63 @@ rescue
   false
 end
 
+# Existence probe is separate from run_quiet so teardown can verify that a
+# resource actually disappeared rather than trusting rm's exit status.
+def podman_resource_exists?(kind : String, name : String) : Bool
+  Process.run("podman", [kind, "inspect", name],
+    output: Process::Redirect::Close, error: Process::Redirect::Close).success?
+rescue
+  false
+end
+
+# Tear down every resource hammer started: containers, the private network,
+# and the persistent data dirs (host bind volumes mounted at /data). Returns
+# false when a resource survives removal so the run can fail instead of
+# leaking a cluster. --keep deliberately leaves everything in place and says
+# how to clean up later.
+def teardown_podman_cluster(cnames : Array(String), net_name : String,
+                            data_dirs : Array(String?), keep : Bool) : Bool
+  if keep
+    puts "\n► --keep set: leaving #{cnames.size} container(s), network #{net_name}, and #{data_dirs.compact.size} persistent data dir(s) running/on disk."
+    puts "  Clean up later with: podman rm -f #{cnames.join(" ")}; podman network rm -f #{net_name}"
+    data_dirs.compact.each { |d| puts "  remove data dir: #{d}" }
+    return true
+  end
+
+  print "\nTearing down cluster... "
+  cnames.each { |n| run_quiet("podman", ["rm", "-f", n]) }
+  run_quiet("podman", ["network", "rm", "-f", net_name])
+  data_dirs.each { |d| FileUtils.rm_rf(d) if d }
+
+  problems = [] of String
+  cnames.each do |n|
+    problems << "container #{n} still exists" if podman_resource_exists?("container", n)
+  end
+  problems << "network #{net_name} still exists" if podman_resource_exists?("network", net_name)
+  data_dirs.each do |d|
+    problems << "data dir #{d} still exists" if d && Dir.exists?(d)
+  end
+
+  if problems.empty?
+    puts "done."
+    true
+  else
+    puts "INCOMPLETE — cleanup verification failed:"
+    problems.each { |p| puts "  ✗ #{p}" }
+    false
+  end
+end
+
 # ── Constants ─────────────────────────────────────────────────────────────────
 
 RAFT_PORT   = 9001
 CLIENT_PORT = 9002
+
+# Mirrors RaftNode's private SNAPSHOT_INTERVAL (raft_node.cr): the leader
+# snapshots and compacts once last_applied - snapshot_last_index reaches this
+# many entries. Persistent hammer runs must cross it or the file-backed
+# snapshot path is never exercised; keep the two values in step.
+SNAPSHOT_INTERVAL = 256
 
 # Mirrors RaftDriver's reply cap: bounds memory a hostile or broken peer
 # can force with an endless line (issue #90). Keep in step with
@@ -158,6 +211,19 @@ def rpc_addr(addr : String, action : String, sql : String? = nil) : JSON::Any
   rpc(host, port, action, sql)
 end
 
+# Used by the post-run forwarding probe: the row must be visible with the
+# exact probe id on the queried node, not merely some row in the table.
+def hammer_row_visible?(addr : String, id : String) : Bool
+  r = rpc_addr(addr, "local_query", "SELECT id FROM hammer WHERE id = '#{id}'")
+  return false unless r["ok"]?.try(&.as_bool)
+  rows = r["rows"]?.try(&.as_a) || return false
+  return false if rows.empty?
+  value = rows.first.as_a.first?
+  value ? value.as_s == id : false
+rescue
+  false
+end
+
 # ── Cluster helpers ───────────────────────────────────────────────────────────
 
 def find_free_port : Int32
@@ -237,14 +303,12 @@ if using_podman
   # below (see env_file_written) and deleted at exit.
   env_file = File.tempfile("tpdb-hammer-", ".env").tap { |f| f.close }.path
 
+  teardown_done = false
   at_exit do
     FileUtils.rm_f(env_file)
-    unless keep
-      print "\nTearing down cluster... "
-      cnames.each { |n| run_quiet("podman", ["rm", "-f", n]) }
-      run_quiet("podman", ["network", "rm", "-f", net_name])
-      data_dirs.each { |d| FileUtils.rm_rf(d) if d }
-      puts "done."
+    unless teardown_done
+      teardown_done = true
+      teardown_podman_cluster(cnames, net_name, data_dirs, keep)
     end
   end
 
@@ -373,6 +437,12 @@ dead_mutex = Mutex.new
 if chaos_mode && using_podman
   min_alive = (chaos_min_alive < 0 ? (node_count / 2 + 1) : chaos_min_alive).to_i
   puts "► Chaos monkey enabled  interval=#{chaos_interval}s  recover=#{chaos_recover}s  min_alive=#{min_alive}"
+  if persistent
+    puts "  Expected behavior: kills/restarts while writes are in flight mean some writes"
+    puts "  will fail or be committed-but-unacked during the kill/failover window; that is"
+    puts "  expected. Acknowledged writes must survive, all nodes must converge on the same"
+    puts "  row count once the cluster settles, and the post-run forwarding probe must pass."
+  end
   puts ""
 
   spawn do
@@ -536,6 +606,77 @@ addrs.each do |addr|
 end
 puts ""
 
+# ── Persistent regression verification ────────────────────────────────────────
+
+if persistent
+  puts "► Verifying persistent snapshot/data-dir regression coverage (SNAPSHOT_INTERVAL=#{SNAPSHOT_INTERVAL}):"
+  if n_written <= SNAPSHOT_INTERVAL
+    nodes_ok = false
+    puts "  ✗ Run wrote #{n_written} rows, which does not cross SNAPSHOT_INTERVAL=#{SNAPSHOT_INTERVAL}; snapshots were not exercised."
+    puts "    Use a longer --duration or more --writers (e.g. --persistent --encrypt --nodes 3 --writers 20 --duration 30)."
+  else
+    puts "  ✓ Row count #{n_written} exceeds SNAPSHOT_INTERVAL=#{SNAPSHOT_INTERVAL} by #{n_written - SNAPSHOT_INTERVAL}."
+  end
+
+  expected_node_ids = using_podman ? (1..node_count).map { |i| "n#{i}" } : [] of String
+  snapshot_nodes = [] of String
+  addrs.each do |addr|
+    label = node_label(addrs, addr)
+    r = rpc_addr(addr, "status")
+    unless r["ok"]?.try(&.as_bool)
+      nodes_ok = false
+      puts "  ✗ #{label} status failed: #{r["error"]?}"
+      next
+    end
+    sni = r["snapshot_last_index"]?.try(&.as_i64) || 0_i64
+    has_snap = r["has_snapshot_file"]?.try(&.as_bool) == true
+    if has_snap && sni >= SNAPSHOT_INTERVAL
+      snapshot_nodes << label
+      puts "  ✓ #{label.ljust(24)} snapshot_last_index=#{sni} has_snapshot_file=true"
+    else
+      puts "  · #{label.ljust(24)} snapshot_last_index=#{sni} has_snapshot_file=#{has_snap} (followers may retain the full log)"
+    end
+    if using_podman && expected_node_ids.size > 1
+      node_id = r["node_id"]?.try(&.as_s)
+      members = r["members"]?.try(&.as_h)
+      if node_id && members
+        missing_members = expected_node_ids.reject { |id| id == node_id }.reject { |id| members.has_key?(id) }
+        unless missing_members.empty?
+          nodes_ok = false
+          puts "  ✗ #{label} membership missing after snapshots: #{missing_members.join(", ")}"
+        end
+      end
+    end
+  end
+  if snapshot_nodes.empty?
+    nodes_ok = false
+    puts "  ✗ No node reports a snapshot file covering >= #{SNAPSHOT_INTERVAL} entries; file-backed snapshot coverage is missing."
+  else
+    puts "  ✓ File-backed snapshot present on: #{snapshot_nodes.join(", ")}"
+  end
+
+  if using_podman
+    puts "  Data directories:"
+    data_dirs.each_with_index do |dir, i|
+      label = node_label(addrs, addrs[i])
+      if dir.nil? || !Dir.exists?(dir)
+        nodes_ok = false
+        puts "  ✗ #{label} data dir missing: #{dir || "(unset)"}"
+        next
+      end
+      files = Dir.children(dir) rescue [] of String
+      missing_files = ["data.db", "raft_state.json", "raft_log.jsonl"].reject { |f| File.exists?(File.join(dir, f)) }
+      if missing_files.empty?
+        puts "  ✓ #{label.ljust(24)} #{dir} (#{files.size} files)"
+      else
+        nodes_ok = false
+        puts "  ✗ #{label} data dir #{dir} missing persisted file(s): #{missing_files.join(", ")}"
+      end
+    end
+  end
+  puts ""
+end
+
 unique_counts = counts.values.uniq!
 if unique_counts.empty?
   nodes_ok = false
@@ -643,4 +784,70 @@ else
   end
 end
 
-exit(nodes_ok ? 0 : 1)
+# ── Forwarding probe ──────────────────────────────────────────────────────────
+
+# Post-run probe: submit one write through every node's client API (so every
+# follower must forward to the leader) after any snapshots have compacted the
+# log, then confirm the row is visible on every node. This catches snapshot
+# membership/forwarding regressions directly and names the failing node
+# instead of leaving them to show up as anonymous failed writes.
+probe_ok = true
+puts "► Forwarding probe (propose via each node, then verify visibility on all nodes):"
+probe_leader = wait_for_leader(addrs, 10.seconds)
+if probe_leader.nil?
+  probe_ok = false
+  puts "  ✗ No leader available for forwarding probe."
+else
+  puts "  leader: #{node_label(addrs, probe_leader.not_nil!)}"
+end
+addrs.each_with_index do |addr, i|
+  label = node_label(addrs, addr)
+  hp = split_host_port(addr)
+  unless hp
+    probe_ok = false
+    puts "  ✗ #{label} bad address: #{addr}"
+    next
+  end
+  host, port = hp
+  id = "probe_#{i}_#{Process.pid}"
+  sql = "INSERT INTO hammer (id, writer, seq, port) VALUES ('#{id}', #{1_000_000 + i}, 0, #{port})"
+  r = rpc(host, port, "propose", sql)
+  unless r["ok"]?.try(&.as_bool)
+    probe_ok = false
+    err = r["error"]?.try(&.to_s) || "unknown error"
+    if probe_leader && addr != probe_leader
+      puts "  ✗ #{label} FAILED to forward to leader #{node_label(addrs, probe_leader.not_nil!)}: #{err}"
+    else
+      puts "  ✗ #{label} propose failed: #{err}"
+    end
+    next
+  end
+  deadline = Time.instant + (chaos_mode ? 30 : 5).seconds
+  missing = addrs.dup
+  loop do
+    missing = addrs.reject { |a| hammer_row_visible?(a, id) }
+    break if missing.empty? || Time.instant >= deadline
+    sleep 250.milliseconds
+  end
+  if missing.empty?
+    puts "  ✓ #{label.ljust(24)} forwarded+visible on all #{addrs.size} nodes"
+  else
+    probe_ok = false
+    missing_labels = missing.map { |a| node_label(addrs, a) }.join(", ")
+    if probe_leader && addr != probe_leader
+      puts "  ✗ #{label} forwarded write #{id} not visible on: #{missing_labels}"
+    else
+      puts "  ✗ #{label} write #{id} not visible on: #{missing_labels}"
+    end
+  end
+end
+puts probe_ok ? "✓ Forwarding probe passed on every node after snapshots." : "✗ Forwarding probe FAILED (see failing node above)."
+puts ""
+
+cleanup_ok = true
+if using_podman
+  teardown_done = true
+  cleanup_ok = teardown_podman_cluster(cnames, net_name, data_dirs, keep)
+end
+
+exit((nodes_ok && probe_ok && cleanup_ok) ? 0 : 1)
