@@ -288,7 +288,9 @@ if using_podman
     run_args.concat(volume_args.split) unless volume_args.empty?
     run_args.concat(["--env-file", env_file]) if env_file_written
     run_args.concat(["--", image, "--node-id", node_id,
-                     "--raft", "0.0.0.0:#{RAFT_PORT}", "--client", "0.0.0.0:#{CLIENT_PORT}"])
+                     "--raft", "0.0.0.0:#{RAFT_PORT}", "--client", "0.0.0.0:#{CLIENT_PORT}",
+                     "--advertise-raft", "#{cname}:#{RAFT_PORT}",
+                     "--advertise-client", "#{cname}:#{CLIENT_PORT}"])
     run_args.concat(my_peers.map { |_| "--peer" }.zip(my_peers).flat_map { |flag, spec| [flag, spec] })
     run_args.concat(my_client_peers.map { |_| "--client-peer" }.zip(my_client_peers).flat_map { |flag, spec| [flag, spec] })
     run_args.concat(extra_args.split) unless extra_args.empty?

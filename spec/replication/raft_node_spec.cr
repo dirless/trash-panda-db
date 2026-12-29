@@ -4306,3 +4306,284 @@ class RaftNodeSenderIdentityBindingTest < TPDBTest
     assert_equal Role::Follower, victim.role
   end
 end
+
+# Issue #254: persistent snapshots/config must announce routable self addresses
+# (never the wildcard bind / empty self client) and must never let poisoned
+# wildcard/empty member metadata overwrite known-good leader addresses.
+class RaftNodeAdvertisedAddress254Test < TPDBTest
+  @nodes : Array(RaftNode) = [] of RaftNode
+  @dirs : Array(String) = [] of String
+
+  def teardown
+    @nodes.each { |n| n.stop rescue nil }
+    @dirs.each { |d| system("rm -rf #{d}") rescue nil }
+  end
+
+  private def issue254_track(node : RaftNode) : RaftNode
+    @nodes << node
+    node
+  end
+
+  private def issue254_dir(tag : String) : String
+    dir = File.join(Dir.tempdir, "tpdb_254_#{tag}_#{Process.pid}_#{Random.rand(0xFFFFFF).to_s(16)}")
+    Dir.mkdir_p(dir)
+    @dirs << dir
+    dir
+  end
+
+  private def issue254_members_json(members : Array(LogEntry::Member)) : String
+    %({"members":[#{members.map(&.to_json).join(",")}]})
+  end
+
+  private def issue254_latest_snapshot_meta(dir : String) : SnapshotMetadata
+    gen_meta = Dir.glob(File.join(dir, "raft_snapshot.gen*.json")).max_by? { |p| File.info(p).modification_time }
+    return SnapshotMetadata.from_json(File.read(gen_meta)) if gen_meta
+    SnapshotMetadata.from_json(File.read(File.join(dir, "raft_snapshot.json")))
+  end
+
+  private def issue254_poisoned_members : Array(LogEntry::Member)
+    [
+      LogEntry::Member.new("f", "0.0.0.0:9001", ""),
+      LogEntry::Member.new("leader", "0.0.0.0:9002", ""),
+    ]
+  end
+
+  def test_wildcard_bind_persists_advertised_self_addresses_across_snapshot_and_restart
+    dir = issue254_dir("advertise")
+    port = find_free_port
+    adv_raft = "127.0.0.1:#{port}"
+    adv_client = "127.0.0.1:#{find_free_port}"
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "n1",
+      listen_addr: "0.0.0.0:#{port}",
+      peers: [] of String,
+      sql_db: db,
+      data_dir: dir,
+      advertise_raft_addr: adv_raft,
+      advertise_client_addr: adv_client
+    ))
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    node.propose("CREATE TABLE adv254 (n INTEGER)")
+    256.times { |i| node.propose("INSERT INTO adv254 VALUES (#{i})") }
+    assert wait_until(10000) { node.snapshot_last_index >= 256 }, "snapshot never taken"
+
+    meta = issue254_latest_snapshot_meta(dir)
+    meta_self = meta.members.try(&.find { |m| m.node_id == "n1" })
+    refute_nil meta_self, "snapshot metadata missing self member"
+    assert_equal adv_raft, meta_self.not_nil!.raft_addr
+    assert_equal adv_client, meta_self.not_nil!.client_addr
+    refute_includes meta.to_json, "0.0.0.0"
+
+    # Trigger a membership config write with a full-config "add" entry (a
+    # single-node cluster cannot commit a real add-node without a second vote).
+    term = node.current_term
+    prev_index = node.log_last_index
+    prev_term = prev_index > 0 ? node.log_term_at(prev_index) : 0_i64
+    cfg_members = [
+      LogEntry::Member.new("n1", adv_raft, adv_client),
+    ]
+    cfg_entry = LogEntry.config(term, prev_index + 1, cfg_members)
+    ae_reply = AppendEntriesReply.from_json(review_wire_rpc(port,
+      AppendEntries.new(term, "n1", prev_index, prev_term, [cfg_entry], prev_index + 1)))
+    assert ae_reply.success
+    assert wait_until(3000) { node.commit_index >= prev_index + 1 && node.last_applied >= prev_index + 1 }
+    cfg = JSON.parse(File.read(File.join(dir, "raft_config.json")))
+    cfg_self = cfg["members"].as_a.find { |m| m["node_id"].as_s == "n1" }
+    refute_nil cfg_self, "raft_config.json missing self member"
+    assert_equal adv_raft, cfg_self.not_nil!["raft_addr"].as_s
+    assert_equal adv_client, cfg_self.not_nil!["client_addr"].as_s
+    refute_includes File.read(File.join(dir, "raft_config.json")), "0.0.0.0"
+
+    node.stop
+    db.pager.close rescue nil
+
+    # Restart with a wildcard bind and no advertise args: the self addresses
+    # learned from persisted config/snapshot metadata must still be announced,
+    # not the new wildcard bind or an empty client address.
+    new_port = find_free_port
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node2 = issue254_track(RaftNode.new(
+      node_id: "n1",
+      listen_addr: "0.0.0.0:#{new_port}",
+      peers: [] of String,
+      sql_db: db2,
+      data_dir: dir
+    ))
+    node2.start
+    assert wait_role(node2, Role::Leader, 8000)
+    256.times { |i| node2.propose("INSERT INTO adv254 VALUES (#{1000 + i})") }
+    assert wait_until(10000) { node2.snapshot_last_index >= 512 }, "second snapshot never taken"
+
+    meta2 = issue254_latest_snapshot_meta(dir)
+    meta_self2 = meta2.members.try(&.find { |m| m.node_id == "n1" })
+    refute_nil meta_self2, "restarted snapshot metadata missing self member"
+    assert_equal adv_raft, meta_self2.not_nil!.raft_addr
+    assert_equal adv_client, meta_self2.not_nil!.client_addr
+    refute_includes meta2.to_json, "0.0.0.0"
+  end
+
+  def test_follower_install_snapshot_and_config_preserve_known_good_leader_addresses
+    dir = issue254_dir("snap_preserve")
+    port = find_free_port
+    leader_raft = "127.0.0.1:#{find_free_port}"
+    leader_client = "127.0.0.1:#{find_free_port}"
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db,
+      data_dir: dir,
+      joining: true
+    ))
+    node.start
+    snap = review_make_db_file(File.join(dir, "snap_src.db"), "snap254")
+    members = [
+      LogEntry::Member.new("f", "127.0.0.1:#{port}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("leader", "0.0.0.0:9001", ""),
+    ]
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port,
+      InstallSnapshot.new(1_i64, "leader", 5_i64, 1_i64, Base64.strict_encode(File.read(snap)), 0_i64, true, members)))
+    assert reply.success, "snapshot with recoverable wildcard leader metadata was rejected"
+    assert_equal leader_client, node.client_addr_for("leader")
+    assert_equal leader_raft, node.members["leader"][:raft]
+    assert_equal leader_client, node.members["leader"][:client]
+    cfg = JSON.parse(File.read(File.join(dir, "raft_config.json")))
+    cfg_leader = cfg["members"].as_a.find { |m| m["node_id"].as_s == "leader" }
+    refute_nil cfg_leader
+    assert_equal leader_raft, cfg_leader.not_nil!["raft_addr"].as_s
+    assert_equal leader_client, cfg_leader.not_nil!["client_addr"].as_s
+    refute_includes File.read(File.join(dir, "raft_config.json")), "0.0.0.0"
+
+    # Applying a replicated full-config entry with wildcard leader metadata
+    # preserves the known leader and still honors legitimate member removal.
+    dir2 = issue254_dir("cfg_preserve")
+    port2 = find_free_port
+    extra_raft = "127.0.0.1:#{find_free_port}"
+    extra_client = "127.0.0.1:#{find_free_port}"
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir2, "data.db")))
+    node2 = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port2}",
+      peers: ["leader=#{leader_raft}", "extra=#{extra_raft}"],
+      client_peers: {"leader" => leader_client, "extra" => extra_client},
+      sql_db: db2,
+      data_dir: dir2,
+      joining: true
+    ))
+    node2.start
+    assert node2.members.has_key?("extra")
+    config_members = [
+      LogEntry::Member.new("f", "127.0.0.1:#{port2}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("leader", "0.0.0.0:9001", ""),
+    ]
+    entry = LogEntry.config(1_i64, 1_i64, config_members)
+    ae_reply = AppendEntriesReply.from_json(review_wire_rpc(port2,
+      AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [entry], 1_i64)))
+    assert ae_reply.success
+    assert wait_until(3000) { node2.commit_index >= 1_i64 && node2.last_applied >= 1_i64 }
+    assert_equal leader_raft, node2.members["leader"][:raft]
+    assert_equal leader_client, node2.members["leader"][:client]
+    assert_equal leader_client, node2.client_addr_for("leader")
+    refute node2.members.has_key?("extra"), "member absent from valid new config was not removed"
+  end
+
+  def test_install_snapshot_rejects_unrecoverable_invalid_member_metadata
+    dir = issue254_dir("snap_reject")
+    port = find_free_port
+    leader_raft = "127.0.0.1:#{find_free_port}"
+    leader_client = "127.0.0.1:#{find_free_port}"
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db,
+      data_dir: dir,
+      joining: true
+    ))
+    node.start
+    snap = review_make_db_file(File.join(dir, "snap_src.db"), "bad254")
+    members = [
+      LogEntry::Member.new("f", "127.0.0.1:#{port}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("leader", "0.0.0.0:9001", ""),
+      LogEntry::Member.new("rogue", "0.0.0.0:9003", "0.0.0.0:9004"),
+    ]
+    reply = InstallSnapshotReply.from_json(review_wire_rpc(port,
+      InstallSnapshot.new(1_i64, "leader", 5_i64, 1_i64, Base64.strict_encode(File.read(snap)), 0_i64, true, members)))
+    refute reply.success, "snapshot with an unresolvable wildcard member was accepted"
+    assert_equal 0_i64, node.snapshot_last_index
+    refute node.members.has_key?("rogue")
+    assert_equal leader_raft, node.members["leader"][:raft]
+    assert_equal leader_client, node.client_addr_for("leader")
+  end
+
+  def test_restart_from_poisoned_config_and_snapshot_preserves_good_addresses
+    dir = issue254_dir("poison_cfg")
+    leader_raft = "127.0.0.1:#{find_free_port}"
+    leader_client = "127.0.0.1:#{find_free_port}"
+    File.write(File.join(dir, "raft_config.json"), issue254_members_json(issue254_poisoned_members))
+    port = find_free_port
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db,
+      data_dir: dir,
+      joining: true
+    ))
+    assert_equal leader_raft, node.members["leader"][:raft]
+    assert_equal leader_client, node.members["leader"][:client]
+    assert_equal leader_client, node.client_addr_for("leader")
+
+    dir2 = issue254_dir("poison_snap")
+    review_make_db_file(File.join(dir2, "raft_snapshot.db"), "poison254")
+    File.write(File.join(dir2, "raft_snapshot.json"),
+      %({"last_included_index":7,"last_included_term":1,"members":[#{issue254_poisoned_members.map(&.to_json).join(",")}]}))
+    port2 = find_free_port
+    db2 = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir2, "data.db")))
+    node2 = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port2}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db2,
+      data_dir: dir2,
+      joining: true
+    ))
+    assert_equal 7_i64, node2.snapshot_last_index
+    assert_equal leader_raft, node2.members["leader"][:raft]
+    assert_equal leader_client, node2.members["leader"][:client]
+    assert_equal leader_client, node2.client_addr_for("leader")
+  end
+
+  def test_constructor_rejects_wildcard_and_malformed_advertise_addresses
+    port = find_free_port
+    ["0.0.0.0:9001", "[::]:9001", "127.0.0.1:0", "not-an-addr"].each do |bad|
+      pattern = bad.starts_with?("0.0.0.0") || bad.starts_with?("[::]") ? /wildcard/ : /HOST:PORT/
+      assert_raises_matching(ArgumentError, pattern) do
+        RaftNode.new(node_id: "n1", listen_addr: "127.0.0.1:#{port}", peers: [] of String, advertise_raft_addr: bad)
+      end
+      assert_raises_matching(ArgumentError, pattern) do
+        RaftNode.new(node_id: "n1", listen_addr: "127.0.0.1:#{port}", peers: [] of String, advertise_client_addr: bad)
+      end
+    end
+
+    # A valid explicit advertise pair is accepted (and must not be rejected
+    # just because the listen address is wildcard).
+    node = issue254_track(RaftNode.new(
+      node_id: "n1",
+      listen_addr: "0.0.0.0:#{port}",
+      peers: [] of String,
+      advertise_raft_addr: "127.0.0.1:#{port}",
+      advertise_client_addr: "127.0.0.1:#{find_free_port}"
+    ))
+    node.stop
+  end
+end

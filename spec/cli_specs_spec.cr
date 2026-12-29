@@ -13,6 +13,7 @@ module CliSpecsHelpers
     NODE_ID RAFT_PORT CLIENT_PORT RAFT_PEERS CLIENT_PEERS DATA_DIR
     DNS_PEERS DNS_RAFT_PORT DNS_CLIENT_PORT DNS_MINIMUM_CLUSTER_SIZE
     TPDB_CLIENT_TOKEN TPDB_REPLICATION_KEY
+    RAFT_ADVERTISE_ADDR CLIENT_ADVERTISE_ADDR
   ]
 
   def with_cli_env(saved : Hash(String, String?)) : Nil
@@ -70,8 +71,40 @@ class TrashPandaDbParseConfigTest < TPDBTest
     assert_equal({"n2" => "10.0.0.2:9002", "n3" => "10.0.0.3:9002"}, cfg.client_peers)
     assert_nil cfg.data_dir
     assert_nil cfg.join_addr
+    assert_nil cfg.advertise_raft_addr
+    assert_nil cfg.advertise_client_addr
     refute cfg.joining?
     refute cfg.insecure_raft
+  end
+
+  def test_advertise_flags_parse_and_override_env
+    cfg = run_with_clean_env(
+      ["--node-id", "n1",
+       "--advertise-raft", "10.0.0.5:9001",
+       "--advertise-client", "10.0.0.5:9002"],
+      {"RAFT_ADVERTISE_ADDR" => "10.0.0.6:9001",
+       "CLIENT_ADVERTISE_ADDR" => "10.0.0.6:9002"})
+    assert_equal "10.0.0.5:9001", cfg.advertise_raft_addr
+    assert_equal "10.0.0.5:9002", cfg.advertise_client_addr
+  end
+
+  def test_advertise_env_is_used_when_flags_absent
+    cfg = run_with_clean_env([] of String,
+      {"NODE_ID" => "n1",
+       "RAFT_ADVERTISE_ADDR" => "db1.internal:9001",
+       "CLIENT_ADVERTISE_ADDR" => "db1.internal:9002"})
+    assert_equal "db1.internal:9001", cfg.advertise_raft_addr
+    assert_equal "db1.internal:9002", cfg.advertise_client_addr
+  end
+
+  def test_advertise_ipv6_flags_parse
+    cfg = run_with_clean_env(
+      ["--node-id", "n1",
+       "--advertise-raft", "[2001:db8::5]:9001",
+       "--advertise-client", "[2001:db8::5]:9002"],
+      {} of String => String)
+    assert_equal "[2001:db8::5]:9001", cfg.advertise_raft_addr
+    assert_equal "[2001:db8::5]:9002", cfg.advertise_client_addr
   end
 
   def test_insecure_raft_flag_parses
@@ -117,6 +150,7 @@ class TrashPandaDbParseConfigTest < TPDBTest
       ["--dns-peers", "db.example.com", "--dns-minimum-cluster-size", "3"],
       {"RAFT_PORT" => "9001"}, resolver)
     assert_equal "10.0.0.1", cfg.node_id
+    assert_equal "10.0.0.1", cfg.own_ip
     assert_equal ["10.0.0.2=10.0.0.2:9001", "10.0.0.3=10.0.0.3:9001"], cfg.peers
     assert_equal "10.0.0.2:9002", cfg.client_peers["10.0.0.2"]
     assert_equal "db.example.com", seen_host
@@ -191,6 +225,8 @@ class TrashPandaDbParseConfigTest < TPDBTest
     assert_includes banner, "--join"
     assert_includes banner, "--data-dir"
     assert_includes banner, "--insecure-raft"
+    assert_includes banner, "--advertise-raft"
+    assert_includes banner, "--advertise-client"
   end
 end
 
@@ -346,6 +382,104 @@ class RaftNodeServerSplitHostPortTest < TPDBTest
     raft, client = RaftNodeServer.substituted_join_addrs("0.0.0.0:9001", "[::]:9002", "10.0.0.9")
     assert_equal "10.0.0.9:9001", raft
     assert_equal "10.0.0.9:9002", client
+  end
+end
+
+class RaftNodeServerAdvertiseAddressTest < TPDBTest
+  def test_explicit_advertise_wins_and_is_validated
+    assert_equal "10.0.0.9:9001", RaftNodeServer.derive_advertise_addr(
+      "--advertise-raft", "0.0.0.0:9001", "10.0.0.9:9001")
+  end
+
+  def test_non_wildcard_bind_is_used_verbatim
+    called = false
+    route = ->(h : String) { called = true; nil.as(String?) }
+    interfaces = -> { called = true; ["10.0.0.7"] }
+    assert_equal "10.1.2.3:9001", RaftNodeServer.derive_advertise_addr(
+      "--advertise-raft", "10.1.2.3:9001", nil, [] of String, route, interfaces)
+    assert_equal "db1.internal:9002", RaftNodeServer.derive_advertise_addr(
+      "--advertise-client", "db1.internal:9002", nil, [] of String, route, interfaces)
+    assert_equal "[2001:db8::3]:9001", RaftNodeServer.derive_advertise_addr(
+      "--advertise-raft", "[2001:db8::3]:9001", nil, [] of String, route, interfaces)
+    refute called, "non-wildcard bind must not consult route/interface resolvers"
+  end
+
+  def test_wildcard_bind_derives_from_first_routable_hint
+    seen = [] of String
+    route = ->(h : String) do
+      seen << h
+      h == "10.0.0.2" ? "10.0.0.9".as(String?) : nil.as(String?)
+    end
+    interfaces = -> { raise "interface fallback should not run" }
+    assert_equal "10.0.0.9:9001", RaftNodeServer.derive_advertise_addr(
+      "--advertise-raft", "0.0.0.0:9001", nil, ["10.0.0.2", "10.0.0.3"], route, interfaces)
+    assert_equal ["10.0.0.2"], seen
+  end
+
+  def test_wildcard_bind_brackets_ipv6_derived_host
+    route = ->(h : String) { "2001:db8::9".as(String?) }
+    interfaces = -> { [] of String }
+    assert_equal "[2001:db8::9]:9002", RaftNodeServer.derive_advertise_addr(
+      "--advertise-client", "[::]:9002", nil, ["10.0.0.2"], route, interfaces)
+  end
+
+  def test_wildcard_falls_back_to_non_loopback_interface
+    route = ->(h : String) { nil.as(String?) }
+    interfaces = -> { ["127.0.0.1", "0.0.0.0", "10.0.0.7"] }
+    assert_equal "10.0.0.7:9001", RaftNodeServer.derive_advertise_addr(
+      "--advertise-raft", "0.0.0.0:9001", nil, ["10.0.0.2"], route, interfaces)
+  end
+
+  def test_wildcard_with_no_derivable_host_raises_actionable_error
+    route = ->(h : String) { nil.as(String?) }
+    interfaces = -> { ["127.0.0.1", "::1", "0.0.0.0"] }
+    ex = assert_raises(ArgumentError) do
+      RaftNodeServer.derive_advertise_addr(
+        "--advertise-raft", "0.0.0.0:9001", nil, ["10.0.0.2"], route, interfaces)
+    end
+    assert_includes ex.message.to_s, "--advertise-raft"
+    assert_includes ex.message.to_s, "--advertise-client"
+  end
+
+  def test_validate_advertise_addr_accepts_valid_addresses
+    RaftNodeServer.validate_advertise_addr!("--advertise-raft", "10.0.0.2:9001")
+    RaftNodeServer.validate_advertise_addr!("--advertise-client", "node-1.example_2:9002")
+    RaftNodeServer.validate_advertise_addr!("--advertise-raft", "[2001:db8::1]:9001")
+  end
+
+  def test_validate_advertise_addr_rejects_malformed_and_wildcard
+    ["", "not-an-addr", "host:", ":9001", "host:0", "host:65536",
+     "host:abc", "bad host:9001", "0.0.0.0:9001", "[::]:9001"].each do |bad|
+      assert_raises_matching(ArgumentError, /--advertise-raft/) do
+        RaftNodeServer.validate_advertise_addr!("--advertise-raft", bad)
+      end
+    end
+    ex = assert_raises(ArgumentError) do
+      RaftNodeServer.validate_advertise_addr!("--advertise-client", "0.0.0.0:9002")
+    end
+    assert_includes ex.message.to_s, "wildcard"
+  end
+
+  def test_derive_rejects_invalid_explicit_advertise
+    assert_raises_matching(ArgumentError, /--advertise-client/) do
+      RaftNodeServer.derive_advertise_addr(
+        "--advertise-client", "0.0.0.0:9002", "0.0.0.0:9002")
+    end
+  end
+
+  def test_config_carries_advertise_fields
+    cfg = RaftNodeServer::Config.new(
+      "n1", "0.0.0.0:9001", "0.0.0.0:9002",
+      [] of String, {} of String => String, nil, nil,
+      advertise_raft_addr: "10.0.0.2:9001",
+      advertise_client_addr: "10.0.0.2:9002")
+    assert_equal "10.0.0.2:9001", cfg.advertise_raft_addr
+    assert_equal "10.0.0.2:9002", cfg.advertise_client_addr
+    legacy = RaftNodeServer::Config.new(
+      "n1", "127.0.0.1:9001", "127.0.0.1:9002",
+      [] of String, {} of String => String, nil, nil)
+    assert_nil legacy.advertise_raft_addr
+    assert_nil legacy.advertise_client_addr
   end
 end
 

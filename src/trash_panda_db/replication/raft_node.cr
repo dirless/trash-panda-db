@@ -103,6 +103,11 @@ module TrashPandaDB::Replication
   # any legitimate entry while bounding the token/lex work apply does on
   # an attacker-shaped entry. Mirrors MAX_BATCH_BYTES deliberately.
   private MAX_REPLICATED_SQL_BYTES = 3 * 1024 * 1024
+  # Bind-all hosts that are valid for a listener but can never be announced as
+  # a cluster-reachable member address. Mirrors WILDCARD_HOSTS / wildcard_host?
+  # in trashpandadb.cr so a wildcard cannot enter snapshots or raft_config.json
+  # via a wildcard bind and break follower -> leader forwarding (#254).
+  private ADVERTISE_WILDCARD_HOSTS = {"0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0"}
 
   class LineTooLong < Exception
     def initialize(limit : Int32)
@@ -346,6 +351,17 @@ module TrashPandaDB::Replication
 
     @peers : Hash(String, String)         # node_id => raft_addr
     @client_peers : Hash(String, String)  # node_id => client_addr
+    # The addresses this node announces for itself in membership metadata.
+    # @listen_addr may be a wildcard bind (0.0.0.0 / [::]) and the self client
+    # entry in @client_peers is usually absent (--peer/--client-peer only
+    # describe other nodes), so emitting those raw values in snapshots or
+    # raft_config.json poisons followers with an unroutable leader (#254).
+    # Explicit advertise_* arguments are authoritative; otherwise a valid
+    # non-wildcard bind / learned self member supplies the address.
+    @explicit_self_raft_addr : String?
+    @explicit_self_client_addr : String?
+    @self_raft_addr : String
+    @self_client_addr : String
     @cipher : Cipher?
     # Cipher ownership for #stop's key zeroing (R-12 / #231): true only
     # when this node created its Cipher from the environment. An
@@ -457,7 +473,9 @@ module TrashPandaDB::Replication
       cipher : Cipher? = nil,
       connection_total_timeout : Time::Span = CONNECTION_TOTAL_TIMEOUT,
       previous_replication_key : String? = nil,
-      previous_replication_key_set : Bool = false
+      previous_replication_key_set : Bool = false,
+      advertise_raft_addr : String? = nil,
+      advertise_client_addr : String? = nil
     )
       # An injected Cipher is forked per node (Cipher#fork): the node gets
       # its own salt/sequence/replay windows over the same keys. Sharing
@@ -508,6 +526,26 @@ module TrashPandaDB::Replication
       end
       @peers = parse_peers(peers)
       @client_peers = client_peers.dup
+      # Validate explicit advertise addresses before they can be persisted in
+      # membership metadata: a wildcard or malformed address would leave every
+      # follower unable to reach this node (same invariants as the join RPC
+      # validation in trashpandadb.cr).
+      if advertise_raft_addr
+        validate_announce_addr!("advertise_raft_addr", advertise_raft_addr)
+      end
+      if advertise_client_addr
+        validate_announce_addr!("advertise_client_addr", advertise_client_addr)
+      end
+      @explicit_self_raft_addr = advertise_raft_addr
+      @explicit_self_client_addr = advertise_client_addr
+      # Backward-compatible fallbacks for callers that pass loopback/embedded
+      # addresses with no explicit advertise arguments: a non-wildcard listen
+      # address is already dialable, while a wildcard listen must stay as-is
+      # only until a valid self member / explicit advertise is learned.
+      known_client = @client_peers[@node_id]?
+      @self_raft_addr = advertise_raft_addr || @listen_addr
+      @self_client_addr = advertise_client_addr ||
+                          (known_client && valid_announce_addr?(known_client) ? known_client : "")
       @data_dir = data_dir
       @role = Role::Follower
       @current_term = 0_i64
@@ -791,28 +829,160 @@ module TrashPandaDB::Replication
 
   private def current_members_locked : Array(LogEntry::Member)
     members = [] of LogEntry::Member
-    members << LogEntry::Member.new(@node_id, @listen_addr, @client_peers[@node_id]? || "")
+    members << LogEntry::Member.new(@node_id, @self_raft_addr, @self_client_addr)
     @peers.each do |id, raft_addr|
       members << LogEntry::Member.new(id, raft_addr, @client_peers[id]? || "")
     end
     members
   end
 
-  private def install_config_locked(members : Array(LogEntry::Member), persist : Bool = true) : Nil
-  @peers.clear
-  @client_peers.clear
-  @awaiting_config = false
-  members.each do |member|
-    next if member.node_id == @node_id
-    @peers[member.node_id] = member.raft_addr
-    @client_peers[member.node_id] = member.client_addr
-    @next_index[member.node_id] ||= @log.last_index + 1
-    @match_index[member.node_id] ||= 0_i64
+  # A self entry in config/snapshot metadata carries the addresses this node
+  # announced when it joined. A joining node (which never sees its own
+  # --peer/--client-peer flags) learns those routable addresses here; an
+  # explicit advertise_* argument always wins, and an invalid entry can never
+  # overwrite an explicit or already-known-good self address (#254).
+  private def adopt_self_member_locked(member : LogEntry::Member) : Nil
+    if @explicit_self_raft_addr.nil? && valid_announce_addr?(member.raft_addr)
+      @self_raft_addr = member.raft_addr
+    end
+    if @explicit_self_client_addr.nil? && valid_announce_addr?(member.client_addr)
+      @self_client_addr = member.client_addr
+    end
   end
-  @client_peers[@node_id] = members.find { |m| m.node_id == @node_id }.try(&.client_addr) || @client_peers[@node_id]? || ""
-  save_persistent_config if persist
-  current_addrs = @peers.values
-  spawn { resolve_configured_peers(current_addrs) }
+
+  # Resolves one member entry against the current local addresses. Metadata is
+  # validated like a join announcement: raft_addr must be a routable HOST:PORT,
+  # and client_addr must be routable when present (empty stays allowed for
+  # embedded/raft-only nodes with no client API, preserving existing behavior).
+  # When metadata is missing/wildcard/malformed for a member we already know
+  # under a good address (explicit CLI peers/client_peers, previously applied
+  # config), that known-good address is preserved -- this is also the v0.9.0
+  # poisoned-config upgrade path. Returns nil only when no good address exists
+  # anywhere for a non-self member, so callers can reject/skip it rather than
+  # storing an unroutable member (#254).
+  private def resolve_member_locked(member : LogEntry::Member) : LogEntry::Member?
+    id = member.node_id
+    raft = if valid_announce_addr?(member.raft_addr)
+             member.raft_addr
+           elsif id == @node_id && valid_announce_addr?(@self_raft_addr)
+             @self_raft_addr
+           else
+             known = @peers[id]?
+             known && valid_announce_addr?(known) ? known : nil
+           end
+    return nil unless raft
+    client = if valid_announce_addr?(member.client_addr)
+               member.client_addr
+             elsif id == @node_id && valid_announce_addr?(@self_client_addr)
+               @self_client_addr
+             else
+               known = @client_peers[id]?
+               if known && valid_announce_addr?(known)
+                 known
+               elsif member.client_addr.empty?
+                 "" # no client plane in embedded/raft-only members
+               else
+                 nil # wildcard/malformed client with no known-good replacement
+               end
+             end
+    return nil unless client
+    LogEntry::Member.new(id, raft, client)
+  end
+
+  private def member_metadata_clean?(member : LogEntry::Member) : Bool
+    return false unless valid_announce_addr?(member.raft_addr)
+    member.client_addr.empty? || valid_announce_addr?(member.client_addr)
+  end
+
+  # Sanitizes a full membership list before it replaces @peers/@client_peers.
+  # reject_unresolvable is used for network InstallSnapshot: a snapshot with a
+  # non-self member that has no valid address anywhere is rejected outright.
+  # Startup paths instead pass preserve_absent_on_invalid so an upgrade from a
+  # v0.9.0 poisoned raft_config.json/snapshot (which contains wildcard/empty
+  # entries) keeps the good explicit/existing peers rather than dropping them;
+  # a valid new config has no invalid metadata, so legitimate removals still
+  # take effect.
+  private def sanitize_members_locked(
+    members : Array(LogEntry::Member),
+    reject_unresolvable : Bool = false,
+    preserve_absent_on_invalid : Bool = false,
+    adopt_self : Bool = true
+  ) : Array(LogEntry::Member)?
+    had_invalid = false
+    seen = Set(String).new
+    sanitized = [] of LogEntry::Member
+    members.each do |member|
+      id = member.node_id
+      had_invalid = true unless member_metadata_clean?(member)
+      if id == @node_id
+        if adopt_self
+          adopt_self_member_locked(member)
+          sanitized << LogEntry::Member.new(id, @self_raft_addr, @self_client_addr)
+        else
+          raft = valid_announce_addr?(member.raft_addr) ? member.raft_addr : @self_raft_addr
+          client = valid_announce_addr?(member.client_addr) || member.client_addr.empty? ? member.client_addr : @self_client_addr
+          sanitized << LogEntry::Member.new(id, raft, client)
+        end
+        seen << id
+        next
+      end
+      resolved = resolve_member_locked(member)
+      if resolved
+        seen << id
+        sanitized << resolved
+      else
+        return nil if reject_unresolvable
+        had_invalid = true
+        # Unrecoverable invalid non-self entry: drop it rather than storing an
+        # unroutable member. Preserve any other valid/known-good members.
+      end
+    end
+    if preserve_absent_on_invalid && had_invalid
+      @peers.each do |id, raft|
+        next if id == @node_id || seen.includes?(id)
+        next unless valid_announce_addr?(raft)
+        client = @client_peers[id]?
+        client = "" unless client && (valid_announce_addr?(client) || client.empty?)
+        seen << id
+        sanitized << LogEntry::Member.new(id, raft, client)
+      end
+    end
+    sanitized
+  end
+
+  # Returns false only when reject_unresolvable is set and the list contained a
+  # non-self member with no valid address anywhere. On success @peers and
+  # @client_peers exactly reflect the sanitized membership (members absent from
+  # a valid new config are removed).
+  private def install_config_locked(
+    members : Array(LogEntry::Member),
+    persist : Bool = true,
+    reject_unresolvable : Bool = false,
+    preserve_absent_on_invalid : Bool = false
+  ) : Bool
+    sanitized = sanitize_members_locked(members,
+      reject_unresolvable: reject_unresolvable,
+      preserve_absent_on_invalid: preserve_absent_on_invalid)
+    return false unless sanitized
+    @peers.clear
+    @client_peers.clear
+    @awaiting_config = false
+    sanitized.each do |member|
+      next if member.node_id == @node_id
+      @peers[member.node_id] = member.raft_addr
+      @client_peers[member.node_id] = member.client_addr
+      @next_index[member.node_id] ||= @log.last_index + 1
+      @match_index[member.node_id] ||= 0_i64
+    end
+    if @self_client_addr.empty?
+      @client_peers.delete(@node_id)
+    else
+      @client_peers[@node_id] = @self_client_addr
+    end
+    save_persistent_config if persist
+    current_addrs = @peers.values
+    spawn { resolve_configured_peers(current_addrs) }
+    true
   end
 
   private def save_persistent_config : Nil
@@ -830,7 +1000,7 @@ module TrashPandaDB::Replication
     config = ClusterConfig.from_json(File.read(path))
     members = config.members
     return if members.empty?
-    install_config_locked(members, persist: false)
+    install_config_locked(members, persist: false, preserve_absent_on_invalid: true)
   rescue ex
     raise RaftLog::CorruptError.new("cannot load persistent Raft config from #{path}: #{ex.message || ex.class.name}")
   end
@@ -866,6 +1036,10 @@ module TrashPandaDB::Replication
     # Request that a new node be added to the cluster. Blocks until committed.
     # Raises if not leader, already a member, or a config change is in progress.
     def propose_add_node(new_node_id : String, new_raft_addr : String, new_client_addr : String, deadline_ms : Int32 = PROPOSE_TIMEOUT_MS) : Nil
+      # Defense in depth (#254): never replicate a membership entry carrying a
+      # wildcard/malformed address that would poison every follower's routing.
+      validate_announce_addr!("raft_addr", new_raft_addr)
+      validate_announce_addr!("client_addr", new_client_addr)
       reply_ch = Channel(Exception?).new(1)
       entry_index = 0_i64
 
@@ -2450,14 +2624,22 @@ module TrashPandaDB::Replication
       raft_addr   = entry.raft_addr  || return
       client_addr = entry.client_addr || ""
       if id == @node_id
-        @mu.synchronize { @awaiting_config = false }
+        @mu.synchronize do
+          adopt_self_member_locked(LogEntry::Member.new(id, raft_addr, client_addr))
+          @awaiting_config = false
+        end
         return
       end
 
       @mu.synchronize do
+        # Defense in depth (#254): a replicated add entry with an
+        # invalid/wildcard address is skipped unless a known-good local
+        # address already exists for that member (upgrade from old logs).
+        resolved = resolve_member_locked(LogEntry::Member.new(id, raft_addr, client_addr))
+        return unless resolved
         unless @peers.has_key?(id)
-          @peers[id] = raft_addr
-          @client_peers[id] = client_addr
+          @peers[id] = resolved.raft_addr
+          @client_peers[id] = resolved.client_addr
           if @role == Role::Leader
             @next_index[id]  = 1_i64
             @match_index[id] = 0_i64
@@ -2494,15 +2676,10 @@ module TrashPandaDB::Replication
       # Copy the snapshot DB file over the pager's main DB file and reload.
       @sql_db.replace_pager_from_file(db_path)
       if (snapshot_members = meta.members) && !snapshot_members.empty?
-        members = snapshot_members
-        @peers.clear
-        @client_peers.clear
-        members.each do |member|
-          next if member.node_id == @node_id
-          @peers[member.node_id] = member.raft_addr
-          @client_peers[member.node_id] = member.client_addr
-        end
-        @client_peers[@node_id] = members.find { |m| m.node_id == @node_id }.try(&.client_addr) || ""
+        # Sanitize snapshot membership through the same validation as a live
+        # install: a poisoned v0.9.0 snapshot (wildcard leader / empty client)
+        # must not overwrite good explicit/existing addresses on startup (#254).
+        install_config_locked(snapshot_members, persist: false, preserve_absent_on_invalid: true)
       end
       @last_applied = meta.last_included_index
       @commit_index = {meta.last_included_index, @commit_index}.max
@@ -2986,6 +3163,20 @@ module TrashPandaDB::Replication
       end
 
       # ── Phase 3: stage and publish before touching live state ─────────────
+      # Defense in depth (#254): validate snapshot membership before any live
+      # state (pager, log, config) is touched. A non-self member with no valid
+      # raft/client address anywhere makes the snapshot permanently unusable,
+      # so reject it instead of letting an unroutable member poison routing.
+      if members = msg.members
+        valid_members = @mu.synchronize do
+          sanitize_members_locked(members, reject_unresolvable: true, adopt_self: false)
+        end
+        unless valid_members
+          @mu.synchronize { reset_xfer_locked }
+          delete_transfer_file_locked
+          return InstallSnapshotReply.new(current_term, false)
+        end
+      end
       gate_held = apply_gate_held_by_current?
       unless gate_held || try_acquire_apply_gate
         @mu.synchronize { reset_xfer_locked }
@@ -3073,7 +3264,7 @@ module TrashPandaDB::Replication
                       end
           @log.install_snapshot(msg.last_included_index, msg.last_included_term, preserved)
           if members = msg.members
-            install_config_locked(members, persist: true)
+            install_config_locked(members, persist: true, reject_unresolvable: true)
           end
           @commit_index        = Math.max(@commit_index, msg.last_included_index)
           @last_applied        = msg.last_included_index
@@ -3639,6 +3830,68 @@ module TrashPandaDB::Replication
     end
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    # Parses HOST:PORT, accepting a bracketed IPv6 literal ([::1]:9001), and
+    # rejecting port 0 / out-of-range ports / extra colons. Mirrors
+    # TrashPandaDB.split_host_port so advertise/member validation matches the
+    # join RPC's contract.
+    private def parse_announce_addr(addr : String) : Tuple(String, Int32)?
+      return nil if addr.empty?
+      if addr.starts_with?('[')
+        close = addr.index(']') || return nil
+        host = addr[1, close - 1]
+        rest = addr[(close + 1)..]
+        return nil unless rest.starts_with?(':') && rest.size > 1
+        port_text = rest[1..]
+      else
+        parts = addr.split(':')
+        return nil unless parts.size == 2
+        host = parts[0]
+        port_text = parts[1]
+      end
+      return nil if host.empty? || port_text.empty?
+      return nil unless port_text.matches?(/\A[0-9]{1,5}\z/)
+      port = port_text.to_i
+      return nil unless port > 0 && port <= 65535
+      {host, port}
+    end
+
+    private def advertise_wildcard_host?(host : String) : Bool
+      ADVERTISE_WILDCARD_HOSTS.includes?(host)
+    end
+
+    private def valid_advertise_host?(host : String) : Bool
+      return false if host.empty?
+      if host.includes?(':')
+        # Bracketed IPv6 literal (zones allowed with %).
+        host.matches?(/\A[0-9A-Fa-f:.%]+\z/)
+      else
+        host.matches?(/\A[A-Za-z0-9][A-Za-z0-9._%-]*\z/)
+      end
+    end
+
+    # True only for a routable HOST:PORT that can be stored as a member address:
+    # not wildcard, valid host syntax, port 1..65535.
+    private def valid_announce_addr?(addr : String) : Bool
+      parsed = parse_announce_addr(addr) || return false
+      host, _port = parsed
+      return false if advertise_wildcard_host?(host)
+      valid_advertise_host?(host)
+    end
+
+    private def validate_announce_addr!(label : String, addr : String) : Nil
+      host, _port = parse_announce_addr(addr) ||
+                    raise ArgumentError.new("#{label} #{addr.inspect} is not a HOST:PORT address")
+      if advertise_wildcard_host?(host)
+        raise ArgumentError.new(
+          "#{label} #{addr.inspect} uses the wildcard host #{host.inspect}; " \
+          "announce the address the cluster can reach this node on"
+        )
+      end
+      unless valid_advertise_host?(host)
+        raise ArgumentError.new("#{label} #{addr.inspect} has an invalid host #{host.inspect}")
+      end
+    end
 
     private def parse_peers(peers : Array(String)) : Hash(String, String)
       result = Hash(String, String).new

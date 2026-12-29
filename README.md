@@ -139,9 +139,17 @@ podman run -e TPDB_REPLICATION_KEY trash-panda-raft \
   --node-id n1 \
   --raft   0.0.0.0:9001 \
   --client 0.0.0.0:9002 \
+  --advertise-raft db1.internal:9001 --advertise-client db1.internal:9002 \
   --peer n2=db2.internal:9001  --peer n3=db3.internal:9001 \
   --client-peer n2=db2.internal:9002  --client-peer n3=db3.internal:9002
 ```
+
+`--advertise-raft` / `--advertise-client` (or `RAFT_ADVERTISE_ADDR` /
+`CLIENT_ADVERTISE_ADDR`) tell peers the routable address to store for this node;
+flags win over the env vars. A non-wildcard bind address is advertised verbatim,
+while a wildcard bind (`0.0.0.0`, `[::]`) is auto-derived from peer/join/DNS
+hints or a local interface address, and refuses to start if none can be found.
+Explicit advertised addresses cannot be wildcard or malformed.
 
 Each Raft message is sealed with ChaCha20-Poly1305 AEAD; the current wire format is
 version 3 (`VERSION(1) || SALT(8) || SEQ(4) || ciphertext || tag[16]`, nonce = salt+seq,
@@ -270,9 +278,20 @@ podman run trash-panda-raft \
   --node-id n1 \
   --raft   0.0.0.0:9001 \
   --client 0.0.0.0:9002 \
+  --advertise-raft db1.internal:9001 --advertise-client db1.internal:9002 \
   --peer n2=db2.internal:9001  --peer n3=db3.internal:9001 \
   --client-peer n2=db2.internal:9002  --client-peer n3=db3.internal:9002
 ```
+
+Wildcard bind addresses are auto-derived to a routable local address (from the
+peer/join hints or an interface IP), or can be set explicitly with
+`--advertise-raft` / `--advertise-client` (env `RAFT_ADVERTISE_ADDR` /
+`CLIENT_ADVERTISE_ADDR`). Without a derivable address startup fails rather than
+advertising `0.0.0.0`. Existing v0.9.0 data directories whose
+`raft_config.json` or snapshot stored a leader as `0.0.0.0` with an empty
+client address recover by restarting every node with explicit advertised (or
+peer) addresses: on load, poisoned wildcard/empty entries are replaced by the
+configured routable addresses, so no data-dir deletion is needed.
 
 ### DNS Peer Discovery
 
@@ -345,7 +364,7 @@ trashpandadb \
 
 **Safety**: quorum overlap is guaranteed because only one node is added at a time, so the old and new majorities always share at least one member. A 3→5 expansion goes 3→4→5 internally, never risking a split-brain.
 
-**Announced addresses**: the cluster dials the `raft_addr` / `client_addr` a joining node announces, so they must be reachable — wildcard hosts (`0.0.0.0`, `[::]`) and port `0` are rejected. A node that binds a wildcard address announces the local address it uses to reach `--join` (printed at startup as `announcing raft=… client=…`); pass a routable `--raft` / `--client` if that guess is wrong. If the cluster runs with `TPDB_CLIENT_TOKEN`, the joining node needs the same value in its environment.
+**Announced addresses**: the cluster dials the `raft_addr` / `client_addr` a joining node announces, so they must be reachable — wildcard hosts (`0.0.0.0`, `[::]`) and port `0` are rejected. A node that binds a wildcard address derives its announced host from the `--join`/peer route or a local interface (printed at startup as `advertise=raft/client`), and uses the same derived address for its own Raft identity; pass `--advertise-raft` / `--advertise-client` (or set `RAFT_ADVERTISE_ADDR` / `CLIENT_ADVERTISE_ADDR`) to override that guess. If the cluster runs with `TPDB_CLIENT_TOKEN`, the joining node needs the same value in its environment.
 
 ### Durability guarantees
 

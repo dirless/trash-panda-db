@@ -83,6 +83,11 @@ module RaftNodeServer
   REPLICATION_KEY_ENV = "TPDB_REPLICATION_KEY"
   # Previous (rotating-out) key, accepted on decrypt only (R-12 / #231).
   REPLICATION_KEY_PREVIOUS_ENV = "TPDB_REPLICATION_KEY_PREVIOUS"
+  # Routable addresses advertised to peers (what snapshots/raft_config.json
+  # persist as this member). Wildcard binds cannot be dialed by peers, so
+  # these can be set explicitly or derived from a local route at startup.
+  ADVERTISE_RAFT_ENV = "RAFT_ADVERTISE_ADDR"
+  ADVERTISE_CLIENT_ENV = "CLIENT_ADVERTISE_ADDR"
 
   # S-01 (#227): floor for a configured client token at standalone startup.
   # 16 characters is a deliberately low bar — `openssl rand -hex 32` (64
@@ -603,6 +608,119 @@ module RaftNodeServer
     "#{tcp_host}:#{port}"
   end
 
+  # Explicit advertised addresses are persisted as a member's identity in
+  # snapshots and raft_config.json, so they must be dialable HOST:PORT values
+  # under the same rules as join announcements.
+  def self.validate_advertise_addr!(label : String, addr : String) : Nil
+    validate_join_addr!(label, addr)
+  end
+
+  # Returns the local source IP the OS would use to reach `host`, using a UDP
+  # connect (no packets are sent). Unlike a TCP connect this works even when
+  # the peer is not listening yet, which matters while the cluster starts.
+  def self.route_host_via_udp(host : String, port : Int32 = 9) : String?
+    addrs = Socket::Addrinfo.resolve(host, port.to_s,
+      type: Socket::Type::DGRAM, protocol: Socket::Protocol::UDP, timeout: 2.seconds)
+    addrs.each do |ai|
+      next unless ai.family == Socket::Family::INET || ai.family == Socket::Family::INET6
+      sock = UDPSocket.new(ai.family)
+      begin
+        sock.connect(ai.ip_address)
+        local = sock.local_address
+        if local.is_a?(Socket::IPAddress) && !local.address.empty?
+          return local.address
+        end
+      ensure
+        sock.close rescue nil
+      end
+    end
+    nil
+  rescue
+    nil
+  end
+
+  # Local interface addresses, used when no cluster hint routes anywhere.
+  # This Crystal stdlib has no Socket.ip_address_list, so resolve the host's
+  # own name and probe the default route; both are filtered to non-loopback,
+  # non-wildcard addresses by the caller.
+  def self.local_interface_hosts : Array(String)
+    ips = [] of String
+    begin
+      Socket::Addrinfo.resolve(System.hostname, "0",
+        type: Socket::Type::STREAM, protocol: Socket::Protocol::TCP).each do |ai|
+        next unless ai.family == Socket::Family::INET || ai.family == Socket::Family::INET6
+        ips << ai.ip_address.address
+      end
+    rescue
+    end
+    if probe = route_host_via_udp("192.0.2.1")
+      ips << probe
+    end
+    ips.uniq!
+    ips.reject { |ip| ip.empty? || wildcard_host?(ip) || loopback_literal?(ip) }
+  end
+
+  private def self.loopback_literal?(host : String) : Bool
+    if ip = literal_ip_address(host)
+      ip.loopback?
+    else
+      false
+    end
+  end
+
+  # Picks the local host to advertise for a wildcard bind: first a route
+  # lookup toward a peer/join/DNS hint (peers need not be listening), then a
+  # non-loopback local interface address. route_host / interface_hosts are
+  # injectable so specs can exercise the mapping without networking.
+  def self.resolve_advertise_host(
+    hint_hosts : Array(String),
+    route_host : String -> String? = ->(h : String) { route_host_via_udp(h) },
+    interface_hosts : -> Array(String) = ->{ local_interface_hosts }
+  ) : String?
+    hint_hosts.each do |host|
+      next if host.empty? || wildcard_host?(host)
+      if found = route_host.call(host)
+        return found unless found.empty? || wildcard_host?(found)
+      end
+    end
+    interface_hosts.call.find do |ip|
+      !ip.empty? && !wildcard_host?(ip) && !loopback_literal?(ip)
+    end
+  end
+
+  # Derives the advertised address for one plane before RaftNode is built.
+  # Explicit values win (and are validated); a non-wildcard bind is already
+  # dialable and returned verbatim; a wildcard bind is replaced with a local
+  # routable host while preserving the bind port. Never silently advertises
+  # a wildcard: if no host can be derived, raises so startup fails with an
+  # actionable error instead of poisoning snapshots/raft_config.json.
+  def self.derive_advertise_addr(
+    label : String,
+    bind_addr : String,
+    explicit : String?,
+    hint_hosts : Array(String) = [] of String,
+    route_host : String -> String? = ->(h : String) { route_host_via_udp(h) },
+    interface_hosts : -> Array(String) = ->{ local_interface_hosts }
+  ) : String
+    if explicit
+      validate_advertise_addr!(label, explicit)
+      return explicit
+    end
+    parsed = split_host_port(bind_addr)
+    return bind_addr unless parsed
+    host, port = parsed
+    return bind_addr unless wildcard_host?(host)
+    reachable = resolve_advertise_host(hint_hosts, route_host, interface_hosts)
+    unless reachable
+      raise ArgumentError.new(
+        "cannot derive #{label} for wildcard bind #{bind_addr.inspect}: no routable local address found; " \
+        "pass --advertise-raft ADDR / --advertise-client ADDR " \
+        "(or set #{ADVERTISE_RAFT_ENV} / #{ADVERTISE_CLIENT_ENV})"
+      )
+    end
+    format_host_port(reachable, port)
+  end
+
   # Leader-side counterpart of the joiner-side substitution in `run`: a joiner
   # built before announce_addr (or one whose source-host probe failed) still
   # sends its wildcard bind address verbatim. The receiving node substitutes
@@ -640,19 +758,6 @@ module RaftNodeServer
     else
       :fatal
     end
-  end
-
-  private def self.source_host_towards(addr : String) : String?
-    host, port = split_host_port(addr) || return nil
-    sock = TCPSocket.new(host, port, connect_timeout: 2.seconds, dns_timeout: 2.seconds)
-    begin
-      local = sock.local_address
-      local.is_a?(Socket::IPAddress) ? local.address : nil
-    ensure
-      sock.close rescue nil
-    end
-  rescue
-    nil
   end
 
   private def self.join_reply(ok : Bool, error : String? = nil) : String
@@ -1196,7 +1301,10 @@ module RaftNodeServer
     join_addr : String?,
     insecure_raft : Bool = false,
     client_tls_cert : String? = nil,
-    client_tls_key : String? = nil do
+    client_tls_key : String? = nil,
+    own_ip : String? = nil,
+    advertise_raft_addr : String? = nil,
+    advertise_client_addr : String? = nil do
     def joining? : Bool
       !join_addr.nil?
     end
@@ -1204,6 +1312,7 @@ module RaftNodeServer
 
   def self.parse_config_banner : String
     "Usage: trashpandadb --node-id ID --raft HOST:PORT --client HOST:PORT " \
+    "[--advertise-raft HOST:PORT] [--advertise-client HOST:PORT] " \
     "[--peer ID=HOST:PORT]... [--client-peer ID=HOST:PORT]... " \
     "[--dns-peers HOSTNAME [--dns-raft-port PORT] [--dns-client-port PORT]] " \
     "[--join HOST:PORT] [--data-dir DIR] [--insecure-raft] " \
@@ -1258,12 +1367,19 @@ module RaftNodeServer
     # TPDB_CLIENT_TLS_CERT/KEY env vars; see ClientTLS for scope.
     client_tls_cert = TrashPandaDB::ClientTLS.env_value(TrashPandaDB::ClientTLS::CERT_ENV)
     client_tls_key  = TrashPandaDB::ClientTLS.env_value(TrashPandaDB::ClientTLS::KEY_ENV)
+    advertise_raft_addr = env_present(ADVERTISE_RAFT_ENV)
+    advertise_client_addr = env_present(ADVERTISE_CLIENT_ENV)
+    own_ip = nil.as(String?)
 
     OptionParser.parse(argv) do |opts|
       opts.banner = parse_config_banner
       opts.on("--node-id ID",          "Node identifier")                                    { |v| node_id    = v }
       opts.on("--raft ADDR",           "Raft RPC listen address (default 0.0.0.0:9001)")     { |v| raft_addr  = v }
       opts.on("--client ADDR",         "Client API listen address (default 0.0.0.0:9002)")   { |v| client_addr = v }
+      opts.on("--advertise-raft ADDR", "Routable Raft address advertised to peers " \
+                                      "(env #{ADVERTISE_RAFT_ENV}; default derived from bind/hints)") { |v| advertise_raft_addr = v }
+      opts.on("--advertise-client ADDR", "Routable client address advertised to peers " \
+                                      "(env #{ADVERTISE_CLIENT_ENV}; default derived from bind/hints)") { |v| advertise_client_addr = v }
       opts.on("--peer SPEC",           "Explicit Raft peer: ID=HOST:PORT (repeatable)")       { |v| peers << v }
       opts.on("--client-peer SPEC",    "Explicit client peer: ID=HOST:PORT (repeatable)") { |v| client_peer_specs << v }
       opts.on("--dns-peers HOSTNAME",  "DNS hostname whose A records are the peer IPs")      { |v| dns_peers_host  = v }
@@ -1286,7 +1402,8 @@ module RaftNodeServer
     # DNS peer discovery — resolve once at startup.
     if dns_host = dns_peers_host
       raft_host = split_host_port(raft_addr).try(&.[0]) || raft_addr.split(":").first
-      dns_peers, dns_client_map, own_ip = resolve_dns.call(dns_host, raft_host, dns_raft_port, dns_client_port, dns_min_cluster_size)
+      dns_peers, dns_client_map, resolved_own_ip = resolve_dns.call(dns_host, raft_host, dns_raft_port, dns_client_port, dns_min_cluster_size)
+      own_ip = resolved_own_ip
       peers.concat(dns_peers)
       dns_client_map.each { |k, v| client_peers[k] = v }
       # Auto-assign node_id from detected own IP if not explicitly set.
@@ -1320,7 +1437,22 @@ module RaftNodeServer
       exit 1
     end
 
-    # S-02 (#228): exactly one of cert/key is a startup error here rather
+    # Explicit advertised addresses become this member's stored identity in
+    # snapshots and raft_config.json, so reject malformed/wildcard values at
+    # startup rather than letting peers persist an unreachable address.
+    begin
+      if adv = advertise_raft_addr
+        validate_advertise_addr!("--advertise-raft", adv)
+      end
+      if adv = advertise_client_addr
+        validate_advertise_addr!("--advertise-client", adv)
+      end
+    rescue ex : ArgumentError
+      STDERR.puts "ERROR: #{ex.message}"
+      exit 1
+    end
+
+    # S-02 (#228): exactly one of cert/key is a startup error here rather than
     # than a confusing OpenSSL failure later; both or neither.
     if client_tls_cert.nil? != client_tls_key.nil?
       STDERR.puts "ERROR: --client-tls-cert and --client-tls-key must be given together " \
@@ -1328,7 +1460,9 @@ module RaftNodeServer
       exit 1
     end
 
-    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr, insecure_raft, client_tls_cert, client_tls_key)
+    Config.new(node_id, raft_addr, client_addr, peers, client_peers, data_dir, join_addr,
+      insecure_raft, client_tls_cert, client_tls_key, own_ip, advertise_raft_addr,
+      advertise_client_addr)
   end
 
   def self.run(argv : Array(String))
@@ -1392,7 +1526,39 @@ module RaftNodeServer
                   "set #{CLIENT_TOKEN_ENV} or bind a loopback --client address"
       exit 1
     end
-    STDERR.puts "[#{node_id}] raft=#{raft_addr} client=#{client_addr} peers=#{peers} " \
+    # Wildcard bind addresses are fine for listening but a peer cannot dial
+    # them, so Raft must advertise a routable address or snapshots/raft_config
+    # poison followers. Derive one from peer/join/DNS hints or local
+    # interfaces unless the operator supplied an explicit advertise address.
+    hint_hosts = [] of String
+    if own = config.own_ip
+      hint_hosts << own
+    end
+    peers.each do |spec|
+      _, addr = TrashPandaDB::Replication::RaftNode.parse_peer_spec(spec)
+      split_host_port(addr).try { |hp| hint_hosts << hp[0] }
+    end
+    client_peers.each_value do |addr|
+      split_host_port(addr).try { |hp| hint_hosts << hp[0] }
+    end
+    if addr = join_addr
+      split_host_port(addr).try { |hp| hint_hosts << hp[0] }
+    end
+    hint_hosts.uniq!
+    advertised_raft_addr = begin
+      derive_advertise_addr("--advertise-raft", raft_addr, config.advertise_raft_addr, hint_hosts)
+    rescue error : ArgumentError
+      STDERR.puts "ERROR: #{error.message}"
+      exit 1
+    end
+    advertised_client_addr = begin
+      derive_advertise_addr("--advertise-client", client_addr, config.advertise_client_addr, hint_hosts)
+    rescue error : ArgumentError
+      STDERR.puts "ERROR: #{error.message}"
+      exit 1
+    end
+    STDERR.puts "[#{node_id}] raft=#{raft_addr} client=#{client_addr} " \
+                "advertise=#{advertised_raft_addr}/#{advertised_client_addr} peers=#{peers} " \
                 "join=#{join_addr || "none"} data=#{data_dir || "memory"}"
 
     Dir.mkdir_p(data_dir.not_nil!) if data_dir
@@ -1413,7 +1579,9 @@ module RaftNodeServer
       client_peers: client_peers,
       sql_db:      db,
       data_dir:    data_dir,
-      joining:     joining
+      joining:     joining,
+      advertise_raft_addr: advertised_raft_addr,
+      advertise_client_addr: advertised_client_addr
     )
     start_node_or_exit(node, raft_addr)
 
@@ -1480,9 +1648,10 @@ module RaftNodeServer
     if addr = join_addr
       spawn do
         loop do
-          reachable_host = source_host_towards(addr)
-          announced_raft = announce_addr(raft_addr, reachable_host)
-          announced_client = announce_addr(client_addr, reachable_host)
+          # Announce the same routable addresses Raft uses for self membership;
+          # otherwise the join payload and local consent/config disagree.
+          announced_raft = advertised_raft_addr
+          announced_client = advertised_client_addr
           begin
             validate_join_params(node_id, announced_raft, announced_client)
           rescue ex : ArgumentError
