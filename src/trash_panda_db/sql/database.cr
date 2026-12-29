@@ -1235,19 +1235,17 @@ module TrashPandaDB::SQL
     # (later CTE definitions that simply pass rows through) against the
     # bounded row set.  Fallback: run the plain outer statement as-is.
     private def finish_bounded_ctes(saved : Hash(String, Tuple(TableSchema, Array(Row))), ctes : Array(AST::CteDef), stmt : AST::Stmt?, done_cte : AST::CteDef, cols : Array(ColSchema), rows : Array(Row), committed_only : Bool, current_binder : ParamBinder, recursive : Bool = false, &blk : -> ExecuteResult) : ExecuteResult
-      begin
-        schema = TableSchema.new(done_cte.name, cols, [] of String)
-        bind_cte(done_cte.name, schema, rows)
-        # Remaining CTEs: evaluate non-recursive definitions normally.
-        idx = ctes.index { |c| c.name == done_cte.name } || -1
-        if idx >= 0 && idx + 1 < ctes.size
-          exec_with_ctes(ctes[(idx + 1)..], recursive, current_binder, committed_only, nil) { blk.call }
-        else
-          blk.call
-        end
-      ensure
-        restore_cte_bindings(saved)
+      schema = TableSchema.new(done_cte.name, cols, [] of String)
+      bind_cte(done_cte.name, schema, rows)
+      # Remaining CTEs: evaluate non-recursive definitions normally.
+      idx = ctes.index { |c| c.name == done_cte.name } || -1
+      if idx >= 0 && idx + 1 < ctes.size
+        exec_with_ctes(ctes[(idx + 1)..], recursive, current_binder, committed_only, nil) { blk.call }
+      else
+        blk.call
       end
+    ensure
+      restore_cte_bindings(saved)
     end
 
     private def exec_with_ctes(ctes : Array(AST::CteDef), recursive : Bool, binder : ParamBinder, committed_only : Bool = false, stmt : AST::Stmt? = nil, &blk2 : -> ExecuteResult) : ExecuteResult

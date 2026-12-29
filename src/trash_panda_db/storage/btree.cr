@@ -580,8 +580,7 @@ module TrashPandaDB::Storage
       # single write_page) means a layout failure cannot leave the on-disk
       # leaf with the old cell removed but the new one absent.
       cells = Array(CellTuple).new(cc)
-      new_ptr : Bytes? = nil
-      new_ptr = begin
+      new_ptr : Bytes = begin
         ptr = Bytes.new(4)
         IO::ByteFormat::LittleEndian.encode(new_first_page, ptr)
         ptr
@@ -589,7 +588,7 @@ module TrashPandaDB::Storage
       cc.times do |i|
         offset = PageLayout.cell_ptr(page, i).to_i
         if i == slot
-          cells << {key.clone, new_is_overflow ? new_ptr.not_nil! : value, new_is_overflow, new_is_overflow ? value.size : 0}
+          cells << {key.clone, new_is_overflow ? new_ptr : value, new_is_overflow, new_is_overflow ? value.size : 0}
         else
           k, v = PageLayout.read_leaf_cell(page, offset)
           is_ov = PageLayout.leaf_cell_is_overflow?(page, offset)

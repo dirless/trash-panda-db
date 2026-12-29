@@ -2528,24 +2528,15 @@ module TrashPandaDB::Replication
       # @last_applied is written by this apply fiber, but handle_append_entries
       # and handle_install_snapshot reset it under @mu when the log is
       # truncated, so the read and the comparison must take @mu too.
-      snapshot_index, term = @mu.synchronize do
+      @mu.synchronize do
         index = @last_applied
-        return if index <= @snapshot_last_index
-        return if index == 0
+        return if index <= @snapshot_last_index || index == 0
         t = @log.term_at(index)
         return if t == 0
-        {index, t}
       end
       gate_held = apply_gate_held_by_current?
       return unless gate_held || try_acquire_apply_gate
       begin
-        snapshot_index, term = @mu.synchronize do
-          index = @last_applied
-          return if index <= @snapshot_last_index || index == 0
-          t = @log.term_at(index)
-          return if t == 0
-          {index, t}
-        end
       @snapshot_mu.synchronize do
       # 1. Flush all dirty pages to the WAL, then checkpoint into the main file.
       @sql_db.flush_and_checkpoint
