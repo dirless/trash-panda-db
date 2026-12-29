@@ -38,6 +38,10 @@ mkdir -p %{buildroot}%{_sharedstatedir}/trashpandadb
 install -m 0755 /tmp/trashpandadb        %{buildroot}%{_bindir}/trashpandadb
 install -m 0644 /tmp/package/trashpandadb.service %{buildroot}%{_unitdir}/trashpandadb.service
 install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/trashpandadb/env
+mkdir -p %{buildroot}/usr/share/doc/trash-panda-db
+mkdir -p %{buildroot}/usr/share/licenses/trash-panda-db
+install -m 0644 /tmp/README.md %{buildroot}/usr/share/doc/trash-panda-db/README.md
+install -m 0644 /tmp/LICENSE   %{buildroot}/usr/share/licenses/trash-panda-db/LICENSE
 
 %post
 %systemd_post trashpandadb.service
@@ -49,8 +53,8 @@ install -m 0640 /tmp/package/trashpandadb.env     %{buildroot}%{_sysconfdir}/tra
 %systemd_postun_with_restart trashpandadb.service
 
 %files
-%license LICENSE
-%doc README.md
+/usr/share/licenses/trash-panda-db/LICENSE
+/usr/share/doc/trash-panda-db/README.md
 %{_bindir}/trashpandadb
 %{_unitdir}/trashpandadb.service
 %attr(0750, root, trashpandadb) %dir %{_sysconfdir}/trashpandadb
