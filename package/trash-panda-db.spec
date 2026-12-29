@@ -62,6 +62,12 @@ install -m 0644 /tmp/LICENSE   %{buildroot}/usr/share/licenses/trash-panda-db/LI
 %attr(0750, trashpandadb, trashpandadb) %dir %{_sharedstatedir}/trashpandadb
 
 %changelog
+* Tue Dec 29 2026 Lampros Chaidas <info@dirless.com> - 0.9.1-1
+- Advertise routable self addresses in Raft snapshots and config
+- Complete Raft snapshot membership and catch-up fixes
+- Add persistent encrypted hammer regression gate (file-backed snapshots,
+  snapshot membership metadata, follower-to-leader write forwarding)
+
 * Tue Dec 29 2026 Lampros Chaidas <info@dirless.com> - 0.9.0-1
 - Security hardening: require replication encryption on non-loopback binds,
   require a shared token for the client API (with read-only tokens and rate

@@ -1,7 +1,7 @@
 require "db"
 
 module TrashPandaDB
-  VERSION = "0.9.0"
+  VERSION = "0.9.1"
 
   alias Any = DB::Any | Int16 | Int8 | UInt32 | UInt16 | UInt8
 
