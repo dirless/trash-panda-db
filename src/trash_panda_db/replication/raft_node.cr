@@ -414,6 +414,9 @@ module TrashPandaDB::Replication
     @peer_conns_mu : Mutex
     @resolved_peer_ips : Hash(String, String)
     @resolved_peer_ips_mu : Mutex
+    # Per-host throttle for background DNS refreshes after a cached peer IP
+    # fails to connect (a restarted container can come back with a new IP).
+    @peer_resolve_retry_at : Hash(String, Time::Instant)
     # Accepted sockets, closed by stop() so a restarted node (same process
     # or not) cannot keep answering on a zombie connection from its
     # previous incarnation: peer senders see EOF and reconnect.
@@ -577,6 +580,7 @@ module TrashPandaDB::Replication
       @peer_conns_mu = Mutex.new
       @resolved_peer_ips = Hash(String, String).new
       @resolved_peer_ips_mu = Mutex.new
+      @peer_resolve_retry_at = Hash(String, Time::Instant).new
       @accepted_socks = Set(TCPSocket).new
       @accepted_mu = Mutex.new
       @active_connections = 0
@@ -3197,27 +3201,32 @@ module TrashPandaDB::Replication
     # persistent-connection path must not pay a resolution attempt per
     # heartbeat for a peer that has no cached IP yet).
     private def dial_peer(addr : String, allow_hostname : Bool = true) : TCPSocket?
-      host, port = split_addr(addr)
-      cached_ip = @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host]? }
-      # Numeric-literal hosts need no cache and no resolution: dial them
-      # directly (this is also what keeps the 127.0.0.1 in-process specs
-      # free of any resolver involvement).
-      target = cached_ip || (numeric_host?(host) ? host : nil)
-      unless target
-        resolve_peer_async(host, port) if allow_hostname
-        return nil
-      end
+      host = ""
+      port = ""
+      cached_ip = nil.as(String?)
+      begin
+        host, port = split_addr(addr)
+        cached_ip = @resolved_peer_ips_mu.synchronize { @resolved_peer_ips[host]? }
+        # Numeric-literal hosts need no cache and no resolution: dial them
+        # directly (this is also what keeps the 127.0.0.1 in-process specs
+        # free of any resolver involvement).
+        target = cached_ip || (numeric_host?(host) ? host : nil)
+        unless target
+          resolve_peer_async(host, port) if allow_hostname
+          return nil
+        end
 
-      sock = TCPSocket.new(target, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
-      sock.read_timeout = RPC_READ_TIMEOUT_MS.milliseconds
-      sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
-      sock
-    rescue
-      # Keep the cached IP on a failed connect. Evicting it would trigger a
-      # fresh resolver lookup on the single-threaded static-musl build, which
-      # blocks every fiber (including live vote replies) past the election
-      # deadline. A peer that genuinely changes IP needs a restart/refresh.
-      nil
+        sock = TCPSocket.new(target, port.to_i, connect_timeout: RPC_CONNECT_TIMEOUT_MS.milliseconds)
+        sock.read_timeout = RPC_READ_TIMEOUT_MS.milliseconds
+        sock.write_timeout = RPC_WRITE_TIMEOUT_MS.milliseconds
+        sock
+      rescue
+        # A failed connect may mean a restarted peer now has a different IP.
+        # Refresh in the background (throttled) instead of deferring to a
+        # manual restart or evicting on every dial (which would hammer DNS).
+        schedule_peer_resolution_refresh(host, port) if cached_ip
+        nil
+      end
     end
 
     # True for dotted-quad IPv4 literals (and bracketed/colon IPv6 forms,
@@ -3269,6 +3278,24 @@ module TrashPandaDB::Replication
       ensure
         @resolving_peers_mu.synchronize { @resolving_peers.delete(host) }
       end
+    end
+
+    # Schedule a throttled background re-resolution after a cached peer IP
+    # fails to connect. Keeps using the stale IP for fast failure until the
+    # lookup lands a new address, and bounds lookups to once per host per
+    # second so a dead peer cannot trigger one on every heartbeat/RPC.
+    private def schedule_peer_resolution_refresh(host : String, port : String) : Nil
+      return if numeric_host?(host)
+      now = Time.instant
+      due = @resolved_peer_ips_mu.synchronize do
+        if (retry_at = @peer_resolve_retry_at[host]?) && now < retry_at
+          false
+        else
+          @peer_resolve_retry_at[host] = now + 1.second
+          true
+        end
+      end
+      resolve_peer_async(host, port) if due
     end
 
     private def peer_connection(addr : String) : PeerConnection?

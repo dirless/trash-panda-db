@@ -483,5 +483,29 @@ class Podman3NodeRaftClusterTest < TPDBTest
       sleep 200.milliseconds unless seen
     end
     assert seen, "committed row must survive a container restart"
+
+    # A restarted container can come back on a new IP; every node must
+    # refresh its peer address cache and receive new writes again.
+    r = rpc("127.0.0.1", leader_port, "propose",
+      "INSERT INTO kv VALUES ('after_restart', 'yes')")
+    assert r["ok"].as_bool, "write after restart must commit: #{r.to_json}"
+    host_ports.each do |port|
+      deadline = Time.instant + 6000.milliseconds
+      seen = false
+      while Time.instant < deadline && !seen
+        begin
+          res = rpc("127.0.0.1", port, "local_query",
+            "SELECT v FROM kv WHERE k = 'after_restart'")
+          seen = res["ok"]?.try(&.as_bool) == true &&
+            res["rows"]?.try(&.as_a.first?.try(&.as_a.first?.try(&.as_s))) == "yes"
+        rescue
+        end
+        sleep 200.milliseconds unless seen
+      end
+      unless seen
+        dump_cluster_diagnostics("row missing on port #{port} after container restart")
+      end
+      assert seen, "row must replicate to port #{port} after container restart"
+    end
   end
 end
