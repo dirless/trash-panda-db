@@ -592,7 +592,12 @@ module RaftNodeServer
         "announce the address the cluster can reach this node on"
       )
     end
-    unless host.matches?(/\A[A-Za-z0-9][A-Za-z0-9._:%-]*\z/)
+    host_valid = if host.includes?(':')
+                   Socket::IPAddress.valid?(host)
+                 else
+                   host.matches?(/\A[A-Za-z0-9][A-Za-z0-9._%-]*\z/)
+                 end
+    unless host_valid
       raise ArgumentError.new("#{label} #{addr.inspect} has an invalid host #{host.inspect}")
     end
   end
@@ -770,15 +775,16 @@ module RaftNodeServer
   end
 
   # Applies a join: validate, reject identity conflicts, then ask Raft. A
-  # follower forwards the original line so the leader re-runs the same checks
-  # (and the token gate) rather than trusting the proxy.
+  # follower forwards the request (with any wildcard addresses already
+  # substituted from the observed joiner) so the leader re-runs the same
+  # checks and token gate rather than trusting the proxy.
   private def self.handle_join(line : String, req : JSON::Any,
                                node : TrashPandaDB::Replication::RaftNode,
                                remote_host : String? = nil) : String
     new_id          = req["node_id"]?.try(&.as_s?) || ""
-    new_raft_addr   = req["raft_addr"]?.try(&.as_s?) || ""
-    new_client_addr = req["client_addr"]?.try(&.as_s?) || ""
-    new_raft_addr, new_client_addr = substituted_join_addrs(new_raft_addr, new_client_addr, remote_host)
+    raw_raft_addr   = req["raft_addr"]?.try(&.as_s?) || ""
+    raw_client_addr = req["client_addr"]?.try(&.as_s?) || ""
+    new_raft_addr, new_client_addr = substituted_join_addrs(raw_raft_addr, raw_client_addr, remote_host)
     validate_join_params(new_id, new_raft_addr, new_client_addr)
 
     if new_id == node.node_id
@@ -809,13 +815,20 @@ module RaftNodeServer
         return join_reply(false, "'#{new_id}' is already a member with raft=#{existing[:raft]} " \
                                  "client=#{existing[:client]}")
       end
-      # Only a not-leader refusal is forwarded: the leader re-runs substitution
-      # (against the address it sees, not this follower's) and validation on the
-      # forwarded line. Other errors (config change in progress, a racing
-      # membership commit) are the joiner's to retry or interpret.
+      # Only a not-leader refusal is forwarded: the leader re-runs validation
+      # on the forwarded line. Other errors (config change in progress, a
+      # racing membership commit) are the joiner's to retry or interpret.
       if err.includes?("not the leader") && leader && leader != node.node_id &&
          (leader_addr = node.client_addr_for(leader))
-        forward_to(leader_addr, line)
+        forwarded_line = line
+        if (new_raft_addr != raw_raft_addr || new_client_addr != raw_client_addr) &&
+           (obj = req.as_h?)
+          payload = obj.dup
+          payload["raft_addr"] = JSON::Any.new(new_raft_addr)
+          payload["client_addr"] = JSON::Any.new(new_client_addr)
+          forwarded_line = payload.to_json
+        end
+        forward_to(leader_addr, forwarded_line)
       else
         join_reply(false, err)
       end
@@ -1419,9 +1432,13 @@ module RaftNodeServer
     # --client-peer/CLIENT_PEERS values fail with a named, actionable error
     # instead of an IndexError from inside RaftNode.
     begin
-      peers.each { |p| TrashPandaDB::Replication::RaftNode.parse_peer_spec(p) }
+      peers.each do |p|
+        _id, addr = TrashPandaDB::Replication::RaftNode.parse_peer_spec(p)
+        validate_join_addr!("--peer #{p}", addr)
+      end
       client_peer_specs.each do |spec|
         id, addr = TrashPandaDB::Replication::RaftNode.parse_peer_spec(spec)
+        validate_join_addr!("--client-peer #{spec}", addr)
         client_peers[id] = addr
       end
     rescue ex : ArgumentError

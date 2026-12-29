@@ -628,6 +628,12 @@ module TrashPandaDB::Replication
       load_persistent_config
       persisted_commit_index = @commit_index
       snapshot_applied = apply_snapshot_if_present
+      if !valid_announce_addr?(@self_raft_addr)
+        raise ArgumentError.new(
+          "listen address #{@listen_addr.inspect} cannot be announced as the self raft address " \
+          "(wildcard or invalid host:port); pass advertise_raft_addr or bind a routable address"
+        )
+      end
       if @log.base_index > 0 && !snapshot_applied
         raise RaftLog::CorruptError.new("cannot start: Raft log is compacted to index #{@log.base_index} but no valid snapshot is available")
       end
@@ -889,31 +895,21 @@ module TrashPandaDB::Replication
     LogEntry::Member.new(id, raft, client)
   end
 
-  private def member_metadata_clean?(member : LogEntry::Member) : Bool
-    return false unless valid_announce_addr?(member.raft_addr)
-    member.client_addr.empty? || valid_announce_addr?(member.client_addr)
-  end
-
   # Sanitizes a full membership list before it replaces @peers/@client_peers.
   # reject_unresolvable is used for network InstallSnapshot: a snapshot with a
   # non-self member that has no valid address anywhere is rejected outright.
-  # Startup paths instead pass preserve_absent_on_invalid so an upgrade from a
-  # v0.9.0 poisoned raft_config.json/snapshot (which contains wildcard/empty
-  # entries) keeps the good explicit/existing peers rather than dropping them;
-  # a valid new config has no invalid metadata, so legitimate removals still
-  # take effect.
+  # Invalid non-self entries resolve to a known-good @peers/@client_peers
+  # address when available and are otherwise dropped, so members absent from
+  # the supplied list stay removed even when it came from a v0.9.0 poisoned
+  # config/snapshot.
   private def sanitize_members_locked(
     members : Array(LogEntry::Member),
     reject_unresolvable : Bool = false,
-    preserve_absent_on_invalid : Bool = false,
     adopt_self : Bool = true
   ) : Array(LogEntry::Member)?
-    had_invalid = false
-    seen = Set(String).new
     sanitized = [] of LogEntry::Member
     members.each do |member|
       id = member.node_id
-      had_invalid = true unless member_metadata_clean?(member)
       if id == @node_id
         if adopt_self
           adopt_self_member_locked(member)
@@ -923,28 +919,15 @@ module TrashPandaDB::Replication
           client = valid_announce_addr?(member.client_addr) || member.client_addr.empty? ? member.client_addr : @self_client_addr
           sanitized << LogEntry::Member.new(id, raft, client)
         end
-        seen << id
         next
       end
       resolved = resolve_member_locked(member)
       if resolved
-        seen << id
         sanitized << resolved
       else
         return nil if reject_unresolvable
-        had_invalid = true
         # Unrecoverable invalid non-self entry: drop it rather than storing an
         # unroutable member. Preserve any other valid/known-good members.
-      end
-    end
-    if preserve_absent_on_invalid && had_invalid
-      @peers.each do |id, raft|
-        next if id == @node_id || seen.includes?(id)
-        next unless valid_announce_addr?(raft)
-        client = @client_peers[id]?
-        client = "" unless client && (valid_announce_addr?(client) || client.empty?)
-        seen << id
-        sanitized << LogEntry::Member.new(id, raft, client)
       end
     end
     sanitized
@@ -957,12 +940,10 @@ module TrashPandaDB::Replication
   private def install_config_locked(
     members : Array(LogEntry::Member),
     persist : Bool = true,
-    reject_unresolvable : Bool = false,
-    preserve_absent_on_invalid : Bool = false
+    reject_unresolvable : Bool = false
   ) : Bool
     sanitized = sanitize_members_locked(members,
-      reject_unresolvable: reject_unresolvable,
-      preserve_absent_on_invalid: preserve_absent_on_invalid)
+      reject_unresolvable: reject_unresolvable)
     return false unless sanitized
     @peers.clear
     @client_peers.clear
@@ -1000,7 +981,7 @@ module TrashPandaDB::Replication
     config = ClusterConfig.from_json(File.read(path))
     members = config.members
     return if members.empty?
-    install_config_locked(members, persist: false, preserve_absent_on_invalid: true)
+    install_config_locked(members, persist: false)
   rescue ex
     raise RaftLog::CorruptError.new("cannot load persistent Raft config from #{path}: #{ex.message || ex.class.name}")
   end
@@ -1925,11 +1906,14 @@ module TrashPandaDB::Replication
       # the snapshot boundary). If so, send InstallSnapshot instead.
       needs_snapshot = @mu.synchronize do
         ni = @next_index[peer_id]? || @log.last_index + 1
-        ni <= @log.base_index && @snapshot_last_index > 0
+        ni <= @log.base_index && @log.base_index > 0
       end
       if needs_snapshot
-        send_install_snapshot(peer_id)
-        return
+        take_snapshot if @mu.synchronize { @snapshot_last_index == 0 }
+        if @mu.synchronize { @snapshot_last_index > 0 }
+          send_install_snapshot(peer_id)
+          return
+        end
       end
 
       # A previous rejection may have recorded this follower's compacted
@@ -2044,18 +2028,36 @@ module TrashPandaDB::Replication
             # Entries are sliced once per attempt in replicate_to above.
             current = @next_index[peer_id]? || next_idx
             floor = @log.base_index + 1
-            # Compacted-prefix hint takes precedence (issue #85): probes
-            # below the follower's base_index are unconditionally rejected,
-            # so backing up toward 1 loops forever. Jump straight to just
-            # after that base when this leader still holds the following
-            # entry and its term matches the follower's sentinel term.
-            # When this leader was compacted beyond the follower's base it
-            # cannot supply those entries; snapshot transfer is the only
-            # path, and forcing a local snapshot first covers a leader
-            # that has none (handled at the top of replicate_to).
             hinted_base = reply.compacted_base_index
             hinted_term = reply.compacted_base_term
-            if hinted_base && hinted_term && hinted_base > 0 && next_idx - 1 < hinted_base
+            leader_base = @log.base_index
+            # A rejection proves the follower cannot match our retained log
+            # prefix when it names a compacted base before (or with a different
+            # term than) ours, probes at/below our base, or reports its conflict
+            # at/below our base. Clamping to base+1 would never send the snapshot
+            # the follower needs, so rewind to base and let replicate_to transfer
+            # it (taking one first if we have no snapshot file yet).
+            snapshot_needed = false
+            if leader_base > 0
+              if hinted_base && hinted_term && hinted_base > 0 && hinted_base <= @log.last_index
+                snapshot_needed = hinted_base < leader_base || @log.term_at(hinted_base) != hinted_term
+              elsif next_idx - 1 <= leader_base
+                snapshot_needed = true
+              else
+                conflict_index = reply.conflict_index
+                snapshot_needed = conflict_index ? conflict_index <= leader_base : false
+              end
+            end
+            if snapshot_needed
+              @next_index[peer_id] = leader_base
+              @peer_compacted_base.delete(peer_id)
+              @reject_step.delete(peer_id)
+            elsif hinted_base && hinted_term && hinted_base > 0 && next_idx - 1 < hinted_base
+              # Compacted-prefix hint takes precedence (issue #85): probes
+              # below the follower's base_index are unconditionally rejected,
+              # so backing up toward 1 loops forever. Jump straight to just
+              # after that base when this leader still holds the following
+              # entry and its term matches the follower's sentinel term.
               # Validate before storing (R-11, issue #221): a poison hint
               # must never be remembered. `@log.term_at` answers 0 for any
               # out-of-range index, so a hint beyond this leader's log
@@ -2679,7 +2681,7 @@ module TrashPandaDB::Replication
         # Sanitize snapshot membership through the same validation as a live
         # install: a poisoned v0.9.0 snapshot (wildcard leader / empty client)
         # must not overwrite good explicit/existing addresses on startup (#254).
-        install_config_locked(snapshot_members, persist: false, preserve_absent_on_invalid: true)
+        install_config_locked(snapshot_members, persist: false)
       end
       @last_applied = meta.last_included_index
       @commit_index = {meta.last_included_index, @commit_index}.max
@@ -2848,6 +2850,7 @@ module TrashPandaDB::Replication
             if done
               @match_index[peer_id] = last_inc_idx if last_inc_idx > (@match_index[peer_id]? || 0_i64)
               @next_index[peer_id]  = last_inc_idx + 1
+              @peer_compacted_base.delete(peer_id)
               advance_commit_index_locked
             end
           end
@@ -3167,11 +3170,12 @@ module TrashPandaDB::Replication
       # state (pager, log, config) is touched. A non-self member with no valid
       # raft/client address anywhere makes the snapshot permanently unusable,
       # so reject it instead of letting an unroutable member poison routing.
+      membership = nil.as(Array(LogEntry::Member)?)
       if members = msg.members
-        valid_members = @mu.synchronize do
+        membership = @mu.synchronize do
           sanitize_members_locked(members, reject_unresolvable: true, adopt_self: false)
         end
-        unless valid_members
+        unless membership
           @mu.synchronize { reset_xfer_locked }
           delete_transfer_file_locked
           return InstallSnapshotReply.new(current_term, false)
@@ -3237,7 +3241,7 @@ module TrashPandaDB::Replication
             @snapshot_generation += 1
             @snapshot_generation
           end
-          staged_db_path, staged_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term, msg.members) do |staged_tmp_path|
+          staged_db_path, staged_meta_path, db_bytes, db_sha256 = stage_snapshot_generation(snap_path, generation, msg.last_included_index, msg.last_included_term, membership) do |staged_tmp_path|
             File.copy(tmp_path, staged_tmp_path)
             File.open(staged_tmp_path, "r") { |f| f.fsync }
           end
@@ -3263,7 +3267,7 @@ module TrashPandaDB::Replication
                         [] of LogEntry
                       end
           @log.install_snapshot(msg.last_included_index, msg.last_included_term, preserved)
-          if members = msg.members
+          if members = membership
             install_config_locked(members, persist: true, reject_unresolvable: true)
           end
           @commit_index        = Math.max(@commit_index, msg.last_included_index)
@@ -3864,7 +3868,7 @@ module TrashPandaDB::Replication
       return false if host.empty?
       if host.includes?(':')
         # Bracketed IPv6 literal (zones allowed with %).
-        host.matches?(/\A[0-9A-Fa-f:.%]+\z/)
+        Socket::IPAddress.valid?(host)
       else
         host.matches?(/\A[A-Za-z0-9][A-Za-z0-9._%-]*\z/)
       end

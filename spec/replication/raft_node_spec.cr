@@ -4563,6 +4563,121 @@ class RaftNodeAdvertisedAddress254Test < TPDBTest
     assert_equal leader_client, node2.client_addr_for("leader")
   end
 
+  def test_install_snapshot_rejects_malformed_member_metadata
+    dir = issue254_dir("snap_bad_members")
+    port = find_free_port
+    leader_raft = "127.0.0.1:#{find_free_port}"
+    leader_client = "127.0.0.1:#{find_free_port}"
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db,
+      data_dir: dir,
+      joining: true
+    ))
+    node.start
+    snap = review_make_db_file(File.join(dir, "snap_src.db"), "badmembers254")
+    self_member = LogEntry::Member.new("f", "127.0.0.1:#{port}", "127.0.0.1:#{find_free_port}")
+    good_leader = LogEntry::Member.new("leader", leader_raft, leader_client)
+    malformed_rogues = [
+      LogEntry::Member.new("rogue", "not-an-addr", "127.0.0.1:9100"),
+      LogEntry::Member.new("rogue", "bad host:9001", "127.0.0.1:9100"),
+      LogEntry::Member.new("rogue", ":9001", "127.0.0.1:9100"),
+      LogEntry::Member.new("rogue", "host:0", "127.0.0.1:9100"),
+      LogEntry::Member.new("rogue", "host:65536", "127.0.0.1:9100"),
+      LogEntry::Member.new("rogue", "127.0.0.1:9003", "not-an-addr"),
+      LogEntry::Member.new("rogue", "127.0.0.1:9003", "bad host:9004"),
+      LogEntry::Member.new("rogue", "127.0.0.1:9003", "[::]:9004"),
+    ]
+    malformed_rogues.each do |rogue|
+      reply = InstallSnapshotReply.from_json(review_wire_rpc(port,
+        InstallSnapshot.new(1_i64, "leader", 5_i64, 1_i64,
+          Base64.strict_encode(File.read(snap)), 0_i64, true,
+          [self_member, good_leader, rogue])))
+      refute reply.success, "snapshot with malformed member #{rogue.to_json} was accepted"
+      assert_equal 0_i64, node.snapshot_last_index
+      refute node.members.has_key?("rogue")
+      assert_equal leader_raft, node.members["leader"][:raft]
+      assert_equal leader_client, node.client_addr_for("leader")
+    end
+  end
+
+  def test_follower_config_drops_wildcard_and_malformed_unknown_members
+    dir = issue254_dir("cfg_bad_members")
+    port = find_free_port
+    leader_raft = "127.0.0.1:#{find_free_port}"
+    leader_client = "127.0.0.1:#{find_free_port}"
+    db = TrashPandaDB::SQL::Database.new(TrashPandaDB::Storage::Pager.new(File.join(dir, "data.db")))
+    node = issue254_track(RaftNode.new(
+      node_id: "f",
+      listen_addr: "127.0.0.1:#{port}",
+      peers: ["leader=#{leader_raft}"],
+      client_peers: {"leader" => leader_client},
+      sql_db: db,
+      data_dir: dir,
+      joining: true
+    ))
+    node.start
+    config_members = [
+      LogEntry::Member.new("f", "127.0.0.1:#{port}", "127.0.0.1:#{find_free_port}"),
+      LogEntry::Member.new("leader", leader_raft, leader_client),
+      LogEntry::Member.new("rogue_wildcard", "0.0.0.0:9101", "127.0.0.1:9102"),
+      LogEntry::Member.new("rogue_bad_raft", "not-an-addr", "127.0.0.1:9104"),
+      LogEntry::Member.new("rogue_bad_client", "127.0.0.1:9105", "bad host:9106"),
+    ]
+    entry = LogEntry.config(1_i64, 1_i64, config_members)
+    ae_reply = AppendEntriesReply.from_json(review_wire_rpc(port,
+      AppendEntries.new(1_i64, "leader", 0_i64, 0_i64, [entry], 1_i64)))
+    assert ae_reply.success
+    assert wait_until(3000) { node.commit_index >= 1_i64 && node.last_applied >= 1_i64 }
+    assert_equal leader_raft, node.members["leader"][:raft]
+    assert_equal leader_client, node.members["leader"][:client]
+    assert_equal leader_client, node.client_addr_for("leader")
+    ["rogue_wildcard", "rogue_bad_raft", "rogue_bad_client"].each do |rogue|
+      refute node.members.has_key?(rogue), "invalid config member #{rogue} was stored"
+    end
+    cfg_path = File.join(dir, "raft_config.json")
+    assert File.exists?(cfg_path), "config with invalid members was not persisted"
+    cfg_text = File.read(cfg_path)
+    ["0.0.0.0", "not-an-addr", "bad host"].each do |bad|
+      refute_includes cfg_text, bad
+    end
+    cfg_ids = JSON.parse(cfg_text)["members"].as_a.map { |m| m["node_id"].as_s }
+    assert_includes cfg_ids, "f"
+    assert_includes cfg_ids, "leader"
+    ["rogue_wildcard", "rogue_bad_raft", "rogue_bad_client"].each do |rogue|
+      refute_includes cfg_ids, rogue
+    end
+  end
+
+  def test_propose_add_node_rejects_wildcard_and_malformed_member_addresses
+    db = TrashPandaDB::SQL::Database.new
+    node = issue254_track(RaftNode.new(
+      node_id: "n1",
+      listen_addr: "127.0.0.1:#{find_free_port}",
+      peers: [] of String,
+      sql_db: db
+    ))
+    node.start
+    assert wait_role(node, Role::Leader, 5000)
+    last_index = node.log_last_index
+    good = "127.0.0.1:#{find_free_port}"
+    bad_addrs = ["0.0.0.0:9001", "[::]:9001", "", "not-an-addr", "host:0", "bad host:9001"]
+    bad_addrs.each do |bad|
+      assert_raises(ArgumentError) do
+        node.propose_add_node("rogue", bad, good)
+      end
+      assert_raises(ArgumentError) do
+        node.propose_add_node("rogue", good, bad)
+      end
+    end
+    assert_equal last_index, node.log_last_index, "invalid add-node proposal appended a log entry"
+    refute node.members.has_key?("rogue")
+  end
+
   def test_constructor_rejects_wildcard_and_malformed_advertise_addresses
     port = find_free_port
     ["0.0.0.0:9001", "[::]:9001", "127.0.0.1:0", "not-an-addr"].each do |bad|
